@@ -40,8 +40,8 @@ verify. It is not a verification pass.
   `wal_truncate`/`eio` re-validation remains open.
 - W134 update: added weekly/manual experimental live-drill workflow
   `.github/workflows/experimental-live-drills.yml` (Sunday 04:37 UTC +
-  `workflow_dispatch` inputs `self_pitr`/`replication`/`split_brain`, default
-  true) that builds a fast-profile default-features artifact once
+  `workflow_dispatch` inputs `self_pitr`/`replication`/`split_brain` (W142 adds
+  `sync_rep`), default true) that builds a fast-profile default-features artifact once
   (`pgrust-fast-profile-experimental`, including `pg_controldata`/
   `pg_checksums`/`pg_waldump`) and runs gated `self-pitr` (offline 44-case
   `test_pitr_drill.sh`, default gate SKIP/exit-3 check, experimental
@@ -403,6 +403,46 @@ verify. It is not a verification pass.
   under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w127-ha/`; see
   `docs/production/replication-live-results.md` and
   `docs/runbooks/replication-failover.md`.
+- W142 update: extended `scripts/replication/sync_replication_drill.sh` with
+  `--tls-scram` (disposable self-signed cert SAN IP:127.0.0.1, hostssl +
+  scram-sha-256 mode-0600 passfile, sslmode=verify-full, hostnossl rejected,
+  TLS verified via pg_stat_ssl on primary/replica1/replica2 clients, both
+  walsenders and post-promote; no secret in report/log/argv, removed with run
+  dir), `twophase_sync` (`PREPARE TRANSACTION` and `COMMIT PREPARED` block on
+  `SyncRep` with s1 paused and complete on resume; dead s2 blocks `PREPARE
+  TRANSACTION` on `SyncRep` until cancel warning, local prepared state rolled
+  back after restoring s1), and bounded `high_load_sync` (concurrent psql
+  commit workers, per-commit latency/throughput, all acked rows verified on
+  primary+s1 with matching checksum and `sync_state=sync`; 2000 ms average
+  sanity bound, not a production SLA). Report adds
+  `production_supported=false`/`tls`/`two_phase`/`high_load`; 4 new offline
+  tests (23 total). Wired `sync-rep` job + `workflow_dispatch` input
+  `sync_rep` into `.github/workflows/experimental-live-drills.yml` (offline
+  tests, default trust drill, experimental `--tls-scram` drill in
+  `postgres:18 --network none`, logs only, run dir/cert/key/passfile removed)
+  and `sync-rep`/`sync-rep-tls` fail-closed validators in
+  `scripts/ci/experimental_report.py`. Live on reused W140 Linux aarch64
+  artifact (official PG18.7, no Rust change): offline 23/23; trust sync drill
+  PASS exit 0 (10 steps; high-load 4x25=100 acked, 64 ms, 1562.5/s, latency ms
+  min 0.066/avg 0.299/p95 0.923/max 2.160, checksum
+  `100:6df89a1cf3906d84f616a01da2be22bf`); `--tls-scram` PASS exit 0 (11
+  steps; TLSv1.3 client/replica1/replica2/walsender/post-promote, non-SSL
+  rejected; high-load 100 acked, 60 ms, 1666.7/s, min 0.101/avg 0.405/p95
+  1.033/max 1.708); report validators, `script-lint`, `script-dry-runs`,
+  actionlint PASS; cleanup `LEFTOVER=0`, no secret markers. Drill-only fixes
+  (no pgrust bug): 2PC prepare local-state check replaced with row
+  invisibility (C MarkAsPrepared-then-SyncRepWait), COMMIT PREPARED sent as a
+  single psql statement (SET+COMMIT PREPARED in one -c is an implicit
+  transaction block), promoted-node TLS probes use shared client env, W140
+  acked-row query narrowed to 400..403. Still experimental disposable
+  safety/semantics evidence, **not** production HA/failover or performance:
+  HA fencing/quorum manager/automatic failover, long soak/network
+  partitions/power-loss, x86_64/release, pgrust primary -> native PG18 sync
+  standby, pgrust cascading sync standby, repeated timeline chains, cert
+  rotation/mTLS/credential stores, and hosted `sync-rep` CI dispatch remain
+  open; evidence outside repo under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w142-syncrep/`; see
+  `docs/production/replication-live-results.md`.
 - W140 update: live-validated synchronous replication on a fresh Linux
   aarch64 `fast-profile` artifact (official PG18.7 tools, artifact under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/`): pgrust
@@ -813,8 +853,8 @@ The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
 - `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
   `scripts/replication/*.sh`; offline stub-binary self-tests
   `scripts/ops/test_pitr_drill.sh` (58 cases, W126/W134/W141) and
-  `scripts/replication/test_replication_drills.sh` (19 cases W127/W134/W140,
-  including `sync_replication_drill.sh` offline tests);
+  `scripts/replication/test_replication_drills.sh` (23 cases W127/W134/W140/
+  W142, including `sync_replication_drill.sh` offline tests);
   `scripts/soak/connection_soak.sh --dry-run`;
   `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
   w11_bench`; `scripts/release/build_release.sh --help`;

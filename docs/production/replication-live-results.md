@@ -1,7 +1,7 @@
 # Live pgrust replication drill results
 
 Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23), W127
-(2026-12-23), and W140 (2026-12-23). First recorded live pgrust-target runs of the replication harness
+(2026-12-23), W140 (2026-12-23), and W142 (2026-12-23). First recorded live pgrust-target runs of the replication harness
 in `scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
 for the experimental pgrust promotion path (disposable native PG18.7 primary
 + pgrust standby, `pg_promote`, timeline bump, post-promote writes/reads,
@@ -811,7 +811,130 @@ Sync drill report highlights (all on the fresh W140 artifact):
   prepared-transaction (2PC) live sync wait test, no TLS+SCRAM synchronous
   drill (TLS streaming/promotion covered separately in W127), no repeated
   timeline/failover chain, no pgrust cascading sync standby, no hard
-  power-loss/fsync fault injection.
+  power-loss/fsync fault injection. (W142 below later added TLS+SCRAM sync,
+  2PC sync waits, a bounded high-load sync commit scenario, and experimental
+  CI wiring; the other gaps remain open.)
+
+## W142 follow-up (2026-12-23): sync-rep TLS/SCRAM, 2PC, bounded high-load, CI
+
+**Scope.** Extend `scripts/replication/sync_replication_drill.sh` and wire it
+into the experimental live-drill workflow. Script/docs/CI only: no Rust change
+and no pgrust bug found (the W140 artifact at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/bin/` was reused:
+`postgres` SHA-256 `6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`,
+base `b3fefa20a3` + W140; official PG18.7 tools from `postgres:18`
+`5bf055c7e002`, Linux aarch64 Docker, disposable single host). Evidence is
+under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w142-syncrep/`
+(`evidence/sync-rep-trust.json`, `evidence/sync-rep-tls.json`,
+`logs/final-sync-rep-trust.log`, `logs/final-sync-rep-tls.log`,
+`logs/test-replication-drills.log`, `logs/script-lint.log`,
+`logs/script-dry-runs.log`).
+
+**Drill additions.**
+
+- `--tls-scram` (requires `openssl`): disposable self-signed cert (SAN
+  `IP:127.0.0.1`), `hostssl` + `scram-sha-256` with mode-0600 passfile,
+  `hostnossl` TCP rejected, `sslmode=verify-full` for psql/basebackup/
+  `primary_conninfo`, TLS verified via `pg_stat_ssl` on primary/replica1/
+  replica2 clients, both walsenders, and post-promote client. Password is
+  generated in the run dir, never printed or passed in argv; cert/key/passfile
+  are removed with the run dir.
+- `twophase_sync`: with `synchronous_standby_names='s1'` and s1 paused,
+  `BEGIN; INSERT; PREPARE TRANSACTION` blocks on `SyncRep` (prepared state is
+  local, row invisible), resumes and prepares; `COMMIT PREPARED` with s1
+  paused blocks on `SyncRep`, resumes and row 350 is visible/applied on
+  primary+s1. Dead sync standby s2 blocks `PREPARE TRANSACTION` on `SyncRep`
+  until `pg_cancel_backend` emits the C warning; the local prepared state is
+  rolled back after restoring s1, and s2 is restarted.
+- `high_load_sync`: bounded `--load-workers` (default 4, max 8) x
+  `--load-commits` (default 25, max 200, total <=1000) concurrent psql commit
+  workers (`synchronous_commit=on`) against the sync standby; parses psql
+  `	iming` per-commit latencies (min/avg/p95/max), records elapsed,
+  throughput, acked commit count, and verifies every acked row is present on
+  primary and replay-verified on s1 with matching checksum and `sync_state=sync`.
+  Fails past bounded timeout (`2*--timeout`) or the 2000 ms average-latency
+  disposable sanity bound (explicitly not a production SLA/perf gate).
+- Report adds `production_supported=false`, `tls`, `two_phase`, and
+  `high_load` fields; `--check` reports TLS mode, load plan, and new scenario
+  names. Existing steps/gates are preserved.
+
+**Live commands (inside disposable `postgres:18` container, `--network none`,
+user `postgres`, repo and `/art` read-only, `/out` writable):**
+
+```sh
+bash scripts/replication/test_replication_drills.sh   # 23 passed, 0 failed
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --work-dir /tmp/w142 --timeout 30 --report /out/sync-rep-trust.json
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --tls-scram --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --work-dir /tmp/w142 --timeout 30 --report /out/sync-rep-tls.json
+python3 scripts/ci/experimental_report.py sync-rep     /out/sync-rep-trust.json
+python3 scripts/ci/experimental_report.py sync-rep-tls /out/sync-rep-tls.json
+```
+
+**Results (W142, fresh runs, `LEFTOVER=0` in `/tmp/w142` after cleanup).**
+
+| Run | Result | Key evidence |
+|---|---|---|
+| Offline tests (postgres:18, `--network none`) | PASS 23/23 (was 19; +4 sync tests) | `logs/test-replication-drills.log` |
+| Default trust sync drill | PASS exit 0, 10 steps | `evidence/sync-rep-trust.json`, `logs/final-sync-rep-trust.log` |
+| `--tls-scram` sync drill | PASS exit 0, 11 steps | `evidence/sync-rep-tls.json`, `logs/final-sync-rep-tls.log` |
+| `experimental_report.py sync-rep` / `sync-rep-tls` | PASS (fail-closed validators) | summary output in logs/evidence |
+| `verify-all.sh --lane script-lint` / `script-dry-runs` | PASS (112 scripts bash -n, 35 shellcheck, 11 YAML/actionlint, 117 py_compile; offline suites) | `logs/script-lint.log`, `logs/script-dry-runs.log` |
+
+Key measurements:
+
+- **TLS/SCRAM (trust vs TLS):** non-SSL TCP rejected by `hostnossl`; TLSv1.3
+  on primary/replica1/replica2 clients, both walsenders (`2` TLS walsenders),
+  and post-promote client; `tls.enabled=true`,
+  `mode=self-signed-disposable`, `auth=scram-sha-256`,
+  `sslmode=verify-full`, `nonssl_rejected=true`.
+- **2PC (both runs):** `prepare_waited=true` / `prepare_wait_event=SyncRep`,
+  `commit_prepared_waited=true` / `commit_prepared_wait_event=SyncRep`,
+  `dead_standby_waited=true`, `rows_applied=1` (row 350). During the paused
+  PREPARE wait, `pg_prepared_xacts` already lists the gid while the row stays
+  invisible (matches C `PrepareTransaction` MarkAsPrepared-then-SyncRepWait);
+  the initial drill assertion expecting `count=0` was wrong and was replaced
+  by a row-invisibility check.
+- **Bounded high-load (4 workers x 25 = 100 commits):** trust run: 100/100
+  acked, elapsed 64 ms, 1562.5 commits/s, commit latency ms min 0.066 / avg
+  0.299 / p95 0.923 / max 2.160; TLS run: 100/100 acked, elapsed 60 ms,
+  1666.7 commits/s, min 0.101 / avg 0.405 / p95 1.033 / max 1.708; both
+  `sync_state=sync`, all acked rows present on primary+s1 with checksum
+  `100:6df89a1cf3906d84f616a01da2be22bf` (single-host localhost disposable
+  sanity numbers, not production throughput/latency).
+- **Regression:** all W140 steps still PASS (config validation, FIRST
+  takeover, ANY1/ANY2, remote_apply vs on, cancel warning, dead-standby
+  block, promotion acked rows `[400,401,402,403]`, timeline 1->2, inherited
+  sync-names block + clear).
+- **Errors fixed during W142 validation (drill script only, no pgrust bug):**
+  (1) `COMMIT PREPARED` combined with `SET synchronous_commit=on` in one psql
+  `-c` string ran inside an implicit transaction block and errored; changed to
+  a single `COMMIT PREPARED` statement (default `on` applies). (2) The
+  promoted-node commit probes used direct psql without TLS env in `--tls-scram`
+  mode; fixed to use the shared client env/passfile. (3) The W140 acked-row
+  query `id >= 400` overlapped high-load ids 1001+; narrowed to 400..403.
+- **CI wiring:** `.github/workflows/experimental-live-drills.yml` adds
+  `workflow_dispatch` input `sync_rep` (default true) and a `sync-rep` job
+  running offline tests, default trust sync drill, and experimental
+  `--tls-scram` sync drill in `postgres:18` (`--network none`, tmpfs `/tmp`,
+  non-root, logs copied, run dir including cert/key/passfile removed before
+  upload); `scripts/ci/experimental_report.py` adds fail-closed `sync-rep` and
+  `sync-rep-tls` validators. `actionlint`, YAML parse, script-lint, and
+  script-dry-runs pass locally; hosted dispatch has **not** run yet.
+
+**Remaining gaps after W142.** Still disposable single-host safety/semantics
+evidence, **not production HA or performance evidence**: no fencing/quorum
+manager/automatic failover, no long soak/network partitions/power-loss,
+no multi-host latency, x86_64/release/full-feature artifacts remain open, no
+pgrust primary -> native PG18 sync standby run, no pgrust cascading sync
+standby, no repeated timeline/failover chain, cert rotation/mTLS/credential
+stores unverified, and the new workflow job has not yet been dispatched hosted.
+`sync_replication_drill.sh` remains experimental/not a production HA claim;
+native PostgreSQL 18 remains the source of truth.
 
 ## Related documents
 

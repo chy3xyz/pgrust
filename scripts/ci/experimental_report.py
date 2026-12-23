@@ -14,6 +14,8 @@ Kinds:
   self-pitr          experimental pgrust -> pgrust self-PITR run
   replication-gate   gated default pgrust physical failover run
   replication-tls    experimental TLS/SCRAM + pgrust promotion run
+  sync-rep           synchronous replication live drill (trust/default path)
+  sync-rep-tls       synchronous replication live drill (--tls-scram path)
   split-brain        experimental HA split-brain/fencing characterization
 
 Exit codes: 0 valid report and summary printed, 1 validation failure,
@@ -151,6 +153,90 @@ def render_replication_tls(report, path):
              tls.get("post_promote_ssl_version")))
 
 
+def require_sync_report(report, label):
+    check(report.get("drill") == "sync_replication", "%s report has unexpected drill %r" % (label, report.get("drill")))
+    check(report.get("status") == "PASS", "%s status must be PASS, got %r" % (label, report.get("status")))
+    check(report.get("exit_code") == 0, "%s must record exit_code=0, got %r" % (label, report.get("exit_code")))
+    check(report.get("production_supported") is False, "%s must report production_supported=false" % label)
+    for name in ("start_primary", "basebackup_and_standbys", "config_validation",
+                 "priority_takeover", "quorum", "remote_apply", "cancel_wait",
+                 "twophase_sync", "high_load_sync", "promotion_rpo0"):
+        step = step_by_name(report, name)
+        check(step.get("status") == "PASS", "%s step %s must be PASS, got %r" % (label, name, step.get("status")))
+    two_phase = report.get("two_phase", {})
+    check(two_phase.get("prepare_waited") is True, "%s must record PREPARE TRANSACTION SyncRep wait" % label)
+    check(two_phase.get("prepare_wait_event") == "SyncRep", "%s PREPARE wait event must be SyncRep, got %r" % (label, two_phase.get("prepare_wait_event")))
+    check(two_phase.get("commit_prepared_waited") is True, "%s must record COMMIT PREPARED SyncRep wait" % label)
+    check(two_phase.get("commit_prepared_wait_event") == "SyncRep", "%s COMMIT PREPARED wait event must be SyncRep, got %r" % (label, two_phase.get("commit_prepared_wait_event")))
+    check(two_phase.get("dead_standby_waited") is True, "%s must record dead-standby 2PC SyncRep wait" % label)
+    check((two_phase.get("rows_applied") or 0) >= 1, "%s must verify the 2PC row applied after COMMIT PREPARED" % label)
+    load = report.get("high_load", {})
+    check(load.get("total_commits", 0) >= 1, "%s high-load must commit at least 1 row" % label)
+    check(load.get("acked_commits") == load.get("total_commits"), "%s high-load acked commits must equal total commits" % label)
+    check(load.get("all_rows_present_primary") is True, "%s high-load acked rows must be present on primary" % label)
+    check(load.get("all_rows_present_standby") is True, "%s high-load acked rows must be present on sync standby" % label)
+    check(load.get("sync_standby_state") == "sync", "%s high-load sync standby state must be sync, got %r" % (label, load.get("sync_standby_state")))
+    check(load.get("latency_ms_avg", 0) <= load.get("avg_latency_threshold_ms", 0), "%s high-load average latency exceeded its sanity bound" % label)
+    check(load.get("elapsed_ms", 0) > 0, "%s high-load must record elapsed_ms" % label)
+    tls = report.get("tls", {})
+    if label.endswith("TLS/SCRAM"):
+        step = step_by_name(report, "tls_scram")
+        check(step.get("status") == "PASS", "sync-rep-tls tls_scram step must be PASS")
+        check(tls.get("enabled") is True, "sync-rep-tls must report tls.enabled=true")
+        check(tls.get("mode") == "self-signed-disposable", "sync-rep-tls TLS mode must be self-signed-disposable, got %r" % tls.get("mode"))
+        check(tls.get("auth") == "scram-sha-256", "sync-rep-tls TLS auth must be scram-sha-256, got %r" % tls.get("auth"))
+        check(tls.get("sslmode") == "verify-full", "sync-rep-tls sslmode must be verify-full, got %r" % tls.get("sslmode"))
+        check(tls.get("nonssl_rejected") is True, "sync-rep-tls must reject non-SSL TCP")
+        check(tls.get("walsender_ssl") is True, "sync-rep-tls must observe TLS walsenders")
+        for key in ("client_ssl_version", "replica1_client_ssl_version",
+                    "replica2_client_ssl_version", "walsender_tls_version",
+                    "post_promote_ssl_version"):
+            check(bool(tls.get(key)), "sync-rep-tls must record %s" % key)
+    else:
+        check(tls.get("enabled") is False, "sync-rep default run must report tls.enabled=false")
+    return load, two_phase, tls
+
+
+def render_sync_rep(report, path):
+    load, two_phase, tls = require_sync_report(report, "sync-rep")
+    summary_header("Synchronous replication live drill (default trust path)", path)
+    print("- Result: **PASS** (exit_code=0); disposable pgrust primary + two standbys; `production_supported=false`; not production HA/failover evidence.")
+    print("- 2PC: PREPARE waited=%s (%s), COMMIT PREPARED waited=%s (%s), dead-standby PREPARE waited=%s, rows_applied=%s."
+          % (two_phase.get("prepare_waited"), two_phase.get("prepare_wait_event"),
+             two_phase.get("commit_prepared_waited"), two_phase.get("commit_prepared_wait_event"),
+             two_phase.get("dead_standby_waited"), two_phase.get("rows_applied")))
+    print("- Bounded high-load: workers=%s x commits=%s total=%s acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p95=%s max=%s (sanity bound %sms, not a production SLA); all_rows primary=%s standby=%s sync_state=%s."
+          % (load.get("workers"), load.get("commits_per_worker"), load.get("total_commits"),
+             load.get("acked_commits"), load.get("elapsed_ms"), load.get("commits_per_second"),
+             load.get("latency_ms_min"), load.get("latency_ms_avg"), load.get("latency_ms_p95"),
+             load.get("latency_ms_max"), load.get("avg_latency_threshold_ms"),
+             load.get("all_rows_present_primary"), load.get("all_rows_present_standby"),
+             load.get("sync_standby_state")))
+    print("- TLS: enabled=%s (default trust path)." % tls.get("enabled"))
+
+
+def render_sync_rep_tls(report, path):
+    load, two_phase, tls = require_sync_report(report, "sync-rep-tls TLS/SCRAM")
+    summary_header("Synchronous replication live drill (--tls-scram path)", path)
+    print("- Result: **PASS** (exit_code=0); disposable pgrust primary + two standbys over TLS/SCRAM; `production_supported=false`; not production HA/failover evidence.")
+    print("- TLS/SCRAM: enabled=%s mode=%s auth=%s sslmode=%s nonssl_rejected=%s client=%s replica1=%s replica2=%s walsender=%s post_promote=%s."
+          % (tls.get("enabled"), tls.get("mode"), tls.get("auth"), tls.get("sslmode"),
+             tls.get("nonssl_rejected"), tls.get("client_ssl_version"),
+             tls.get("replica1_client_ssl_version"), tls.get("replica2_client_ssl_version"),
+             tls.get("walsender_tls_version"), tls.get("post_promote_ssl_version")))
+    print("- 2PC: PREPARE waited=%s (%s), COMMIT PREPARED waited=%s (%s), dead-standby PREPARE waited=%s, rows_applied=%s."
+          % (two_phase.get("prepare_waited"), two_phase.get("prepare_wait_event"),
+             two_phase.get("commit_prepared_waited"), two_phase.get("commit_prepared_wait_event"),
+             two_phase.get("dead_standby_waited"), two_phase.get("rows_applied")))
+    print("- Bounded high-load: workers=%s x commits=%s total=%s acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p95=%s max=%s (sanity bound %sms, not a production SLA); all_rows primary=%s standby=%s sync_state=%s."
+          % (load.get("workers"), load.get("commits_per_worker"), load.get("total_commits"),
+             load.get("acked_commits"), load.get("elapsed_ms"), load.get("commits_per_second"),
+             load.get("latency_ms_min"), load.get("latency_ms_avg"), load.get("latency_ms_p95"),
+             load.get("latency_ms_max"), load.get("avg_latency_threshold_ms"),
+             load.get("all_rows_present_primary"), load.get("all_rows_present_standby"),
+             load.get("sync_standby_state")))
+
+
 def render_split_brain(report, path):
     check(report.get("drill") == "ha_splitbrain_fencing", "split-brain report has unexpected drill %r" % report.get("drill"))
     check(report.get("status") == "PASS", "HA split-brain status must be PASS, got %r" % report.get("status"))
@@ -181,6 +267,8 @@ RENDERERS = {
     "self-pitr": render_self_pitr,
     "replication-gate": render_replication_gate,
     "replication-tls": render_replication_tls,
+    "sync-rep": render_sync_rep,
+    "sync-rep-tls": render_sync_rep_tls,
     "split-brain": render_split_brain,
 }
 

@@ -19,6 +19,18 @@
 #      verify acked rows survive and timeline bumps; a promoted node with
 #      synchronous_standby_names still set blocks until the GUC is cleared,
 #      then wakes and commits normally.
+#   7. --tls-scram (optional): disposable self-signed cert (SAN IP:127.0.0.1),
+#      hostssl + scram-sha-256 with mode-0600 passfile, sslmode=verify-full,
+#      hostnossl TCP rejected, and TLS verified via pg_stat_ssl on clients and
+#      both walsenders. Passwords/cert/key/passfile are never printed and are
+#      removed with the run dir.
+#   8. 2PC sync wait: PREPARE TRANSACTION and COMMIT PREPARED block on SyncRep
+#      while the sync standby is paused, then complete; a dead sync standby
+#      also blocks a prepared transaction (no silent RPO>0 success).
+#   9. Bounded concurrent high-load commits against the sync standby: measure
+#      per-commit latency/throughput, verify every acknowledged row is present
+#      on primary and replay-verified on the sync standby. This is a small
+#      disposable sanity load, not a production performance/soak gate.
 #
 # This is disposable-artifact validation of the synchronous-commit safety
 # property (an acknowledged commit has been flushed/applied by the synced
@@ -38,6 +50,11 @@
 #   --work-dir DIR           Writable work dir for disposable clusters.
 #   --report FILE            Write the JSON report to FILE (also stdout).
 #   --timeout SEC            Per-wait timeout in seconds (default 30).
+#   --tls-scram              Disposable-only TLS + SCRAM mode (requires
+#                            openssl; self-signed cert, hostssl + scram-sha-256,
+#                            mode-0600 passfile, sslmode=verify-full).
+#   --load-workers N         Concurrent high-load commit workers (default 4).
+#   --load-commits N         Commits per worker in the high-load step (default 25).
 #   --keep                   Keep the run directory on exit.
 #   --check                  Validate tools/versions/ports/work dir and print
 #                            the planned scenarios; start no server, write
@@ -59,9 +76,48 @@ REPORT_FILE=${REPL_REPORT_FILE:-}
 KEEP=0
 CHECK_ONLY=0
 TIMEOUT=30
+TLS_SCRAM=0
+LOAD_WORKERS=${REPL_LOAD_WORKERS:-4}
+LOAD_COMMITS=${REPL_LOAD_COMMITS:-25}
+LOAD_MAX_AVG_MS=2000
 PRIMARY_PORT=55452
 REPLICA1_PORT=55453
 REPLICA2_PORT=55454
+
+TLS_ROLE=pgrust_drill_repl
+TLS_CERT=""
+TLS_KEY=""
+TLS_PASSFILE=""
+TLS_MODE=disabled
+TLS_AUTH=trust
+TLS_SSLMODE=""
+TLS_CLIENT_VERSION=""
+TLS_REPLICA1_CLIENT_VERSION=""
+TLS_REPLICA2_CLIENT_VERSION=""
+TLS_WALSENDER_SSL=0
+TLS_WALSENDER_TLS_VERSION=""
+TLS_NONSSL_REJECTED=0
+TLS_POST_PROMOTE_VERSION=""
+OPENSSL_BIN=""
+CLIENT_USER=postgres
+CLIENT_ENV=(env PGCONNECT_TIMEOUT=10)
+
+TWOPHASE_PREPARE_WAITED=0
+TWOPHASE_PREPARE_WAIT_EVENT=""
+TWOPHASE_COMMIT_WAITED=0
+TWOPHASE_COMMIT_WAIT_EVENT=""
+TWOPHASE_DEAD_STANDBY_WAITED=0
+TWOPHASE_ROWS=0
+LOAD_ELAPSED_MS=0
+LOAD_COMMITS_PER_SEC="0"
+LOAD_MIN_MS="0"
+LOAD_AVG_MS="0"
+LOAD_P95_MS="0"
+LOAD_MAX_MS="0"
+LOAD_ALL_PRIMARY=0
+LOAD_ALL_STANDBY=0
+LOAD_ACKED=0
+LOAD_SYNC_STATE=""
 
 PG_PSQL=""
 PG_BASEBACKUP=""
@@ -86,8 +142,10 @@ Usage: sync_replication_drill.sh [options]
 Disposable live synchronous-replication drill: pgrust primary + two pgrust
 standbys covering synchronous_standby_names validation, FIRST priority
 takeover, ANY quorum, remote_apply vs on with replay paused, SyncRep cancel,
-dead-standby blocking, promotion RPO=0 for acked commits, and clearing sync
-config on the promoted node.
+dead-standby blocking, promotion RPO=0 for acked commits, clearing sync
+config on the promoted node, optional --tls-scram TLS/SCRAM verification,
+2PC (PREPARE/COMMIT PREPARED) sync waits, and a bounded concurrent high-load
+commit latency/throughput sanity check.
 
 Options:
   --pg-bin DIR             Official PostgreSQL 18 bin dir with psql,
@@ -100,6 +158,15 @@ Options:
   --work-dir DIR           Writable directory for disposable clusters.
   --report FILE            Write the JSON report to FILE (stdout gets it too).
   --timeout SEC            Wait timeout in seconds for sync/catch-up steps.
+  --tls-scram              Disposable-only TLS + SCRAM drill: generate a
+                           self-signed cert (SAN IP:127.0.0.1), hostssl +
+                           scram-sha-256 with a mode-0600 passfile, reject
+                           non-SSL TCP, and use sslmode=verify-full. Requires
+                           openssl; no password is printed or passed in argv.
+  --load-workers N         Concurrent commit workers for the bounded
+                           high-load sync step (default 4, range 1..8).
+  --load-commits N         Commits per worker (default 25, range 1..200;
+                           workers*commits <= 1000).
   --keep                   Keep the disposable run directory on exit.
   --check                  Validate tools/versions/ports/work dir and print
                            the planned scenarios without starting a server or
@@ -113,7 +180,11 @@ Notes:
     only on disposable clusters to verify synchronous-commit RPO=0 for acked
     commits and honest sync-state reset behavior. It is not production HA
     evidence: no fencing, no automatic failover, no quorum manager, no soak.
-  - Passwords are never used; disposable clusters use trust on 127.0.0.1.
+  - By default no passwords are used; disposable clusters use trust on
+    127.0.0.1. With --tls-scram a random disposable SCRAM password is
+    generated and kept only in a mode-0600 passfile inside the run dir.
+  - This is disposable safety/semantics validation, not production HA,
+    failover, fencing, quorum-manager, soak, or performance evidence.
 EOF
 }
 
@@ -229,6 +300,28 @@ while [ $# -gt 0 ]; do
             TIMEOUT=${1#*=}
             shift
             ;;
+        --tls-scram)
+            TLS_SCRAM=1
+            shift
+            ;;
+        --load-workers)
+            need_value "$1" "$#"
+            LOAD_WORKERS=$2
+            shift 2
+            ;;
+        --load-workers=*)
+            LOAD_WORKERS=${1#*=}
+            shift
+            ;;
+        --load-commits)
+            need_value "$1" "$#"
+            LOAD_COMMITS=$2
+            shift 2
+            ;;
+        --load-commits=*)
+            LOAD_COMMITS=${1#*=}
+            shift
+            ;;
         --keep)
             KEEP=1
             shift
@@ -252,6 +345,31 @@ case "$TIMEOUT" in
 esac
 if [ "$TIMEOUT" -lt 1 ] || [ "$TIMEOUT" -gt 600 ]; then
     usage_error "--timeout must be between 1 and 600 seconds"
+fi
+case "$LOAD_WORKERS" in
+    ''|*[!0-9]*) usage_error "--load-workers must be an integer" ;;
+esac
+if [ "$LOAD_WORKERS" -lt 1 ] || [ "$LOAD_WORKERS" -gt 8 ]; then
+    usage_error "--load-workers must be between 1 and 8"
+fi
+case "$LOAD_COMMITS" in
+    ''|*[!0-9]*) usage_error "--load-commits must be an integer" ;;
+esac
+if [ "$LOAD_COMMITS" -lt 1 ] || [ "$LOAD_COMMITS" -gt 200 ]; then
+    usage_error "--load-commits must be between 1 and 200"
+fi
+if [ $((LOAD_WORKERS * LOAD_COMMITS)) -gt 1000 ]; then
+    usage_error "--load-workers * --load-commits must be <= 1000"
+fi
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    TLS_MODE="self-signed-disposable"
+    TLS_AUTH="scram-sha-256"
+    TLS_SSLMODE="verify-full"
+    if command -v openssl >/dev/null 2>&1; then
+        OPENSSL_BIN=$(command -v openssl)
+    else
+        usage_error "--tls-scram requires openssl to generate a disposable self-signed certificate/key"
+    fi
 fi
 
 for spec in "primary:$PRIMARY_PORT" "replica1:$REPLICA1_PORT" "replica2:$REPLICA2_PORT"; do
@@ -347,7 +465,13 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     printf 'pgrust_share: %s\n' "$PGRUST_SHARE"
     printf 'ports: primary=%s replica1=%s replica2=%s\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
     printf 'work_dir: %s\n' "$WORK_DIR"
-    printf 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset\n'
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        printf 'tls: enabled mode=%s auth=%s sslmode=%s\n' "$TLS_MODE" "$TLS_AUTH" "$TLS_SSLMODE"
+    else
+        printf 'tls: disabled (localhost trust)\n'
+    fi
+    printf 'load: workers=%s commits_per_worker=%s total=%s\n' "$LOAD_WORKERS" "$LOAD_COMMITS" "$((LOAD_WORKERS * LOAD_COMMITS))"
+    printf 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency\n'
     exit 0
 fi
 
@@ -357,6 +481,11 @@ fi
 
 info "sync_replication_drill: $PGRUST_VERSION / $PGRUST_INITDB_VERSION / $PG_TOOLS_VERSION"
 info "ports: primary=$PRIMARY_PORT replica1=$REPLICA1_PORT replica2=$REPLICA2_PORT"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    info "tls: enabled mode=$TLS_MODE auth=$TLS_AUTH sslmode=$TLS_SSLMODE (self-signed cert + generated passfile in disposable run dir; secret not printed)"
+else
+    info "tls: disabled (localhost trust)"
+fi
 
 RUN_DIR=$(mktemp -d "$WORK_DIR/sync-rep-drill.XXXXXX")
 STEPS_FILE="$RUN_DIR/steps.tsv"
@@ -375,14 +504,75 @@ export PGRUST_PGSHAREDIR="$PGRUST_SHARE"
 export RUST_MIN_STACK=${RUST_MIN_STACK:-33554432}
 ulimit -s 65520 2>/dev/null || true
 
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    mkdir -p "$RUN_DIR/tls" || die "cannot create TLS run subdirectory"
+    TLS_CERT="$RUN_DIR/tls/server.crt"
+    TLS_KEY="$RUN_DIR/tls/server.key"
+    TLS_PASSFILE="$RUN_DIR/tls/pgpass"
+    info "generating disposable self-signed TLS certificate (SAN IP:127.0.0.1)"
+    if ! "$OPENSSL_BIN" req -new -x509 -days 1 -nodes -newkey rsa:2048 \
+        -keyout "$TLS_KEY" -out "$TLS_CERT" -subj "/CN=127.0.0.1" \
+        -addext "subjectAltName=IP:127.0.0.1" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        >"$RUN_DIR/tls/openssl.log" 2>&1; then
+        tail -n 40 "$RUN_DIR/tls/openssl.log" >&2 || true
+        die "openssl failed to generate disposable TLS certificate"
+    fi
+    chmod 600 "$TLS_KEY"
+    chmod 644 "$TLS_CERT"
+    TLS_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate disposable TLS/SCRAM password"
+    umask 077
+    printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
+        "$PRIMARY_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
+        "$REPLICA1_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
+        "$REPLICA2_PORT" "$TLS_ROLE" "$TLS_PASSWORD" >"$TLS_PASSFILE" || die "cannot write disposable passfile"
+    chmod 600 "$TLS_PASSFILE"
+    CLIENT_USER=$TLS_ROLE
+    CLIENT_ENV=(env PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" PGCONNECT_TIMEOUT=10)
+else
+    CLIENT_USER=postgres
+    CLIENT_ENV=(env PGCONNECT_TIMEOUT=10)
+fi
+
+socket_psql() {
+    local port=$1
+    shift
+    "$PG_PSQL" -X -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$port" -U postgres -d postgres -At "$@"
+}
+client_psql() {
+    local port=$1
+    shift
+    "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$port" -U "$CLIENT_USER" -d postgres -At "$@"
+}
 p_sql() {
-    "$PG_PSQL" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -d postgres -At "$@"
+    client_psql "$PRIMARY_PORT" "$@"
 }
 r1_sql() {
-    "$PG_PSQL" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$REPLICA1_PORT" -U postgres -d postgres -At "$@"
+    client_psql "$REPLICA1_PORT" "$@"
 }
 r2_sql() {
-    "$PG_PSQL" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$REPLICA2_PORT" -U postgres -d postgres -At "$@"
+    client_psql "$REPLICA2_PORT" "$@"
+}
+
+conninfo_value() {
+    local v=$1
+    v=${v//\\/\\\\}
+    v=${v//\'/\\\'}
+    printf "'%s'" "$v"
+}
+
+# shellcheck disable=SC2329
+json_bool() {
+    if [ "$1" -eq 1 ]; then printf 'true'; else printf 'false'; fi
+}
+
+now_epoch_ms() {
+    local ns
+    ns=$(date +%s%N 2>/dev/null || true)
+    case "$ns" in
+        ''|*[!0-9]*) printf '%s000\n' "$(date +%s)" ;;
+        *) printf '%s\n' "$((ns / 1000000))" ;;
+    esac
 }
 
 pids_of() {
@@ -455,7 +645,23 @@ write_report() {
         printf '  "pg_tools_version": "%s",\n' "$(json_escape "$PG_TOOLS_VERSION")"
         printf '  "pgrust_version": "%s",\n' "$(json_escape "$PGRUST_VERSION")"
         printf '  "primary_version_line": "%s",\n' "$(json_escape "${PRIMARY_VERSION_LINE:-}")"
+        printf '  "production_supported": false,\n'
         printf '  "ports": {"primary": %s, "replica1": %s, "replica2": %s},\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
+        printf '  "tls": {"enabled": %s, "mode": "%s", "auth": "%s", "sslmode": "%s", "nonssl_rejected": %s, "client_ssl_version": "%s", "replica1_client_ssl_version": "%s", "replica2_client_ssl_version": "%s", "walsender_ssl": %s, "walsender_tls_version": "%s", "post_promote_ssl_version": "%s"},\n' \
+            "$(json_bool "$TLS_SCRAM")" "$(json_escape "$TLS_MODE")" "$(json_escape "$TLS_AUTH")" \
+            "$(json_escape "$TLS_SSLMODE")" "$(json_bool "$TLS_NONSSL_REJECTED")" \
+            "$(json_escape "$TLS_CLIENT_VERSION")" "$(json_escape "$TLS_REPLICA1_CLIENT_VERSION")" \
+            "$(json_escape "$TLS_REPLICA2_CLIENT_VERSION")" "$(json_bool "$TLS_WALSENDER_SSL")" \
+            "$(json_escape "$TLS_WALSENDER_TLS_VERSION")" "$(json_escape "$TLS_POST_PROMOTE_VERSION")"
+        printf '  "two_phase": {"prepare_waited": %s, "prepare_wait_event": "%s", "commit_prepared_waited": %s, "commit_prepared_wait_event": "%s", "dead_standby_waited": %s, "rows_applied": %s},\n' \
+            "$(json_bool "$TWOPHASE_PREPARE_WAITED")" "$(json_escape "$TWOPHASE_PREPARE_WAIT_EVENT")" \
+            "$(json_bool "$TWOPHASE_COMMIT_WAITED")" "$(json_escape "$TWOPHASE_COMMIT_WAIT_EVENT")" \
+            "$(json_bool "$TWOPHASE_DEAD_STANDBY_WAITED")" "$TWOPHASE_ROWS"
+        printf '  "high_load": {"workers": %s, "commits_per_worker": %s, "total_commits": %s, "acked_commits": %s, "elapsed_ms": %s, "commits_per_second": %s, "latency_ms_min": %s, "latency_ms_avg": %s, "latency_ms_p95": %s, "latency_ms_max": %s, "avg_latency_threshold_ms": %s, "bounded_timeout_seconds": %s, "all_rows_present_primary": %s, "all_rows_present_standby": %s, "sync_standby_state": "%s"},\n' \
+            "$LOAD_WORKERS" "$LOAD_COMMITS" "$((LOAD_WORKERS * LOAD_COMMITS))" "$LOAD_ACKED" \
+            "$LOAD_ELAPSED_MS" "$LOAD_COMMITS_PER_SEC" "$LOAD_MIN_MS" "$LOAD_AVG_MS" \
+            "$LOAD_P95_MS" "$LOAD_MAX_MS" "$LOAD_MAX_AVG_MS" "$((TIMEOUT * 2))" \
+            "$(json_bool "$LOAD_ALL_PRIMARY")" "$(json_bool "$LOAD_ALL_STANDBY")" "$(json_escape "$LOAD_SYNC_STATE")"
         printf '  "steps": [\n'
         if [ -f "$STEPS_FILE" ]; then
             while IFS='	' read -r s_status s_name s_detail s_secs; do
@@ -545,7 +751,7 @@ wait_ready_port() {
     local data=$4
     local end=$(( $(date +%s) + TIMEOUT * 2 ))
     while :; do
-        if "$PG_PSQL" -X -h 127.0.0.1 -p "$port" -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
+        if socket_psql "$port" -c "SELECT 1" >/dev/null 2>&1; then
             return 0
         fi
         if [ -n "$data" ] && [ -z "$(pids_of "$data")" ]; then
@@ -563,7 +769,7 @@ wait_ready_port() {
 start_background_commit() {
     local out=$1
     local sql=$2
-    "$PG_PSQL" -X -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -d postgres -At \
+    "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At \
         -c "$sql" >"$out" 2>&1 &
     PENDING_CLIENT_PID=$!
 }
@@ -614,10 +820,16 @@ start_replica_process() {
     local data=$1
     local log=$2
     local port=$3
+    local conninfo=$4
+    local args=(-D "$data" -k "$SOCKET_DIR" -p "$port" \
+        -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000 \
+        -c "primary_conninfo=$conninfo")
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        args+=(-c ssl=on -c "ssl_cert_file=$TLS_CERT" -c "ssl_key_file=$TLS_KEY" -c password_encryption=scram-sha-256)
+    fi
     (
         cd "$RUN_DIR"
-        exec "$PGRUST_POSTGRES" -D "$data" -k "$SOCKET_DIR" -p "$port" \
-            -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000
+        exec "$PGRUST_POSTGRES" "${args[@]}"
     ) >>"$log" 2>&1 &
 }
 
@@ -625,9 +837,15 @@ start_replica_process() {
 
 CURRENT_STEP="prepare_clusters"
 t0=$(now_ms)
-"$PGRUST_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 \
-    -U postgres -A trust --data-checksums >"$LOG_DIR/primary-initdb.log" 2>&1 \
-    || die "pgrust initdb failed (see $LOG_DIR/primary-initdb.log)"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    "$PGRUST_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 \
+        -U postgres --auth-local=trust --auth-host=scram-sha-256 --data-checksums >"$LOG_DIR/primary-initdb.log" 2>&1 \
+        || die "pgrust initdb failed (see $LOG_DIR/primary-initdb.log)"
+else
+    "$PGRUST_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 \
+        -U postgres -A trust --data-checksums >"$LOG_DIR/primary-initdb.log" 2>&1 \
+        || die "pgrust initdb failed (see $LOG_DIR/primary-initdb.log)"
+fi
 cat >> "$PRIMARY_DATA/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
 port = $PRIMARY_PORT
@@ -635,21 +853,45 @@ unix_socket_directories = '$SOCKET_DIR'
 wal_level = replica
 max_wal_senders = 10
 max_replication_slots = 10
+max_prepared_transactions = 10
 hot_standby = on
 wal_receiver_status_interval = 1
 log_min_messages = debug1
 EOF
-cat > "$PRIMARY_DATA/pg_hba.conf" <<EOF
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    cat > "$PRIMARY_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+else
+    cat > "$PRIMARY_DATA/pg_hba.conf" <<EOF
 local all all trust
 host all all 127.0.0.1/32 trust
 host replication all 127.0.0.1/32 trust
 EOF
+fi
+PRIMARY_ARGS=(-D "$PRIMARY_DATA" -k "$SOCKET_DIR" -p "$PRIMARY_PORT" \
+    -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000)
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    PRIMARY_ARGS+=(-c ssl=on -c "ssl_cert_file=$TLS_CERT" -c "ssl_key_file=$TLS_KEY" -c password_encryption=scram-sha-256)
+fi
 (
     cd "$RUN_DIR"
-    exec "$PGRUST_POSTGRES" -D "$PRIMARY_DATA" -k "$SOCKET_DIR" -p "$PRIMARY_PORT" \
-        -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000
+    exec "$PGRUST_POSTGRES" "${PRIMARY_ARGS[@]}"
 ) >"$PRIMARY_LOG" 2>&1 &
 wait_ready_port "$PRIMARY_PORT" "primary" "$PRIMARY_LOG" "$PRIMARY_DATA"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    info "creating disposable TLS/SCRAM role $TLS_ROLE (superuser/replication, password not printed)"
+    if ! printf 'CREATE ROLE %s LOGIN SUPERUSER REPLICATION PASSWORD %s;\n' \
+        "$TLS_ROLE" "'$TLS_PASSWORD'" | socket_psql "$PRIMARY_PORT" -q >"$RUN_DIR/tls/role-setup.out" 2>&1; then
+        tail -n 40 "$RUN_DIR/tls/role-setup.out" >&2 || true
+        die "failed to create disposable TLS/SCRAM role on primary"
+    fi
+    unset TLS_PASSWORD
+fi
 PRIMARY_VERSION_LINE=$(p_sql -c "SELECT version()" 2>/dev/null || true)
 case "$PRIMARY_VERSION_LINE" in
     *pgrust*) ;;
@@ -661,14 +903,32 @@ record_step "start_primary" "PASS" "$PRIMARY_VERSION_LINE" "$(( $(now_ms) - t0 )
 
 CURRENT_STEP="basebackup_and_standbys"
 t0=$(now_ms)
-"$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -D "$R1_DATA" \
-    -X stream -c fast -w >"$LOG_DIR/r1-basebackup.log" 2>&1 \
-    || die "pg_basebackup for s1 failed"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+        "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -D "$R1_DATA" \
+        -X stream -c fast -w >"$LOG_DIR/r1-basebackup.log" 2>&1; then
+        tail -n 40 "$LOG_DIR/r1-basebackup.log" >&2 || true
+        die "pg_basebackup for s1 failed"
+    fi
+else
+    "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -D "$R1_DATA" \
+        -X stream -c fast -w >"$LOG_DIR/r1-basebackup.log" 2>&1 \
+        || die "pg_basebackup for s1 failed"
+fi
 "$PG_VERIFYBACKUP" "$R1_DATA" >"$LOG_DIR/r1-verifybackup.log" 2>&1 \
     || die "pg_verifybackup for s1 failed"
-"$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -D "$R2_DATA" \
-    -X stream -c fast -w >"$LOG_DIR/r2-basebackup.log" 2>&1 \
-    || die "pg_basebackup for s2 failed"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+        "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -D "$R2_DATA" \
+        -X stream -c fast -w >"$LOG_DIR/r2-basebackup.log" 2>&1; then
+        tail -n 40 "$LOG_DIR/r2-basebackup.log" >&2 || true
+        die "pg_basebackup for s2 failed"
+    fi
+else
+    "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -D "$R2_DATA" \
+        -X stream -c fast -w >"$LOG_DIR/r2-basebackup.log" 2>&1 \
+        || die "pg_basebackup for s2 failed"
+fi
 "$PG_VERIFYBACKUP" "$R2_DATA" >"$LOG_DIR/r2-verifybackup.log" 2>&1 \
     || die "pg_verifybackup for s2 failed"
 
@@ -676,39 +936,60 @@ t0=$(now_ms)
 # standby cloned from a primary that had the setting in postgresql.conf. This
 # lets the promoted-node step prove a promoted server still configured as a
 # sync primary blocks until the GUC is cleared (no automatic reset).
-cat > "$R1_DATA/pg_hba.conf" <<EOF
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    cat > "$R1_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+    cat > "$R2_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+    R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s1 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
+    R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s2 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
+else
+    cat > "$R1_DATA/pg_hba.conf" <<EOF
 local all all trust
 host all all 127.0.0.1/32 trust
 host replication all 127.0.0.1/32 trust
 EOF
+    cat > "$R2_DATA/pg_hba.conf" <<EOF
+local all all trust
+host all all 127.0.0.1/32 trust
+host replication all 127.0.0.1/32 trust
+EOF
+    R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s1 connect_timeout=10"
+    R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s2 connect_timeout=10"
+fi
 cat >> "$R1_DATA/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
 port = $REPLICA1_PORT
 unix_socket_directories = '$SOCKET_DIR'
 hot_standby = on
+max_prepared_transactions = 10
 wal_receiver_status_interval = 1
 synchronous_standby_names = 's1'
 log_min_messages = debug1
-primary_conninfo = 'host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s1 connect_timeout=10'
 EOF
 : > "$R1_DATA/standby.signal"
-cat > "$R2_DATA/pg_hba.conf" <<EOF
-local all all trust
-host all all 127.0.0.1/32 trust
-host replication all 127.0.0.1/32 trust
-EOF
 cat >> "$R2_DATA/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
 port = $REPLICA2_PORT
 unix_socket_directories = '$SOCKET_DIR'
 hot_standby = on
+max_prepared_transactions = 10
 wal_receiver_status_interval = 1
 log_min_messages = debug1
-primary_conninfo = 'host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s2 connect_timeout=10'
 EOF
 : > "$R2_DATA/standby.signal"
-start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT"
-start_replica_process "$R2_DATA" "$R2_LOG" "$REPLICA2_PORT"
+start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$R1_CONNINFO"
+start_replica_process "$R2_DATA" "$R2_LOG" "$REPLICA2_PORT" "$R2_CONNINFO"
 wait_ready_port "$REPLICA1_PORT" "replica s1" "$R1_LOG" "$R1_DATA"
 wait_ready_port "$REPLICA2_PORT" "replica s2" "$R2_LOG" "$R2_DATA"
 r1_in_recovery=$(r1_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)
@@ -719,6 +1000,49 @@ fi
 wait_for_sql "two streaming standbys" "$TIMEOUT" \
     "SELECT (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming') = 2" "t"
 record_step "basebackup_and_standbys" "PASS" "official pg_basebackup + pg_verifybackup for s1,s2; both in recovery and streaming" "$(( $(now_ms) - t0 ))"
+
+# --- TLS / SCRAM verification ----------------------------------------------
+
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    CURRENT_STEP="tls_scram"
+    t0=$(now_ms)
+    if PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=disable "$PG_PSQL" -X -w \
+        -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$TLS_ROLE" -d postgres \
+        -At -c "SELECT 1" >"$RUN_DIR/tls/nonssl-client.log" 2>&1; then
+        die "hostnossl rule did not reject a non-SSL TCP connection"
+    fi
+    TLS_NONSSL_REJECTED=1
+    TLS_CLIENT_ROW=$(p_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect primary client TLS state: $TLS_CLIENT_ROW"
+    TLS_CLIENT_SSL=${TLS_CLIENT_ROW%%|*}
+    TLS_CLIENT_VERSION=${TLS_CLIENT_ROW#*|}
+    if [ "$TLS_CLIENT_SSL" != "t" ] || [ -z "$TLS_CLIENT_VERSION" ]; then
+        die "primary client connection is not using TLS (got '$TLS_CLIENT_ROW')"
+    fi
+    TLS_R1_ROW=$(r1_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect replica1 client TLS state: $TLS_R1_ROW"
+    TLS_R1_SSL=${TLS_R1_ROW%%|*}
+    TLS_REPLICA1_CLIENT_VERSION=${TLS_R1_ROW#*|}
+    if [ "$TLS_R1_SSL" != "t" ] || [ -z "$TLS_REPLICA1_CLIENT_VERSION" ]; then
+        die "replica1 client connection is not using TLS (got '$TLS_R1_ROW')"
+    fi
+    TLS_R2_ROW=$(r2_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect replica2 client TLS state: $TLS_R2_ROW"
+    TLS_R2_SSL=${TLS_R2_ROW%%|*}
+    TLS_REPLICA2_CLIENT_VERSION=${TLS_R2_ROW#*|}
+    if [ "$TLS_R2_SSL" != "t" ] || [ -z "$TLS_REPLICA2_CLIENT_VERSION" ]; then
+        die "replica2 client connection is not using TLS (got '$TLS_R2_ROW')"
+    fi
+    TLS_WALSENDER_ROW=$(p_sql -F '|' -c "SELECT count(*), coalesce(max(s.version), '') FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE s.ssl" 2>&1) || die "cannot inspect walsender TLS state: $TLS_WALSENDER_ROW"
+    TLS_WALSENDER_COUNT=${TLS_WALSENDER_ROW%%|*}
+    TLS_WALSENDER_TLS_VERSION=${TLS_WALSENDER_ROW#*|}
+    if [ "$TLS_WALSENDER_COUNT" != "2" ]; then
+        die "expected 2 TLS walsenders, got count='$TLS_WALSENDER_COUNT' (row='$TLS_WALSENDER_ROW')"
+    fi
+    TLS_WALSENDER_SSL=1
+    case "$TLS_WALSENDER_TLS_VERSION" in
+        TLSv1.2*|TLSv1.3*) ;;
+        *) die "unexpected walsender TLS version '$TLS_WALSENDER_TLS_VERSION'" ;;
+    esac
+    record_step "tls_scram" "PASS" "non-SSL TCP rejected by hostnossl; scram-sha-256 + mode-0600 passfile; sslmode=verify-full; primary client ssl=t ($TLS_CLIENT_VERSION); replica1 ssl=t ($TLS_REPLICA1_CLIENT_VERSION); replica2 ssl=t ($TLS_REPLICA2_CLIENT_VERSION); 2 walsenders ssl=t ($TLS_WALSENDER_TLS_VERSION); self-signed disposable cert SAN IP:127.0.0.1" "$(( $(now_ms) - t0 ))"
+fi
 
 # --- Step 2: synchronous_standby_names validation --------------------------
 
@@ -777,7 +1101,7 @@ if [ "$(r2_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 100" 2>/dev/
     die "s2 did not apply priority takeover row 100"
 fi
 # Restart s1 so the quorum and remote_apply steps have two standbys again.
-start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT"
+start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$R1_CONNINFO"
 wait_ready_port "$REPLICA1_PORT" "restarted s1" "$R1_LOG" "$R1_DATA"
 wait_for_sql "s1 reconnects streaming" "$TIMEOUT" \
     "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming') = 1" "t"
@@ -910,6 +1234,237 @@ if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 320" 2>/dev/
 fi
 record_step "cancel_wait" "PASS" "paused s1: commit waited on SyncRep; pg_cancel_backend emitted C warning, committed locally, row 320 reached s1 after resume" "$(( $(now_ms) - t0 ))"
 
+# --- Step 6b: 2PC PREPARE / COMMIT PREPARED sync waits ----------------------
+
+CURRENT_STEP="twophase_sync"
+t0=$(now_ms)
+reload_sync_names "s1"
+wait_sync_state "s1 sync before 2PC" "s1" 1 "sync"
+stop_tree "$R1_DATA"
+sleep 0.4
+TP_PREP_OUT="$RUN_DIR/twophase_prepare.out"
+start_background_commit "$TP_PREP_OUT" "SET synchronous_commit=on; BEGIN; INSERT INTO sync_drill_items VALUES (350, 'two_phase_prepare'); PREPARE TRANSACTION 'sync_drill_2pc';"
+sleep 1.2
+if ! client_alive; then
+    die "PREPARE TRANSACTION did not block while sync standby s1 was paused"
+fi
+tp_wait=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%two_phase_prepare%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+if [ "$tp_wait" != "SyncRep" ]; then
+    die "PREPARE TRANSACTION paused wait_event='$tp_wait' (expected SyncRep)"
+fi
+TWOPHASE_PREPARE_WAITED=1
+TWOPHASE_PREPARE_WAIT_EVENT=$tp_wait
+# PostgreSQL/pgrust create the prepared state before the SyncRep wait (C
+# PrepareTransaction calls MarkAsPrepared then SyncRepWaitForLSN), so
+# pg_prepared_xacts may already list the gid while the client is still waiting.
+# The row itself must remain invisible until COMMIT PREPARED returns.
+if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 350" 2>/dev/null || true)" != "0" ]; then
+    die "prepared row 350 became visible on primary while PREPARE was waiting"
+fi
+cont_tree "$R1_DATA"
+sleep 0.3
+wait_client_complete "PREPARE TRANSACTION after s1 resume" "$TIMEOUT"
+if ! grep -q "PREPARE TRANSACTION" "$TP_PREP_OUT"; then
+    die "PREPARE TRANSACTION output unexpected: $(cat "$TP_PREP_OUT")"
+fi
+tp_prepared=$(p_sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'sync_drill_2pc'" 2>/dev/null || true)
+if [ "$tp_prepared" != "1" ]; then
+    die "prepared transaction sync_drill_2pc missing after PREPARE returned (count='$tp_prepared')"
+fi
+if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 350" 2>/dev/null || true)" != "0" ]; then
+    die "prepared row 350 unexpectedly visible on primary before COMMIT PREPARED"
+fi
+if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 350" 2>/dev/null || true)" != "0" ]; then
+    die "prepared row 350 unexpectedly visible on s1 before COMMIT PREPARED"
+fi
+# COMMIT PREPARED is a commit: it must also wait for the sync standby.
+stop_tree "$R1_DATA"
+sleep 0.4
+TP_COMMIT_OUT="$RUN_DIR/twophase_commit.out"
+start_background_commit "$TP_COMMIT_OUT" "COMMIT PREPARED 'sync_drill_2pc';"
+sleep 1.2
+if ! client_alive; then
+    die "COMMIT PREPARED did not block while sync standby s1 was paused"
+fi
+tp_commit_wait=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%COMMIT PREPARED%sync_drill_2pc%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+if [ "$tp_commit_wait" != "SyncRep" ]; then
+    die "COMMIT PREPARED paused wait_event='$tp_commit_wait' (expected SyncRep)"
+fi
+TWOPHASE_COMMIT_WAITED=1
+TWOPHASE_COMMIT_WAIT_EVENT=$tp_commit_wait
+cont_tree "$R1_DATA"
+sleep 0.3
+wait_client_complete "COMMIT PREPARED after s1 resume" "$TIMEOUT"
+if ! grep -q "COMMIT PREPARED" "$TP_COMMIT_OUT"; then
+    die "COMMIT PREPARED output unexpected: $(cat "$TP_COMMIT_OUT")"
+fi
+if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 350" 2>/dev/null || true)" != "1" ]; then
+    die "row 350 missing on primary after COMMIT PREPARED"
+fi
+wait_for_r1_sql "row 350 applied on s1 after COMMIT PREPARED" "$TIMEOUT" \
+    "SELECT count(*) FROM sync_drill_items WHERE id = 350" "1"
+if [ "$(p_sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'sync_drill_2pc'" 2>/dev/null || true)" != "0" ]; then
+    die "sync_drill_2pc still present in pg_prepared_xacts after COMMIT PREPARED"
+fi
+TWOPHASE_ROWS=1
+
+# Dead sync standby boundary: PREPARE TRANSACTION with a dead sync standby
+# blocks (no silent RPO>0 success) until canceled; the locally prepared xact
+# is then rolled back after restoring a live sync standby.
+reload_sync_names "s2"
+wait_sync_state "s2 sync before 2PC dead-standby boundary" "s2" 1 "sync"
+kill_tree "$R2_DATA"
+sleep 1.2
+TP_DEAD_OUT="$RUN_DIR/twophase_dead.out"
+start_background_commit "$TP_DEAD_OUT" "SET synchronous_commit=on; BEGIN; INSERT INTO sync_drill_items VALUES (352, 'two_phase_dead_standby'); PREPARE TRANSACTION 'sync_drill_2pc_dead';"
+sleep 1.5
+if ! client_alive; then
+    die "PREPARE TRANSACTION completed with sync standby s2 dead"
+fi
+tp_dead_wait=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%two_phase_dead_standby%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+if [ "$tp_dead_wait" != "SyncRep" ]; then
+    die "2PC dead-standby wait_event='$tp_dead_wait' (expected SyncRep)"
+fi
+TWOPHASE_DEAD_STANDBY_WAITED=1
+tp_dead_victim=$(p_sql -c "SELECT pid FROM pg_stat_activity WHERE query LIKE '%two_phase_dead_standby%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+if [ -z "$tp_dead_victim" ]; then
+    die "could not find 2PC dead-standby victim backend"
+fi
+p_sql -c "SELECT pg_cancel_backend($tp_dead_victim)" >/dev/null 2>&1 || die "pg_cancel_backend on 2PC dead-standby waiter failed"
+wait_client_complete "2PC dead-standby canceled PREPARE" "$TIMEOUT"
+if ! grep -q "canceling wait for synchronous replication due to user request" "$TP_DEAD_OUT"; then
+    die "2PC dead-standby canceled PREPARE missing C warning: $(cat "$TP_DEAD_OUT")"
+fi
+if [ "$(p_sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'sync_drill_2pc_dead'" 2>/dev/null || true)" != "1" ]; then
+    die "canceled dead-standby PREPARE did not leave prepared state locally"
+fi
+if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 352" 2>/dev/null || true)" != "0" ]; then
+    die "dead-standby prepared row 352 unexpectedly visible"
+fi
+reload_sync_names "s1"
+wait_sync_state "s1 sync before 2PC rollback" "s1" 1 "sync"
+p_sql -c "ROLLBACK PREPARED 'sync_drill_2pc_dead';" >/dev/null || die "ROLLBACK PREPARED sync_drill_2pc_dead failed"
+if [ "$(p_sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'sync_drill_2pc_dead'" 2>/dev/null || true)" != "0" ]; then
+    die "sync_drill_2pc_dead still present after ROLLBACK PREPARED"
+fi
+# Restart s2 so later steps (dead-standby/promotion) have both standbys.
+start_replica_process "$R2_DATA" "$R2_LOG" "$REPLICA2_PORT" "$R2_CONNINFO"
+wait_ready_port "$REPLICA2_PORT" "restarted s2" "$R2_LOG" "$R2_DATA"
+wait_for_sql "s2 reconnects streaming after 2PC boundary" "$TIMEOUT" \
+    "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's2' AND state = 'streaming') = 1" "t"
+record_step "twophase_sync" "PASS" "PREPARE TRANSACTION paused s1 blocked (wait_event SyncRep, prepared state local, row invisible while waiting), resumed and prepared; COMMIT PREPARED paused s1 blocked (wait_event SyncRep), resumed and row 350 visible/applied on primary+s1; dead s2 blocked PREPARE TRANSACTION (wait_event SyncRep) until canceled with C warning, local prepared state rolled back after restoring s1; s2 restarted" "$(( $(now_ms) - t0 ))"
+
+# --- Step 6c: bounded concurrent high-load sync commits --------------------
+
+CURRENT_STEP="high_load_sync"
+t0=$(now_ms)
+reload_sync_names "s1"
+wait_sync_state "s1 sync before high-load" "s1" 1 "sync"
+LOAD_TOTAL=$((LOAD_WORKERS * LOAD_COMMITS))
+LOAD_PIDS=()
+LOAD_START_MS=$(now_epoch_ms)
+for w in $(seq 1 "$LOAD_WORKERS"); do
+    load_sql="$RUN_DIR/load_w${w}.sql"
+    {
+        printf 'SET synchronous_commit=on;\n'
+        printf '\\timing on\n'
+        for i in $(seq 1 "$LOAD_COMMITS"); do
+            row_id=$(( 1000 + (w - 1) * 1000 + i ))
+            printf "INSERT INTO sync_drill_items VALUES (%s, 'load_w%s_i%s');\n" "$row_id" "$w" "$i"
+        done
+    } > "$load_sql"
+    "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" \
+        -U "$CLIENT_USER" -d postgres -At -f "$load_sql" >"$RUN_DIR/load_w${w}.out" 2>&1 &
+    LOAD_PIDS+=($!)
+done
+load_deadline=$(( $(date +%s) + TIMEOUT * 2 ))
+while :; do
+    load_alive=0
+    for pid in "${LOAD_PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            load_alive=1
+        fi
+    done
+    if [ "$load_alive" -eq 0 ]; then
+        break
+    fi
+    if [ "$(date +%s)" -ge "$load_deadline" ]; then
+        for pid in "${LOAD_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+        for pid in "${LOAD_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+        die "high-load sync commits exceeded bounded timeout ($((TIMEOUT * 2))s)"
+    fi
+    sleep 0.05
+done
+load_rc=0
+for pid in "${LOAD_PIDS[@]}"; do
+    if ! wait "$pid"; then load_rc=1; fi
+done
+LOAD_END_MS=$(now_epoch_ms)
+if [ "$load_rc" -ne 0 ]; then
+    for w in $(seq 1 "$LOAD_WORKERS"); do
+        if [ -f "$RUN_DIR/load_w${w}.out" ]; then
+            printf '%s: load worker %s output:\n' "$SCRIPT_NAME" "$w" >&2
+            tail -n 20 "$RUN_DIR/load_w${w}.out" >&2 || true
+        fi
+    done
+    die "one or more high-load sync commit workers failed"
+fi
+LOAD_ELAPSED_MS=$((LOAD_END_MS - LOAD_START_MS))
+if [ "$LOAD_ELAPSED_MS" -lt 1 ]; then LOAD_ELAPSED_MS=1; fi
+cat "$RUN_DIR"/load_w*.out 2>/dev/null | awk '/^Time: / {print $2}' > "$RUN_DIR/load_timings.txt"
+LOAD_ACKED=$(wc -l < "$RUN_DIR/load_timings.txt" | tr -d ' ')
+if [ "$LOAD_ACKED" != "$LOAD_TOTAL" ]; then
+    die "high-load timing/ack count mismatch: got $LOAD_ACKED expected $LOAD_TOTAL"
+fi
+# Every worker must have produced the expected INSERT command tags too.
+tag_count=$(cat "$RUN_DIR"/load_w*.out 2>/dev/null | grep -c '^INSERT 0 1$' || true)
+if [ "$tag_count" != "$LOAD_TOTAL" ]; then
+    die "high-load INSERT tag count mismatch: got $tag_count expected $LOAD_TOTAL"
+fi
+LOAD_STATS=$(sort -n "$RUN_DIR/load_timings.txt" | awk -v n="$LOAD_ACKED" '
+    { a[NR] = $1; s += $1 }
+    END {
+        idx = int((n * 95 + 99) / 100)
+        if (idx < 1) idx = 1
+        if (idx > n) idx = n
+        printf "%.3f %.3f %.3f %.3f", a[1], s / n, a[idx], a[n]
+    }')
+read -r LOAD_MIN_MS LOAD_AVG_MS LOAD_P95_MS LOAD_MAX_MS <<EOF
+$LOAD_STATS
+EOF
+LOAD_COMMITS_PER_SEC=$(awk -v n="$LOAD_TOTAL" -v ms="$LOAD_ELAPSED_MS" 'BEGIN { printf "%.1f", (n * 1000.0) / ms }')
+load_where="id >= 1001 AND id < $(( 1001 + LOAD_WORKERS * 1000 )) AND (id % 1000) BETWEEN 1 AND $LOAD_COMMITS"
+LOAD_PRIMARY_COUNT=$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE $load_where" 2>/dev/null || true)
+if [ "$LOAD_PRIMARY_COUNT" != "$LOAD_TOTAL" ]; then
+    die "high-load acked rows missing on primary: count=$LOAD_PRIMARY_COUNT expected=$LOAD_TOTAL"
+fi
+load_checksum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE $load_where"
+LOAD_PRIMARY_SUM=$(p_sql -c "$load_checksum_sql" 2>/dev/null || true)
+load_lsn=$(p_sql -c "SELECT pg_current_wal_lsn()" 2>/dev/null || true)
+load_end=$(( $(date +%s) + TIMEOUT ))
+LOAD_STANDBY_SUM=""
+while :; do
+    load_caught=$(r1_sql -c "SELECT (pg_last_wal_replay_lsn() >= '$load_lsn'::pg_lsn)" 2>/dev/null || true)
+    LOAD_STANDBY_SUM=$(r1_sql -c "$load_checksum_sql" 2>/dev/null || true)
+    if [ "$load_caught" = "t" ] && [ "$LOAD_STANDBY_SUM" = "$LOAD_PRIMARY_SUM" ]; then
+        break
+    fi
+    if [ "$(date +%s)" -ge "$load_end" ]; then
+        die "high-load rows did not replay/catch up on sync standby s1 within ${TIMEOUT}s (primary='$LOAD_PRIMARY_SUM' s1='$LOAD_STANDBY_SUM' lsn='$load_lsn' caught='$load_caught')"
+    fi
+    sleep 0.2
+done
+LOAD_ALL_PRIMARY=1
+LOAD_ALL_STANDBY=1
+LOAD_SYNC_STATE=$(p_sql -c "SELECT sync_state FROM pg_stat_replication WHERE application_name = 's1'" 2>/dev/null || true)
+if [ "$LOAD_SYNC_STATE" != "sync" ]; then
+    die "sync standby s1 state after high-load='$LOAD_SYNC_STATE' (expected sync)"
+fi
+if awk -v avg="$LOAD_AVG_MS" -v lim="$LOAD_MAX_AVG_MS" 'BEGIN { exit !(avg > lim) }'; then
+    die "high-load average commit latency ${LOAD_AVG_MS}ms exceeded disposable sanity bound ${LOAD_MAX_AVG_MS}ms (not a production SLA)"
+fi
+record_step "high_load_sync" "PASS" "bounded load: workers=$LOAD_WORKERS commits_per_worker=$LOAD_COMMITS total=$LOAD_TOTAL acked=$LOAD_ACKED elapsed=${LOAD_ELAPSED_MS}ms throughput=${LOAD_COMMITS_PER_SEC}/s commit_latency_ms min=$LOAD_MIN_MS avg=$LOAD_AVG_MS p95=$LOAD_P95_MS max=$LOAD_MAX_MS (avg sanity bound ${LOAD_MAX_AVG_MS}ms, not production SLA); sync standby s1 state=$LOAD_SYNC_STATE; all acked rows present on primary+s1 checksum=$LOAD_PRIMARY_SUM" "$(( $(now_ms) - t0 ))"
+
 # --- Step 7: dead standby, promotion RPO=0, promoted sync reset ------------
 
 CURRENT_STEP="promotion_rpo0"
@@ -920,8 +1475,8 @@ p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (400, '
 p_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (401, 'acked_apply');" >/dev/null || die "acked apply commit failed"
 p_sql -c "SET synchronous_commit=remote_write; INSERT INTO sync_drill_items VALUES (402, 'acked_write');" >/dev/null || die "acked write commit failed"
 p_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (403, 'acked_marker');" >/dev/null || die "acked marker commit failed"
-acked_ids=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id >= 400" 2>/dev/null || true)
-r1_ids=$(r1_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id >= 400" 2>/dev/null || true)
+acked_ids=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id >= 400 AND id <= 403" 2>/dev/null || true)
+r1_ids=$(r1_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id >= 400 AND id <= 403" 2>/dev/null || true)
 if [ "$acked_ids" != "$r1_ids" ]; then
     die "acked rows differ before promotion: primary='$acked_ids' s1='$r1_ids'"
 fi
@@ -973,6 +1528,14 @@ if [ "$promote_out" != "t" ]; then
     die "pg_promote on s1 failed: $promote_out"
 fi
 wait_for_r1_sql "s1 out of recovery" "$TIMEOUT" "SELECT NOT pg_is_in_recovery()" "t"
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    TLS_POST_ROW=$(r1_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect promoted client TLS state: $TLS_POST_ROW"
+    TLS_POST_SSL=${TLS_POST_ROW%%|*}
+    TLS_POST_PROMOTE_VERSION=${TLS_POST_ROW#*|}
+    if [ "$TLS_POST_SSL" != "t" ] || [ -z "$TLS_POST_PROMOTE_VERSION" ]; then
+        die "promoted node client connection is not using TLS (got '$TLS_POST_ROW')"
+    fi
+fi
 promoted_tli=$(r1_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
 case "$promoted_tli" in
     [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
@@ -999,8 +1562,8 @@ fi
 # new synchronous commits (documented PG behavior), and clearing the GUC
 # must wake the waiter rather than hanging forever.
 PROM_OUT="$RUN_DIR/promoted_still_sync.out"
-( "$PG_PSQL" -X -h 127.0.0.1 -p "$REPLICA1_PORT" -U postgres -d postgres -At \
-    -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (420, 'promoted_still_sync');" >"$PROM_OUT" 2>&1 ) &
+"${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -h 127.0.0.1 -p "$REPLICA1_PORT" -U "$CLIENT_USER" -d postgres -At \
+    -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (420, 'promoted_still_sync');" >"$PROM_OUT" 2>&1 &
 PENDING_CLIENT_PID=$!
 sleep 1.2
 if ! client_alive; then
@@ -1020,14 +1583,14 @@ cleared_sync=$(r1_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)
 if [ -n "$cleared_sync" ]; then
     die "promoted synchronous_standby_names not cleared: '$cleared_sync'"
 fi
-if ! "$PG_PSQL" -X -h 127.0.0.1 -p "$REPLICA1_PORT" -U postgres -d postgres -At \
+if ! "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -h 127.0.0.1 -p "$REPLICA1_PORT" -U "$CLIENT_USER" -d postgres -At \
     -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (421, 'promoted_cleared');" >/dev/null 2>&1; then
     die "promoted commit after clearing sync names failed"
 fi
 if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 421" 2>/dev/null || true)" != "1" ]; then
     die "row 421 missing on promoted node"
 fi
-record_step "promotion_rpo0" "PASS" "dead sync standby s2 blocked on commit (wait_event SyncRep) until canceled; local commit succeeded; promoted s1 with acked rows=[$promoted_ids], timeline $primary_tli->$promoted_tli, pg_stat_replication empty; copied sync names still set blocked row 420 until cleared, then waking commit + row 421 succeeded" "$(( $(now_ms) - t0 ))"
+record_step "promotion_rpo0" "PASS" "dead sync standby s2 blocked on commit (wait_event SyncRep) until canceled; local commit succeeded; promoted s1 with acked rows=[$promoted_ids], timeline $primary_tli->$promoted_tli, pg_stat_replication empty${TLS_POST_PROMOTE_VERSION:+; promoted TLS client ssl=t ($TLS_POST_PROMOTE_VERSION)}; copied sync names still set blocked row 420 until cleared, then waking commit + row 421 succeeded" "$(( $(now_ms) - t0 ))"
 
 CURRENT_STEP="drill_complete"
 exit 0

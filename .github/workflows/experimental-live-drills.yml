@@ -10,6 +10,9 @@ name: Experimental live pgrust drills
 #   - replication: offline scripts/replication/test_replication_drills.sh plus
 #     physical failover with --replica-flavor pgrust --experimental-pgrust-promote
 #     --tls-scram (W125/W127), and a separate gated-default exit-3 check
+#   - sync-rep: offline scripts/replication/test_replication_drills.sh plus
+#     sync_replication_drill.sh default trust path and --tls-scram path
+#     (W140/W142: TLS/SCRAM, 2PC sync waits, bounded high-load sync commits)
 #   - split-brain: experimental HA split-brain/fencing characterization with
 #     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
 #     (W127)
@@ -50,6 +53,11 @@ on:
         type: boolean
       replication:
         description: "Run offline replication tests + gated TLS/SCRAM pgrust promotion drill"
+        required: false
+        default: true
+        type: boolean
+      sync_rep:
+        description: "Run synchronous replication live drill (trust + TLS/SCRAM, 2PC, bounded high-load)"
         required: false
         default: true
         type: boolean
@@ -97,6 +105,8 @@ jobs:
           bash -n scripts/ops/pitr_drill.sh
           bash -n scripts/replication/physical_failover_drill.sh
           bash -n scripts/replication/ha_splitbrain_drill.sh
+          bash -n scripts/replication/sync_replication_drill.sh
+          bash -n scripts/replication/test_replication_drills.sh
           python3 -m py_compile scripts/ci/experimental_report.py
 
       - name: Build pgrust binaries (fast-profile, default features)
@@ -465,6 +475,187 @@ jobs:
         with:
           name: experimental-replication-report
           path: ${{ runner.temp }}/replication-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  sync-rep:
+    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_rep }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run offline replication drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sync-rep-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/replication/test_replication_drills.sh \
+            >"$out/test-replication-offline.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-replication-offline.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline replication tests failed::test_replication_drills.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -q 'test_replication_drills.sh: [0-9]* passed, 0 failed' "$out/test-replication-offline.log"
+          echo "offline replication tests passed in postgres:18"
+
+      - name: Run default trust-path synchronous replication drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-trust.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55452 \
+            --replica1-port 55453 \
+            --replica2-port 55454 \
+            --work-dir /out/work \
+            --report /out/sync-rep-trust.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/trust-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-trust.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Default trust-path sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-trust.json"
+          python3 scripts/ci/experimental_report.py sync-rep \
+            "$out/sync-rep-trust.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run experimental TLS/SCRAM synchronous replication drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-tls.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --tls-scram \
+            --primary-port 55472 \
+            --replica1-port 55473 \
+            --replica2-port 55474 \
+            --work-dir /out/work \
+            --report /out/sync-rep-tls.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          # Keep only diagnostic logs; remove generated TLS key/cert/passfile,
+          # data dirs, and report copies from the disposable run dir inside the
+          # container before the mount becomes visible to the host.
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/tls-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-tls.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental TLS/SCRAM sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-tls.json"
+          python3 scripts/ci/experimental_report.py sync-rep-tls \
+            "$out/sync-rep-tls.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sync-rep experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-sync-rep-report
+          path: ${{ runner.temp }}/sync-rep-out
           if-no-files-found: warn
           retention-days: 30
 
