@@ -117,8 +117,11 @@ plus the local-only concurrency-models lane):
                                       (23 cases; loop/dm/ext4 live drill is
                                       privileged-Docker experimental only),
                                       scripts/ops/test_native_pg_migrate.sh
-                                      (26 cases; native_pg_migrate.sh +
-                                      logical_upgrade non-UTF8 refusal),
+                                      (68 cases; native_pg_migrate.sh +
+                                      logical_upgrade non-UTF8 refusal,
+                                      --globals/--metadata, W191
+                                      tablespace-map and slot/subscription
+                                      manifest guards),
                                       scripts/ops/test_backup_encryption.sh
                                       (39 cases; encrypted streaming backup,
                                       offsite replication/retention, encrypted
