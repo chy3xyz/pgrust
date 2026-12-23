@@ -979,3 +979,29 @@ Remaining caveats: this mode freezes a pending checkpoint before any write or
 progress begins, not mid-checkpoint buffer/fsync writes; the hook is test-only
 and explicitly enabled, on one arm64 fast-profile build; release/x86_64 builds
 and production-power-loss/torn-write labs remain open.
+
+## W192 follow-up (2026-12-24): userspace-NBD volatile-cache power-cut PASS (modelled cache, real block faults)
+
+New `scripts/ops/powerloss_nbd_drill.sh` +
+`scripts/ops/nbd_powerloss_server.py` + offline
+`scripts/ops/test_powerloss_nbd_drill.sh` (14 bash cases + 21 in-process
+NBD Store checks, wired into `verify-all.sh --lane script-dry-runs`).
+Full probe table, true-vs-modelled boundary, and negatives:
+`docs/production/fault-injection-lab.md` §9. Live on the W168 arm64
+release artifact (`f1f6ea6c2e`) in privileged OrbStack containers
+(`/dev/kvm` absent, qemu absent on host, dm targets
+striped/linear/error only — no dm-flakey; `/dev/nbd0..3` +
+`/dev/ublk-control` present): three single-scenario runs **PASS** —
+drop (524288 B unflushed dropped), tear (366592 B pending, 3072 B torn),
+acked-commits-reorder (**214 acknowledged commits survived**, 532480 B
+reordered); committed rows survived, uncommitted 9001 absent, WALGEN ==
+CURRENT, retry publish worked, offline `pg_checksums --check --wal-dir`
+0 bad (after recorded removal of the all-zero future WAL segment 2,
+same sha256 `080acf35...` each run — `pg_checksums` segment-size
+discovery rejects zero files; proper fix tracked as gap), `e2fsck -fn`
+clean. Kernel negative: a crashed ext4-mounted NBD device's pid never
+clears on this 7.2.12-orbstack kernel (reattach fake-handshakes with
+0 IO), hence `--only` fresh-container scenarios; multi-scenario runs
+fail honestly there. Experimental modelled-cache evidence only
+(`true_power_loss=false`, `production_supported=false`); evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/`.

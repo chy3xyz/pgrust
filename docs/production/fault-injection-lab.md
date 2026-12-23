@@ -849,3 +849,82 @@ Validated:
   device-mapper and loop state is VM-global (the harness cleans up, but a
   crash/kill before cleanup can leave a dm/loop behind; check `dmsetup ls` and
   `losetup -a` after hard-killing a container).
+
+## 9. W192 userspace-NBD volatile-cache power-cut drill (2026-12-24)
+
+New files: `scripts/ops/powerloss_nbd_drill.sh` +
+`scripts/ops/nbd_powerloss_server.py` (userspace NBD server advertising
+FLUSH/FUA; writes are acked into an in-memory pending list and only reach
+the backing file on FLUSH/FUA/clean stop) + offline
+`scripts/ops/test_powerloss_nbd_drill.sh` (wired into
+`verify-all.sh --lane script-dry-runs`). Evidence (outside repo):
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/`
+(`combined-report.json`, per-scenario `evidence-drop2|evidence-tear|
+evidence-reorder2/`). Artifact: W168 arm64 release
+`pgrust-0.4-beta-linux-aarch64` (commit `f1f6ea6c2e`, tarball SHA-256
+`97b6218d...825ae`), extracted `bin/` layout.
+
+**Host/guest probe (honest negatives first):**
+
+| Probe | Host (macOS 27.2.1, Apple M5 Max, arm64) | Privileged OrbStack guest (Linux 7.2.12-orbstack aarch64) |
+|---|---|---|
+| `/dev/kvm`, qemu | absent; no `qemu-system-*`/`qemu-img` installed (not downloaded) | `/dev/kvm` absent |
+| NBD | no `/dev/nbd*`, no `nbd-client` | `/dev/nbd0..3` present (`nbd.nbds_max=4`), `nbd-client` 3.24 (installed in disposable probe image), queue `write_cache=write back`, FLUSH/FUA via `NBD_OPT_GO` handshake |
+| ublk | n/a | `/dev/ublk-control` present (not used; NBD path taken) |
+| dm targets | n/a | `striped`, `linear`, `error` only — **no `dm-flakey`**, so no dm-flakey power-loss lane |
+| ext4 | n/a | real ext4 on kernel NBD device; `e2fsck -fn` clean after every recovery |
+
+**True vs modelled:** TRUE — real kernel NBD block device, real ext4
+mount/journal recovery, real pgrust process group SIGKILL, real dropped /
+reordered / torn *unflushed* block writes (server stats per scenario),
+real committed-vs-uncommitted checks after restart on a new NBD device,
+WALGEN/CURRENT agreement, retry publish, read-only offline
+`pg_checksums --check --wal-dir`. MODELLED — the volatile write cache is a
+userspace Python server; the "power cut" is SIGUSR2 to that server after
+freezing it and pgrust with SIGSTOP. NOT tested: physical disk/host power
+cut, VM reset/reboot, dm-flakey, host-filesystem durability (the backing
+file is fsync'd when the crash image materializes). Production support:
+`false` in every report.
+
+**Live results (3 single-scenario runs, each in a fresh privileged
+container; `--only`):**
+
+- `powercut-drop-uncommitted`: **PASS** — pending 524288 B dropped (flush
+  count 1474, FUA honored); committed columnar+heap rows survived,
+  uncommitted row 9001 absent after ext4 recovery + restart.
+- `powercut-torn-reorder-uncommitted`: **PASS** — pending 366592 B,
+  3072 B torn from the last 4 KiB page, 363520 B persisted reversed;
+  same committed-survive / uncommitted-absent outcome.
+- `powercut-acked-commits-reorder`: **PASS** — all **214 acknowledged
+  commits survived** (sum 23005, row content intact) across a reorder
+  cut of 532480 B pending writes; uncommitted publish absent.
+- Every run: e2fsck -fn clean, offline `pg_checksums` 0 bad
+  checksums/files/WAL generations, WALGEN latest == CURRENT.
+
+**Negatives / gaps recorded (not hidden):**
+
+1. **Crashed NBD device is not freed by this kernel.** After an
+   ext4-mounted device's server dies, `/sys/block/nbd0/pid` never clears
+   (normal `umount`, lazy `umount`, and repeated `nbd-client -d` all
+   leave it; verified manually). Reattaching the stuck device only
+   fake-handshakes (new server sees 0 reads/writes). A multi-scenario
+   single-container run therefore fails honestly at the first crash;
+   `--only` single-scenario containers are the supported shape on this
+   kernel, and the stuck pid is recorded in `probe.txt`. Container
+   teardown frees the device. Clean (non-crashed) disconnects free
+   normally.
+2. **`pg_checksums` rejects all-zero future WAL segments.**
+   `segment_size_of` derives segment size from every `--wal-dir` file and
+   fails with `invalid WAL page magic 0x0000` on the preallocated zero
+   segment 2 present after recovery (16 MiB, sha256 `080acf35...`,
+   recorded per run). The drill records each segment (name/size/sha256)
+   and removes only all-zero segments strictly after the last non-zero
+   segment before the unchanged read-only check; fixing
+   `pg_checksums` discovery to skip zero future segments is the proper
+   follow-up (out of W192 scope).
+3. Freeze-vs-FLUSH race: one early run drained pending writes between
+   freeze and SIGUSR2 handling (pending_at_crash=0 in server stats);
+   the drill asserts `pending_bytes_at_crash > 0` from server stats, so
+   such a run fails rather than passing vacuously.
+4. No KVM/qemu/dm-flakey on this host: VM-reset power-loss, hardware
+   torn-sector, and x86_64 lanes remain open (§6/§8 unchanged).
