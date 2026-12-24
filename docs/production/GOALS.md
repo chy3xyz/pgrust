@@ -2126,6 +2126,22 @@ host `~/.cargo` not mounted writable):
   parsed, true power-loss/dm-flakey, multi-node fencing/scale soak, x86_64/
   release and hosted Actions dispatch open.
 
+- **W194 pg_checksums all-zero future WAL segment discovery:** fixes the W192
+  NBD drill finding (`invalid WAL page magic 0x0000` on clean all-zero
+  segment `...0002`). WAL discovery now classifies segments before grouping:
+  trailing all-zero segments per timeline are skipped/counted
+  (`Columnar WAL zero segments skipped`, repair analogue) with a diagnostic;
+  a zero segment followed by an initialized same-timeline segment is a fatal
+  `missing_records` gap (no checkpoint-end LSN in `pg_control`); partially
+  zero/nonzero bad-magic/wrong-length segments keep typed failures; W154
+  recycled stale-page resume unchanged; shared by FILE_REF/XACT/WALGEN scan
+  and `--repair-walgen`. Tests `pg_checksums_cli` **72 CLI + 25 unit** pass,
+  fmt/clippy `-D warnings` clean; live Docker `postgres:18 --network none`
+  native PG18 checksummed cluster: normal PGDATA and `--wal-dir` PASS, plus
+  synthetic trailing 16 MiB zero segment skipped rc=0 (evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w194-zero-wal/`). Remaining:
+  W192 NBD rerun with fixed binary, x86_64/hosted/scale open.
+
 ### Item 6 follow-up W171 (2026-12-23)
 
 - **W171 long-soak final report cadence gap gate:** wired sample-cadence

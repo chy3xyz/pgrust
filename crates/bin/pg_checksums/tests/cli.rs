@@ -4360,6 +4360,220 @@ fn wal_scan_handles_zero_tail_with_recycled_stale_pages_and_resumes_next_segment
     );
 }
 
+fn write_zero_segment(wal_dir: &Path, tli: u32, segno: u64) -> String {
+    let name = test_seg_file_name(tli, segno);
+    write_file(&wal_dir.join(&name), &vec![0u8; T_WAL_SEG_SIZE]);
+    name
+}
+
+#[test]
+fn wal_scan_skips_trailing_all_zero_segments_and_counts_them() {
+    // W194/W192: preallocated future segments past the last valid record are
+    // all-zero; the check must pass, diagnose each skip, and count them.
+    let dir = simple_valid_cluster("wal-trailing-zero-segments");
+    let part = minimal_pgrc_part(0, 16393).0;
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg1 = TestWalSeg::new(1, 1);
+    let (lsn1, _) = append_ref_record(&mut seg1, REF_DIR, "part-0.pgrc", &part);
+    let name1 = write_wal_segment(&wal_dir, 1, 1, &seg1);
+    let zero2 = write_zero_segment(&wal_dir, 1, 2);
+    let zero3 = write_zero_segment(&wal_dir, 1, 3);
+    let archive = dir.path().join("wal_archive");
+    write_file(
+        &archive.join(archive_name(&name1, lsn1, T_WAL_SEG_SIZE_U64)),
+        &part,
+    );
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "skipped all-zero WAL segment \"{}\"",
+            wal_dir.join(&zero2).display()
+        )) && stderr.contains(&format!(
+            "skipped all-zero WAL segment \"{}\"",
+            wal_dir.join(&zero3).display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL references bound: 1\n")
+            && stdout.contains("Columnar WAL zero segments skipped: 2\n"),
+        "{stdout}"
+    );
+
+    // A directory whose only segment is all-zero: no records, segment size
+    // inferred from the zero file length, still a clean skip.
+    let dir = simple_valid_cluster("wal-only-zero-segment");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let zero1 = write_zero_segment(&wal_dir, 1, 1);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(&zero1), "{stderr}");
+    assert!(
+        stdout.contains("Columnar WAL references: 0\n")
+            && stdout.contains("Columnar WAL zero segments skipped: 1\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn wal_scan_rejects_zero_segment_before_initialized_segment_as_gap() {
+    // Zero segment followed by an initialized segment on the same timeline
+    // may hide missing records: fatal missing_records gap, never a skip.
+    let dir = simple_valid_cluster("wal-zero-before-valid");
+    let part = minimal_pgrc_part(0, 16393).0;
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let zero1 = write_zero_segment(&wal_dir, 1, 1);
+    let mut seg2 = TestWalSeg::new(1, 2);
+    let _ = append_ref_record(&mut seg2, REF_DIR, "part-0.pgrc", &part);
+    let name2 = write_wal_segment(&wal_dir, 1, 2, &seg2);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("all-zero WAL segment")
+            && stderr.contains(&zero1)
+            && stderr.contains("missing_records")
+            && stderr.contains(&name2),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Checksum operation completed"), "{stdout}");
+}
+
+#[test]
+fn wal_scan_rejects_nonzero_bad_magic_and_partially_zero_segments() {
+    // Nonzero bad magic still fails with the typed invalid-magic error.
+    let dir = simple_valid_cluster("wal-nonzero-bad-magic");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg1 = TestWalSeg::new(1, 1);
+    let _ = seg1.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg1);
+    let mut bad = vec![0u8; T_WAL_SEG_SIZE];
+    bad[0..2].copy_from_slice(&0x9999u16.to_ne_bytes());
+    write_file(&wal_dir.join(test_seg_file_name(1, 2)), &bad);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("invalid WAL page magic 0x9999"), "{stderr}");
+
+    // Zero first page but a nonzero byte later: partially zero/corrupt.
+    let dir = simple_valid_cluster("wal-partially-zero-segment");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg1 = TestWalSeg::new(1, 1);
+    let _ = seg1.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg1);
+    let mut partial = vec![0u8; T_WAL_SEG_SIZE];
+    partial[100_000] = 0x7F;
+    write_file(&wal_dir.join(test_seg_file_name(1, 2)), &partial);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("invalid WAL page magic 0x0000") && stderr.contains("partially zero"),
+        "{stderr}"
+    );
+
+    // Nonzero byte inside the zero first page is corrupt too, not a tail.
+    let dir = simple_valid_cluster("wal-zero-first-page-nonzero");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut partial = vec![0u8; T_WAL_SEG_SIZE];
+    partial[100] = 0x7F;
+    write_file(&wal_dir.join(test_seg_file_name(1, 1)), &partial);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("invalid WAL page magic 0x0000"), "{stderr}");
+}
+
+#[test]
+fn walgen_repair_zero_segment_gap_refuses_without_writes_and_trailing_zero_repairs() {
+    // Gap semantics apply to --repair-walgen too: a zero segment before the
+    // initialized generation chain refuses repair and writes nothing.
+    let fx = walgen_fixture("walgen-repair-zero-gap", true);
+    let wal_dir = fx.dir.path().join("wal_zero_gap");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_zero_gap");
+    let _ = write_zero_segment(&wal_dir, 1, 1);
+    let mut seg2 = TestWalSeg::new(1, 2);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 9, 2, 8)] {
+        let _ = append_table_dir_gen(
+            &mut seg2,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir, 1, 2, &seg2);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_dir);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused") && stderr.contains("missing_records"),
+        "{stderr}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "gap refusal must not write"
+    );
+    assert!(!fx.mdir.join(WALGEN_FILE_NAME).exists());
+
+    // Trailing all-zero segment after the valid chain: same skip semantics
+    // as --check, repair proceeds from the initialized records alone.
+    let fx = walgen_fixture("walgen-repair-trailing-zero", true);
+    let _ = write_zero_segment(&fx.wal_dir, 1, 2);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("WALGEN repaired: 1\n")
+            && stdout.contains("WALGEN skipped all-zero WAL segments: 1\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read(fx.mdir.join(WALGEN_FILE_NAME)).expect("read repaired WALGEN"),
+        expected_walgen_gen34()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Offline WALGEN repair tests (`--repair-walgen`).
 // ---------------------------------------------------------------------------
