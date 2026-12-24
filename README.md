@@ -321,6 +321,12 @@ inherited sync-config reset) with trust, TLS+cert-rotation, and manual
 stop-policy live Linux PASS runs; still gated experimental single-host
 characterization, not production HA/fencing.
 
+W176 adds local Linux x86_64 isolation validation plus digest-pinned CI wiring
+for the full-feature Linux SQL/isolation lane; hosted Actions remain disabled
+(HTTP 422), and macOS long-schedule reruns remain blocked by host wake guard
+(battery/clamshell preflight). See
+`docs/production/isolation-linux-results.md`.
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),

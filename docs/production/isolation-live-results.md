@@ -312,3 +312,19 @@ completed in this run.
 > tests (including the 6 previously blocked `injection_points` specs) in about
 > 146 s of per-test runtime; the 2 variant-only specs remain skipped. See
 > [`isolation-linux-results.md`](isolation-linux-results.md).
+
+> **Update (W176 cross-platform follow-up, 2026-12-23):** macOS arm64 was
+> re-checked with the existing W166 full-feature (`main_main/full`) dist
+> artifact (`build 46e2a10`, no `PGRUST_TEST_MODULES=1`) and Homebrew PG18.7
+> (`/Users/nx3/hb/bin/pg_config`). The harness compiled and linked with
+> `-lpgcommon -lpgport -lpq -lintl -lm`; `--dry-run --schedule full` reported
+> 510 selected / 510 runnable / 0 skipped / no missing prerequisites. The
+> 15-test selected subset (5 vendor + 10 runnable `pgrc-*` overlay specs,
+> prelude auto-applied) passed 15/15 in 5 s (subset report under the evidence directory). A fresh
+> `PGRUST_TEST_MODULES=1` macOS build and full/overlay schedule rerun were
+> **not** attempted because `scripts/soak/host_wake_guard.sh --check` failed
+> preflight (`AppleClamshellState=Yes`/lid closed, battery discharging; exit
+> 1). Evidence:
+> `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/macos/`.
+> See [`isolation-linux-results.md`](isolation-linux-results.md) for W176's
+> x86_64 Linux and CI-wiring results.

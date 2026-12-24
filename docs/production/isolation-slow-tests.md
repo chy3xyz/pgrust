@@ -83,3 +83,14 @@ diagnostics, but they are not a 10+ minute hang.
 > `lockrows-d3818-left-fills`, and `lockrows-d3611-joined-lock` ran in
 > 148–843 ms. A 2354 s wall gap in that run was again a macOS host sleep
 > artifact, recorded in [`isolation-linux-results.md`](isolation-linux-results.md).
+
+> **Update (W176, 2026-12-23):** a macOS arm64 rerun of the full 510-test
+> schedule was blocked by host wake safety: `host_wake_guard.sh --check`
+> reported battery/discharging and clamshell/lid closed (exit 1) while the W139
+> soak's `caffeinate` assertion was active; no new long macOS wall-time
+> evidence was collected. A bounded 15-test subset (5 vendor + 10 `pgrc-*`
+> overlay specs) compiled and passed 15/15 in 5 s against the existing W166
+> full-feature artifact, and a full `--dry-run` selected/runnable 510/510.
+> Host-sleep caveats still apply to any long local macOS run; see
+> [`isolation-linux-results.md`](isolation-linux-results.md) and the evidence
+> under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/macos/`.

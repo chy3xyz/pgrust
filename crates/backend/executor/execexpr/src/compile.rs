@@ -2131,10 +2131,6 @@ fn init_subplan_expr<'mcx>(
         ));
     };
     debug_assert_eq!(sp.parParam.len(), sp.args.len());
-    let base = require_field(
-        params.exec_vals,
-        "ExecInitSubPlanExpr: n_exec > 0 implies exec_vals",
-    )?;
     for (paramid, arg) in sp.parParam.iter().zip(sp.args.iter()) {
         init_expr_rec(arg, state, mcx, out, agg, params, sub)?;
         if paramid < 0 || (paramid as u32) >= params.n_exec {
@@ -2143,6 +2139,10 @@ fn init_subplan_expr<'mcx>(
                 params.n_exec
             )));
         }
+        let base = require_field(
+            params.exec_vals,
+            "ExecInitSubPlanExpr: n_exec > 0 implies exec_vals",
+        )?;
         // paramid bounds-checked against the once-sized array.
         let prm = cell_at(base, paramid as usize);
         push_step(state, mcx, Step::ParamSet { prm, out })?;

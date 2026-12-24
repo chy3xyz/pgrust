@@ -3784,6 +3784,75 @@ fn exec_type_set_col_names_skips_empty_and_dropped() {
 }
 
 #[test]
+fn subplan_with_empty_par_params_compiles_without_exec_vals() {
+    use ::types_nodes::primnodes::{SubLinkType, SubPlan};
+    use core::ptr::NonNull;
+
+    // ExecInitSubPlanExpr with no parParam takes no EEOP_PARAM_SET step and
+    // must not require es_param_exec_vals (uncorrelated hashed/EXPR SubPlan
+    // in a check option qual; regression exposed by subplan-wco-hashed-recheck).
+    unsafe fn stub_init(
+        _estate: NonNull<()>,
+        _node: Node<'_>,
+        _agg: Option<crate::compile::AggBind>,
+        _merge: Option<crate::compile::MergeActionCell>,
+    ) -> ::types_error::PgResult<NonNull<()>> {
+        Ok(NonNull::<u8>::dangling().cast())
+    }
+
+    with_mcx(|mcx| {
+        let env = crate::compile::SubplanCompileEnv {
+            estate: NonNull::<u8>::dangling().cast(),
+            init: Some(stub_init),
+            agg: None,
+            rtable: None,
+            parent_subplan_tlist: None,
+            errpos: None,
+        };
+        let subplan = Node::mk(
+            mcx,
+            SubPlan {
+                subLinkType: SubLinkType::ANY_SUBLINK,
+                testexpr: None,
+                paramIds: ::types_nodes::list::IntList::nil(),
+                plan_id: 1,
+                plan_name: Some("SubPlan 1"),
+                firstColType: INT4OID,
+                firstColTypmod: -1,
+                firstColCollation: 0,
+                useHashTable: true,
+                unknownEqFalse: false,
+                parallel_safe: false,
+                setParam: ::types_nodes::list::IntList::nil(),
+                parParam: ::types_nodes::list::IntList::nil(),
+                args: NodeList::nil(),
+                startup_cost: 0.0,
+                per_call_cost: 0.0,
+            },
+        )
+        .unwrap();
+        let state =
+            crate::compile::exec_init_expr_subplans(mcx, Some(subplan), ParamBind::NONE, Some(env))
+                .expect("uncorrelated SubPlan with no parParam needs no exec_vals")
+                .expect("stub init yields a SubPlan state");
+        assert!(
+            state
+                .steps()
+                .iter()
+                .any(|s| matches!(s, Step::SubPlan { .. })),
+            "compiled state must contain the SubPlan step"
+        );
+        assert!(
+            !state
+                .steps()
+                .iter()
+                .any(|s| matches!(s, Step::ParamSet { .. })),
+            "no parParam means no ParamSet step"
+        );
+    });
+}
+
+#[test]
 fn multiexpr_subplan_compiles_to_setup_steps_and_dummy_const() {
     use ::types_nodes::primnodes::{SubLinkType, SubPlan};
     use ::types_portal::params::ParamExecData;

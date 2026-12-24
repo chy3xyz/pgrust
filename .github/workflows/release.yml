@@ -195,7 +195,7 @@ jobs:
           # evidence for this commit (ci.yml, nightly.yml, release-gate proofs,
           # live crash-sim/fuzz drills, sanitizers) before publishing a
           # non-prerelease release. The nightly workflow records known gaps
-          # (proofs-ledger failure, isolation-overlay no runner, full proofs and
+          # (proofs-ledger failure, isolation-overlay offline lane data-only, full proofs and
           # live modes not wired) as warnings; this scaffold does not treat
           # those as green evidence. See docs/release/process.md.
           echo "::notice title=Release gates::Prerelease (beta) may proceed with documented waivers; GA is blocked until W1 release gates are wired and green."

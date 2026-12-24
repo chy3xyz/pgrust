@@ -7,13 +7,17 @@ name: Linux full regression (SQL + isolation)
 # live-smoke.yml (native host build, plain features, core smoke only) and
 # nightly.yml/macos.yml (static/offline gates).
 #
-# Status: wiring based on local Docker evidence W42/W48/W49/W50; this workflow
-# has NOT yet been executed on GitHub Actions. Linux x86_64, GitHub-hosted
-# runner disk/time limits, and the exact PGDG libpq pin against the moving
-# postgres:18 tag remain unvalidated until the first run. No secrets are
-# required; containers use network access for apt-get/rustup/cargo inside the
-# job. The build is split from SQL/isolation so a failure keeps the other
-# reports and avoids one overlong job.
+# Status: wiring based on local Docker evidence W42/W48/W49/W50 (W176 adds
+# local Linux x86_64 validation under Docker --platform linux/amd64); this
+# workflow has NOT yet been executed on GitHub Actions (hosted Actions
+# disabled, HTTP 422) and must not be cited as hosted evidence. Image digests
+# are pinned below and passed via PGRUST_LINUX_BUILD_IMAGE /
+# PGRUST_LINUX_POSTGRES_IMAGE. GitHub-hosted runner disk/time limits remain
+# unvalidated until the first real run. No secrets are required; containers
+# use network access for apt-get/rustup/cargo inside the job. The build is
+# split from SQL/isolation so a failure keeps the other reports and avoids one
+# overlong job; the SQL/isolation jobs fail closed on policy gate or artifact
+# errors.
 #
 # Schedule offset from nightly.yml (03:17 UTC), macos.yml (03:47 UTC) and
 # live-smoke.yml (04:17 UTC Sunday).
@@ -33,6 +37,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  PGRUST_LINUX_BUILD_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+  PGRUST_LINUX_POSTGRES_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 
 jobs:
   build-smoke:
@@ -55,6 +61,7 @@ jobs:
           scripts/ci/linux-full-regress.sh --help >/dev/null
           scripts/ci/linux-full-regress.sh --dry-run \
             --modes build,smoke,sql,isolation \
+            --platform linux/amd64 \
             --artifacts-dir "$RUNNER_TEMP/linux-full-regress" >/dev/null
 
       - name: Runner disk before build
@@ -68,11 +75,12 @@ jobs:
           artifacts="$RUNNER_TEMP/linux-full-regress"
           saved="$RUNNER_TEMP/saved-artifacts"
           mkdir -p "$artifacts" "$saved"
-          docker pull rust:1.96-bookworm || true
-          docker pull postgres:18 || true
+          docker pull "$PGRUST_LINUX_BUILD_IMAGE" || true
+          docker pull "$PGRUST_LINUX_POSTGRES_IMAGE" || true
           set +e
           scripts/ci/linux-full-regress.sh \
             --repo-dir "$GITHUB_WORKSPACE" \
+            --platform linux/amd64 \
             --modes build,smoke \
             --artifacts-dir "$artifacts" \
             --save-artifacts "$saved"
@@ -161,6 +169,7 @@ jobs:
           set +e
           scripts/ci/linux-full-regress.sh \
             --repo-dir "$GITHUB_WORKSPACE" \
+            --platform linux/amd64 \
             --modes sql \
             --artifacts-dir "$artifacts"
           rc=$?
@@ -229,6 +238,7 @@ jobs:
           set +e
           scripts/ci/linux-full-regress.sh \
             --repo-dir "$GITHUB_WORKSPACE" \
+            --platform linux/amd64 \
             --modes isolation \
             --full-schedule \
             --isolation-timeout 60 \
