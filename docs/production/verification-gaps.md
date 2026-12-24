@@ -458,7 +458,16 @@ verify. It is not a verification pass.
   WAL records, stale/tampered/corrupt WALGEN, WAL ahead/behind/base-publisher
   mismatch, missing intermediate generation, legacy unstamped + ignored other
   RM/info records, malformed payloads, recycled stale tail page resume, and
-  corrupt current-page tail rejection. Live validation on the W149 Linux
+  corrupt current-page tail rejection. W194 update: whole trailing all-zero
+  (future/uninitialized) WAL segments are now skipped/counted during
+  discovery instead of failing `invalid WAL page magic 0x0000` (e.g. W192
+  segment `...0002`); an all-zero segment followed by an initialized segment
+  on the same timeline is a fatal `missing_records` gap (no checkpoint-end
+  LSN in `pg_control` proves preallocation), and partially zero/bad-magic
+  segments keep typed failures; shared by FILE_REF/XACT/WALGEN scan and
+  `--repair-walgen` (72 CLI + 25 unit tests; Docker `postgres:18` live
+  normal-PGDATA and synthetic trailing-zero checks PASS, see
+  `pitr-pgrust-live-results.md` W194 addendum). Live validation on the W149 Linux
   arm64 artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w154-pgchecksums-walgen/`):
   clean final PGDATA + archived/`pg_wal` WAL set PASS with 14 `TABLE_DIR_GEN`
   records (gen 1..14) bound 14, missing 0, 0 bad, PGDATA hash-unchanged,

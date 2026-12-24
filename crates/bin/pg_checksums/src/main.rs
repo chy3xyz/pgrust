@@ -99,6 +99,7 @@ struct Stats {
     wal_gen_records: i64,
     wal_gen_bound: i64,
     wal_gen_missing: i64,
+    wal_zero_segments_skipped: i64,
     wal_gen_aborted_ignored: i64,
     bad_wal_generations: i64,
     bad_wal_xacts: i64,
@@ -1778,6 +1779,12 @@ fn main() {
                     "WALGEN aborted WAL generation records ignored: {}",
                     summary.aborted_ignored
                 );
+                if summary.skipped_zero_segments > 0 {
+                    println!(
+                        "WALGEN skipped all-zero WAL segments: {}",
+                        summary.skipped_zero_segments
+                    );
+                }
                 if opt.verbose {
                     for note in &summary.notes {
                         log_info(note);
@@ -1840,6 +1847,12 @@ fn main() {
         match wal::scan_wal_dirs(&wal_dirs) {
             Ok(scan) => {
                 ctx.stats.saw_wal = true;
+                ctx.stats.wal_zero_segments_skipped = scan.skipped_zero_segments.len() as i64;
+                for segment in &scan.skipped_zero_segments {
+                    log_info(&format!(
+                        "skipped all-zero WAL segment {segment}: future/uninitialized segment with no WAL records"
+                    ));
+                }
                 ctx.stats.wal_refs = scan.references.len() as i64;
                 ctx.stats.wal_gen_records =
                     (scan.generations.len() + scan.malformed_generations.len()) as i64;
@@ -1963,6 +1976,12 @@ fn main() {
                 "Columnar WAL references missing: {}",
                 ctx.stats.wal_refs_missing
             );
+            if ctx.stats.wal_zero_segments_skipped > 0 {
+                println!(
+                    "Columnar WAL zero segments skipped: {}",
+                    ctx.stats.wal_zero_segments_skipped
+                );
+            }
         }
         if ctx.stats.saw_wal_generations {
             println!(

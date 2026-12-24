@@ -71,6 +71,7 @@ pub(crate) struct RepairSummary {
     pub(crate) already_valid: i64,
     pub(crate) legacy_skipped: i64,
     pub(crate) aborted_ignored: i64,
+    pub(crate) skipped_zero_segments: i64,
     pub(crate) repaired_dirs: Vec<String>,
     pub(crate) notes: Vec<String>,
 }
@@ -504,7 +505,15 @@ pub(crate) fn repair_walgen(
     table_dirs.sort();
     table_dirs.dedup();
 
-    let mut summary = RepairSummary::default();
+    let mut summary = RepairSummary {
+        skipped_zero_segments: scan.skipped_zero_segments.len() as i64,
+        ..Default::default()
+    };
+    for segment in &scan.skipped_zero_segments {
+        summary.notes.push(format!(
+            "skipped all-zero WAL segment {segment}: future/uninitialized segment with no WAL records"
+        ));
+    }
     let mut plans: Vec<TablePlan> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for (dir, relfilenumber) in table_dirs {

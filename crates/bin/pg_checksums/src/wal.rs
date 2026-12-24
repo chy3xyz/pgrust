@@ -22,6 +22,25 @@
 //! in contiguous segment-number runs; all timelines present are scanned.
 //! Multi-segment records and clean zeroed WAL tails are handled through the
 //! shared `xlogreader` decoder. Everything here is read-only.
+//!
+//! All-zero WAL segments (W194): a segment file whose every byte is zero is a
+//! preallocated future/uninitialized segment, not a corrupt page. It carries
+//! no records, so it is skipped and reported (counted in the summary) when it
+//! trails the last initialized segment of its timeline -- the same treatment
+//! as a clean zeroed tail inside a segment. An all-zero segment followed by
+//! an initialized segment on the same timeline is instead a fatal
+//! `missing_records` gap: WAL insert proceeds in segment order, so a later
+//! initialized segment proves records were written through the zero segment,
+//! and skipping it could hide missing FILE_REF/TABLE_DIR_GEN/XACT records
+//! needed for binding. No checkpoint-end/insert LSN is stored in
+//! `pg_control` (only the checkpoint redo lower bound), so such a segment
+//! cannot be proven to be preallocation beyond the checkpoint end. A
+//! partially zero segment (zero magic but any nonzero byte) or any other bad
+//! page magic keeps the typed `invalid WAL page magic` failure. This
+//! classification happens here, before run grouping, so the FILE_REF
+//! generation binding, the XACT WAL scan, and `--repair-walgen` (all fed by
+//! [`scan_wal_dirs`]) share identical semantics; the W154 recycled
+//! stale-page resume inside initialized segments is unchanged.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -114,6 +133,9 @@ pub(crate) struct WalScan {
     /// Latest `TABLE_DIR_GEN` record LSN per publisher fxid, used to reject
     /// older-epoch WAL records with the same low 32-bit xid.
     pub publisher_lsns: BTreeMap<u64, XLogRecPtr>,
+    /// Trailing all-zero (future/uninitialized) WAL segments that were
+    /// skipped, as `"<dir>/<name>" (timeline <tli>, segment <segno>)`.
+    pub skipped_zero_segments: Vec<String>,
 }
 
 impl WalRef {
@@ -174,11 +196,31 @@ fn xlog_from_filename(fname: &str, seg_size: i32) -> (TimeLineID, XLogSegNo) {
     (tli, log * per + seg)
 }
 
+/// Classification of one WAL segment file found in a `--wal-dir` directory.
+enum SegmentClass {
+    /// First page carries a valid WAL page magic; value is the segment size
+    /// from the long page header (offset 32 in the first page), matching
+    /// pg_waldump's WAL-directory discovery. Recycled segments whose first
+    /// page is stale still classify here (valid magic/size); the reader's
+    /// zero-tail/resume logic handles their content.
+    Initialized(u32),
+    /// Every byte of the file is zero (length in bytes): a preallocated
+    /// future/uninitialized segment with no WAL records.
+    AllZero(u64),
+}
+
 /// Read the WAL segment size out of a segment's long page header (offset 32 in
-/// the first page), matching pg_waldump's WAL-directory discovery.
-fn segment_size_of(path: &str, name: &str) -> Result<u32, String> {
+/// the first page), matching pg_waldump's WAL-directory discovery, or detect
+/// a clean all-zero segment. A zero page magic is only accepted when the
+/// entire file is zero; any nonzero byte makes it the typed
+/// `invalid WAL page magic 0x0000` failure (partially zero/corrupt page).
+fn classify_segment(path: &str, name: &str) -> Result<SegmentClass, String> {
     let mut file = File::open(path)
         .map_err(|e| format!("could not open file \"{name}\": {}", io_error(&e)))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("could not read file \"{name}\": {}", io_error(&e)))?
+        .len();
     let mut buf = [0u8; XLOG_BLCKSZ];
     let mut n = 0usize;
     while n < buf.len() {
@@ -198,6 +240,37 @@ fn segment_size_of(path: &str, name: &str) -> Result<u32, String> {
     }
     let magic = u16::from_ne_bytes([buf[0], buf[1]]);
     if magic != XLOG_PAGE_MAGIC {
+        if magic == 0 && buf.iter().all(|&b| b == 0) {
+            // Zero first page: clean only if the rest of the file is zero too.
+            let mut rest = [0u8; 64 * 1024];
+            let mut remaining = file_len.saturating_sub(XLOG_BLCKSZ as u64);
+            while remaining > 0 {
+                let want = remaining.min(rest.len() as u64) as usize;
+                match file.read(&mut rest[..want]) {
+                    Ok(0) => {
+                        return Err(format!(
+                            "could not read file \"{name}\": read {} of {}",
+                            file_len - remaining,
+                            file_len
+                        ));
+                    }
+                    Ok(k) => {
+                        if rest[..k].iter().any(|&b| b != 0) {
+                            return Err(format!(
+                                "invalid WAL page magic 0x0000 in file \"{name}\": \
+                                 segment is partially zero (nonzero bytes after a zero first page)"
+                            ));
+                        }
+                        remaining -= k as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!("could not read file \"{name}\": {}", io_error(&e)));
+                    }
+                }
+            }
+            return Ok(SegmentClass::AllZero(file_len));
+        }
         return Err(format!(
             "invalid WAL page magic 0x{magic:04X} in file \"{name}\""
         ));
@@ -210,7 +283,7 @@ fn segment_size_of(path: &str, name: &str) -> Result<u32, String> {
              The WAL segment size must be a power of two between 1 MB and 1 GB."
         ));
     }
-    Ok(seg_size)
+    Ok(SegmentClass::Initialized(seg_size))
 }
 
 struct WalRunSource {
@@ -691,6 +764,9 @@ fn scan_run(
 /// Scan every exact `<24-hex>` WAL segment file in each given directory and
 /// return the deduplicated `FILE_REF` and `TABLE_DIR_GEN` records in
 /// `(timeline, lsn)` order plus any malformed generation-record diagnostics.
+/// Trailing all-zero segments are skipped and listed in
+/// `WalScan::skipped_zero_segments`; a zero segment before an initialized
+/// segment on the same timeline is a fatal `missing_records` gap.
 pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
     let ctx: &'static MemoryContext =
         Box::leak(Box::new(MemoryContext::new("pg_checksums WAL scan")));
@@ -699,6 +775,7 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
     let mut malformed_gens: Vec<String> = Vec::new();
     let mut xact_events = XactWalEvidence::default();
     let mut malformed_xacts: Vec<String> = Vec::new();
+    let mut skipped_zero_segments: Vec<String> = Vec::new();
     let mut global_seg_size: Option<u32> = None;
 
     for dir in dirs {
@@ -725,7 +802,72 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
             ));
         }
 
-        let seg_size = segment_size_of(&format!("{dir}/{}", names[0]), &names[0])?;
+        // Classify every segment first: all-zero segments carry no segment
+        // size in a page header, so the directory segment size must come
+        // from an initialized segment (or a previous directory, or the
+        // zero files' own lengths when nothing is initialized).
+        let mut classes: Vec<(String, SegmentClass)> = Vec::with_capacity(names.len());
+        for name in &names {
+            let path = format!("{dir}/{name}");
+            classes.push((name.clone(), classify_segment(&path, name)?));
+        }
+        let mut seg_size: Option<u32> = None;
+        for (name, class) in &classes {
+            if let SegmentClass::Initialized(size) = class {
+                match seg_size {
+                    None => seg_size = Some(*size),
+                    Some(expected) if expected != *size => {
+                        return Err(format!(
+                            "WAL segment size mismatch in file \"{dir}/{name}\": {size} bytes (expected {expected} bytes)"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if seg_size.is_none() {
+            if let Some(prev) = global_seg_size {
+                seg_size = Some(prev);
+            } else {
+                // No initialized segment anywhere yet: infer from the
+                // all-zero files' lengths (preallocated segments are
+                // exactly one segment long).
+                let Some((first_name, first)) = classes.first() else {
+                    return Err(format!(
+                        "could not find any WAL segment file in directory \"{dir}\""
+                    ));
+                };
+                let SegmentClass::AllZero(first_len) = first else {
+                    return Err(format!(
+                        "could not determine WAL segment size in directory \"{dir}\""
+                    ));
+                };
+                let inferred = *first_len;
+                for (name, class) in &classes[1..] {
+                    if let SegmentClass::AllZero(len) = class {
+                        if *len != inferred {
+                            return Err(format!(
+                                "WAL segment size mismatch in file \"{dir}/{name}\": {len} bytes (expected {inferred} bytes)"
+                            ));
+                        }
+                    }
+                }
+                let inferred_u32 = u32::try_from(inferred).unwrap_or(u32::MAX);
+                if !is_valid_wal_seg_size(inferred_u32) {
+                    let noun = if inferred == 1 { "byte" } else { "bytes" };
+                    return Err(format!(
+                        "invalid WAL segment size in WAL file \"{first_name}\" ({inferred} {noun})\n\
+                         The WAL segment size must be a power of two between 1 MB and 1 GB."
+                    ));
+                }
+                seg_size = Some(inferred_u32);
+            }
+        }
+        let Some(seg_size) = seg_size else {
+            return Err(format!(
+                "could not determine WAL segment size in directory \"{dir}\""
+            ));
+        };
         if let Some(prev) = global_seg_size {
             if prev != seg_size {
                 return Err(format!(
@@ -737,17 +879,48 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
         }
         let seg_size_i32 = seg_size as i32;
 
+        // Per timeline: initialized segment numbers, plus all-zero segment
+        // numbers with their file names.
         let mut by_tli: BTreeMap<TimeLineID, Vec<XLogSegNo>> = BTreeMap::new();
-        for name in &names {
-            let path = format!("{dir}/{name}");
-            let this_size = segment_size_of(&path, name)?;
-            if this_size != seg_size {
-                return Err(format!(
-                    "WAL segment size mismatch in file \"{path}\": {this_size} bytes (expected {seg_size} bytes)"
+        let mut zero_by_tli: BTreeMap<TimeLineID, Vec<(XLogSegNo, String)>> = BTreeMap::new();
+        for (name, class) in &classes {
+            let (tli, segno) = xlog_from_filename(name, seg_size_i32);
+            match class {
+                SegmentClass::Initialized(_) => {
+                    by_tli.entry(tli).or_default().push(segno);
+                }
+                SegmentClass::AllZero(len) => {
+                    if *len != u64::from(seg_size) {
+                        return Err(format!(
+                            "all-zero WAL segment file \"{dir}/{name}\" has length {len} bytes, expected WAL segment size {seg_size} bytes"
+                        ));
+                    }
+                    zero_by_tli
+                        .entry(tli)
+                        .or_default()
+                        .push((segno, name.clone()));
+                }
+            }
+        }
+
+        // All-zero semantics per timeline (see module docs): trailing zero
+        // segments are skipped/reported; a zero segment with an initialized
+        // segment after it on the same timeline is a missing_records gap.
+        for (tli, zeros) in &zero_by_tli {
+            for (segno, name) in zeros {
+                let next_valid = by_tli
+                    .get(tli)
+                    .and_then(|v| v.iter().filter(|&&s| s > *segno).min().copied());
+                if let Some(next) = next_valid {
+                    let next_name = XLogFileName(*tli, next, seg_size_i32);
+                    return Err(format!(
+                        "all-zero WAL segment file \"{dir}/{name}\" (timeline {tli}, segment {segno}) is followed by initialized WAL segment \"{next_name}\" on the same timeline in directory \"{dir}\": WAL records may be missing (missing_records gap); a zero segment is only skipped when it trails the last initialized segment of its timeline"
+                    ));
+                }
+                skipped_zero_segments.push(format!(
+                    "\"{dir}/{name}\" (timeline {tli}, segment {segno})"
                 ));
             }
-            let (tli, segno) = xlog_from_filename(name, seg_size_i32);
-            by_tli.entry(tli).or_default().push(segno);
         }
 
         for (tli, mut segnos) in by_tli {
@@ -806,6 +979,7 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
         xact: xact_events,
         malformed_xacts,
         publisher_lsns,
+        skipped_zero_segments,
     })
 }
 
