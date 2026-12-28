@@ -3551,6 +3551,55 @@ GitHub Actions (currently disabled, HTTP 422); container digest/SBOM is not
 auto-attached to the draft release/MANIFEST, no combined multi-arch index,
 and AGPL/source-offer + base-image policy reviews remain open.
 
+## W221 update (2026-12-28): extended SQL batch3 (non-gating)
+
+- Extended `scripts/regress/run-extended-sql-regression.sh` with
+  `--profile batch3` (default `all` now batch1+batch2+batch3) and a third
+  curated 6-batch / **20-test** selection disjoint from the 112-test baseline
+  and W212/W216's 67 (87 extended total; bounds 15..100 extended / 120
+  requested; 16 baseline prerequisite runs, 103 requested; per-batch max 20):
+  `numeric_window` (prereq `numeric`: `numeric_big window temp matview
+  compression`), `queries_cte` (prereq `create_misc`: `with insert
+  foreign_key`), `security` (`privileges rowsecurity`), `alter_table` (prereq
+  `create_index`: `alter_table`), `parallel` (prereq `create_misc`:
+  `select_parallel write_parallel vacuum_parallel maintain_every`),
+  `catalog_ts` (`stats_import tsearch tsdicts psql_crosstab psql_pipeline`).
+  `opr_sanity` was evaluated and deliberately left unselected because it needs
+  the C `regress.so` `binary_coercible` helper from `test_setup` (14
+  missing-function errors).
+- Offline `scripts/regress/test_extended_sql_regression.sh` **158 passed,
+  0 failed** (was 130; batch3 profile/checks/dry-run/live filtering, duplicate
+  prerequisite negative, updated bounds/counts); `bash -n`/shellcheck clean.
+- Live Linux aarch64 disposable `postgres:18` (same digest, Debian 13,
+  `postgresql-server-dev-18=18.7-1.pgdg13+5`, pinned libpq 18.7; same
+  W199/W168 `main_main/full` artifact, hashes recorded) profile all: harness
+  OK, 0 timeouts/missing TAP/internal errors/skips; extended **69 PASS /
+  18 FAIL / 0 SKIP** (W212 29/6 + W216 24/8 + W221 16/4), prerequisites
+  **12 PASS / 4 FAIL** (unchanged accepted baseline `create_index` x3 +
+  `geometry` tie-order), total **81 PASS / 22 FAIL / 0 SKIP**. Profile batch3
+  alone: extended **16 PASS / 4 FAIL / 0 SKIP**, prerequisite 3/1, total **19
+  PASS / 5 FAIL / 0 SKIP**. New batch3 failures are plan-shape (`with`: 3
+  EXPLAIN hunks; `write_parallel`: 4 parallel-plan hunks), unordered/tie-order
+  fixture + 4 plan-shape hunks (`window`: 63 ordering + 4 EXPLAIN hunks), or
+  parallel/Gather carve + plan-shape + parallel stats/context
+  (`select_parallel`: 44 EXPLAIN hunks, 1 missing `parallel worker` context,
+  1 `pg_stat_database` launch count `t|t` vs `f|f`; query values match); 0 new
+  `+ERROR:` lines, no value bug, no fix/allowlist/register/SQL/expected
+  changes. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w221-sql-extended-batch3/`
+  (root profile all + `profile-batch3/`); profile all report JSON SHA-256
+  `97a93cb120114f4a95d3dafa85689d7a9c6ece570394ab36788973d9d5def161`.
+  Docs updated (`sql-regression-extended-results.md`,
+  GOALS/README/this doc/`regression-divergence-policy.md`).
+- Remaining gaps: **19 of 233** upstream SQL tests unselected (ICU/Linux/
+  Windows collation, copy*, event_trigger*, largeobject, numa, opr_sanity
+  C-helper dependency, plpgsql, psql, publication/subscription,
+  select_views, tablespace); extended lane remains non-gating and not wired
+  into `verify-all.sh`/workflows; planner/parallel parity + ordering-fixture
+  and parallel instrumentation follow-ups; local arm64 Docker only (no x86_64
+  live run or hosted Actions); `verify-all.sh` still has stale inline
+  comments/description for the extended lane (not edited per W221 scope).
+
 ## W216 update (2026-12-28): extended SQL batch2 + profiles (non-gating)
 
 - Extended `scripts/regress/run-extended-sql-regression.sh` with

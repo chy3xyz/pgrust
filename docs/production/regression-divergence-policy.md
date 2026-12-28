@@ -1,6 +1,6 @@
 # SQL regression divergence policy (W53)
 
-Status: W53 deliverable (2026-12-22), updated by W208 and W212 (2026-12-28).
+Status: W53 deliverable (2026-12-22), updated by W208, W212, W216 and W221 (2026-12-28).
 This is the policy of record for the 13 remaining upstream PostgreSQL 18.6 SQL
 regression failures on the Linux `fast-profile` + `main_main/full` build. It
 formalizes the W41 triage and the W49 Linux result without changing any test
@@ -360,6 +360,27 @@ value/error/unsupported failure, and no allowlist, register, expected-output,
 or test-SQL change. See
 [`sql-regression-extended-results.md`](sql-regression-extended-results.md) for
 selection/triage; 39 of 233 upstream SQL tests remain unselected.
+
+### W221 extended batch3 addendum (112 policy baseline unchanged)
+
+W221 adds a third curated non-gating selection to
+`scripts/regress/run-extended-sql-regression.sh` (`--profile batch3`; default
+`all` now batch1+batch2+batch3): 6 batches / 20 additional upstream 18.6 tests
+disjoint from the 112-test baseline and W212/W216's 67 (87 extended total; 16
+baseline prerequisite runs, 103 requested; bounds 15..100 extended / 120
+requested; offline tests 158 passing). Live arm64 Docker profile all: extended
+69 PASS / 18 FAIL (W212 29/6 + W216 24/8 + W221 16/4), prerequisite 12 PASS /
+4 FAIL (accepted baseline `create_index` x3 + `geometry` tie-order), total 81
+PASS / 22 FAIL; profile batch3 alone: extended 16 PASS / 4 FAIL, prerequisite
+3/1, total 19 PASS / 5 FAIL. New batch3 failures are result-neutral plan/EXPLAIN
+shape (`with`, `write_parallel`), unordered/tie-order fixture output + 4
+EXPLAIN hunks (`window`), or parallel/Gather carve + plan-shape + parallel
+stats/context (`select_parallel`); no new `+ERROR:` lines, value/error/
+unsupported failure, allowlist/register change, or expected-output/test-SQL
+change. `opr_sanity` stays unselected because it requires the C `regress.so`
+`binary_coercible` helper from `test_setup`. See
+[`sql-regression-extended-results.md`](sql-regression-extended-results.md) for
+selection/triage; **19 of 233** upstream SQL tests remain unselected.
 
 ## Non-goals and open items
 

@@ -3768,6 +3768,41 @@ TLS client options.
   (owner registry credentials/secrets/approval + GitHub Actions disabled on
   fork); no hosted run or published image claim.
 
+### Item 6 follow-up W221 (2026-12-28)
+
+- **W221 extended SQL batch3:** added `--profile batch3` and 6 batches / **20
+  additional upstream 18.6 tests** disjoint from the 112-test baseline and
+  W212/W216's 67 (87 extended total; default `all` includes all three
+  profiles; 16 baseline prerequisite runs, 103 requested; bounds 15..100
+  extended / 120 total, per-batch max 20; `numeric` prerequisite for
+  `numeric_big`, `create_misc` for `with`/`select_parallel`, `create_index`
+  for `alter_table`). Offline
+  `scripts/regress/test_extended_sql_regression.sh` **158 passed, 0 failed**
+  (was 130; batch3 profile/checks/dry-run/live filtering, duplicate
+  prerequisite negative, updated bounds/counts). Live Linux aarch64 Docker
+  `postgres:18` (same W199/W168 full artifact, pinned PG18.7 tools/libpq)
+  profile all: harness OK, extended **69 PASS / 18 FAIL / 0 SKIP** (W212 29/6
+  + W216 24/8 + W221 16/4), prerequisites **12 PASS / 4 FAIL** (known baseline
+  `create_index` x3 + `geometry` tie-order), total **81 PASS / 22 FAIL / 0
+  SKIP**; profile batch3 alone: extended **16 PASS / 4 FAIL / 0 SKIP**,
+  prerequisite 3/1 (`create_index`), total **19 PASS / 5 FAIL / 0 SKIP**.
+  Batch3 failures are plan-shape (`with`, `write_parallel`), unordered/tie
+  fixture + plan-shape (`window`), or parallel/Gather carve + plan-shape/
+  parallel stats/context (`select_parallel`), with 0 new `+ERROR:` lines, no
+  value bug, and no Rust fix. `opr_sanity` was tried and excluded again because
+  it needs the C `regress.so` `binary_coercible` helper from `test_setup` (14
+  missing-function errors). No allowlist/register/SQL/expected changes; docs
+  updated (extended-results, verification-gaps, divergence policy, README);
+  doc-paths/script-lint/security-ratchet clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w221-sql-extended-batch3/`
+  (profile all root + `profile-batch3/`). Remaining gaps: **19 of 233**
+  upstream SQL tests unselected (ICU/Windows/Linux collation, copy*,
+  event_trigger*, largeobject, numa, opr_sanity C helper, plpgsql, psql,
+  publication/subscription, select_views, tablespace); extended lane remains
+  non-gating/not wired into `verify-all.sh`/workflows; planner/parallel/
+  ordering-fixture follow-ups; local arm64 Docker only (no x86_64 live run or
+  hosted Actions).
+
 ### Item 6 follow-up W216 (2026-12-28)
 
 - **W216 extended SQL batch2 + profiles:** extended

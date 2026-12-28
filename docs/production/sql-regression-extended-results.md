@@ -1,7 +1,8 @@
-# Extended upstream SQL regression results (W212 + W216 batch2, non-gating)
+# Extended upstream SQL regression results (W212 + W216 batch2 + W221 batch3, non-gating)
 
-Status: W212 deliverable (2026-12-28), updated by W216 batch2 (2026-12-28)
-on branch `swarm/w216-sql-extended-batch2`, base `f19ce1726f`. This adds a
+Status: W212 deliverable (2026-12-28), updated by W216 batch2 (2026-12-28) and
+W221 batch3 (2026-12-28) on branch `swarm/w221-sql-extended-batch3`, base
+`55d51ed9a3`. This adds a
 deterministic, bounded **non-gating extended coverage lane** beyond the
 112-test SQL regression policy baseline in
 [`regression-divergence-policy.md`](regression-divergence-policy.md). The
@@ -107,6 +108,124 @@ DOCKER=docker bash scripts/regress/run-extended-sql-regression.sh \
   --pgdg-libpq-pin 18.7-1.pgdg13+5 --profile all --timeout 1800
 ```
 
+## W221 batch3 update (2026-12-28): third curated batch
+
+W221 adds a third curated selection of **20 additional upstream 18.6 SQL
+tests** in 6 new batches, disjoint from the 112-test policy baseline and from
+W212/W216's 67 tests. `run-extended-sql-regression.sh` now supports
+`--profile {all,batch1,batch2,batch3}` (default `all` = batch1 + batch2 +
+batch3, 87 extended tests); bounds are 15..100 extended / 120 total requested
+(per-batch max 20). Batch3 adds 4 baseline prerequisite runs (`numeric` for
+`numeric_big`, `create_misc` for `with` and `select_parallel`, and
+`create_index` for `alter_table`), for 16 prerequisites / 103 requested in
+profile all. Offline `scripts/regress/test_extended_sql_regression.sh` is
+**158 passed, 0 failed** (was 130; adds batch3 plans/checks/dry-run/live
+filtering, duplicate-prerequisite negative, updated bounds/counts).
+
+`opr_sanity` was evaluated and deliberately left unselected: it calls the C
+`binary_coercible(oid, oid)` helper from `test_setup`'s unsupported
+`regress.so`, producing 14 missing-function errors; it remains in the
+unselected set below (C `regress.so`/helper constraint). No expected output,
+SQL, policy allowlist, or divergence register was changed.
+
+| Batch | Timeout | Baseline prerequisite | Extended tests (all outside 112 baseline) |
+|---|---:|---|---|
+| `numeric_window` | 420s | `numeric` (baseline) | `numeric_big window temp matview compression` |
+| `queries_cte` | 420s | `create_misc` (baseline) | `with insert foreign_key` |
+| `security` | 420s | none | `privileges rowsecurity` |
+| `alter_table` | 420s | `create_index` (baseline) | `alter_table` |
+| `parallel` | 420s | `create_misc` (baseline) | `select_parallel write_parallel vacuum_parallel maintain_every` |
+| `catalog_ts` | 420s | none | `stats_import tsearch tsdicts psql_crosstab psql_pipeline` |
+
+**Live result (profile all, Linux aarch64, same W199/W168 `main_main/full`
+artifact): 16 batches, 87 extended + 16 baseline prerequisite runs = 103
+requested → extended 69 PASS / 18 FAIL / 0 SKIP, prerequisite 12 PASS / 4 FAIL
+/ 0 SKIP = total 81 PASS / 22 FAIL / 0 SKIP; harness OK, 0 timeouts, 0 missing
+TAP results, 0 internal errors, 0 skipped.** Existing W212+W216 results were
+unchanged (extended 53 PASS / 14 FAIL, prerequisite 9 PASS / 3 FAIL). W221
+batch3 alone (`--profile batch3`): extended **16 PASS / 4 FAIL / 0 SKIP**,
+prerequisite 3 PASS / 1 FAIL (`create_index` known tie-order), total **19
+PASS / 5 FAIL / 0 SKIP** (24 requested).
+
+| Batch | Extended | Prereq | Requested | PASS | FAIL | SKIP | Harness |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `numeric_window` | 5 | 1 | 6 | 5 | 1 (`window`) | 0 | ok |
+| `queries_cte` | 3 | 1 | 4 | 3 | 1 (`with`) | 0 | ok |
+| `security` | 2 | 0 | 2 | 2 | 0 | 0 | ok |
+| `alter_table` | 1 | 1 | 2 | 1 | 1 (`create_index` prereq) | 0 | ok |
+| `parallel` | 4 | 1 | 5 | 3 | 2 (`select_parallel`, `write_parallel`) | 0 | ok |
+| `catalog_ts` | 5 | 0 | 5 | 5 | 0 | 0 | ok |
+| **Total** | **20** | **4** | **24** | **19** | **5** | **0** | **ok** |
+
+Batch3 extended passing (16): `numeric_big`, `temp`, `matview`, `compression`,
+`insert`, `foreign_key`, `privileges`, `rowsecurity`, `alter_table`,
+`vacuum_parallel`, `maintain_every`, `stats_import`, `tsearch`, `tsdicts`,
+`psql_crosstab`, `psql_pipeline`. Passing prerequisites (3): `numeric` and
+`create_misc` (twice). `create_index` in `alter_table` is the same accepted
+baseline tie-order divergence, still creates `onek_unique1`, and `alter_table`
+then passes.
+
+Evidence (outside repo):
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w221-sql-extended-batch3/` —
+root `README.md`, profile-all `env/`/`logs/`/`reports/`/`sql/<batch>/` (same
+layout as W216), plus `profile-batch3/` with the separate `--profile batch3`
+live run (its own `env/`/`logs/`/`reports/`/`sql/`). Preserved report hashes:
+profile all `reports/extended-sql-report.json` SHA-256
+`97a93cb120114f4a95d3dafa85689d7a9c6ece570394ab36788973d9d5def161`,
+`reports/extended-sql-report.md` SHA-256
+`bf01278ec249a325e1685d6dc9dfa6b74f4acd89155644038708ca91d879603c`;
+profile batch3 `profile-batch3/reports/extended-sql-report.json` SHA-256
+`29f2cc821b31ecd3f39eeec021a73719c734c2efef6351c2b8ad190e1af72670`,
+`profile-batch3/reports/extended-sql-report.md` SHA-256
+`7bbf03e580928663cacace497d11b0582e69850d72b881d3aae98ad404a8e712`.
+Same W199/W168 artifact and artifact/share hashes as W212/W216, same
+digest-pinned `postgres:18` image, Debian 13 aarch64 and
+`postgresql-server-dev-18=18.7-1` + pinned `libpq5/libpq-dev=18.7-1`.
+Exact commands:
+
+```bash
+cd /Users/nx3/ws_outrepo/pgrust-wt/w221-sql-extended-batch3
+bash scripts/regress/run-extended-sql-regression.sh --check
+DOCKER=docker bash scripts/regress/run-extended-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art \
+  --artifacts-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w221-sql-extended-batch3 \
+  --postgres-image postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579 \
+  --pgdg-libpq-pin 18.7-1.pgdg13+5 --profile all --timeout 1800
+DOCKER=docker bash scripts/regress/run-extended-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art \
+  --artifacts-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w221-sql-extended-batch3/profile-batch3 \
+  --postgres-image postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579 \
+  --pgdg-libpq-pin 18.7-1.pgdg13+5 --profile batch3 --timeout 1800
+```
+
+### W221 failure triage
+
+All 4 new batch3 extended failures are result-neutral plan-shape, ordered-
+fixture, or parallel/Gather carve differences; **0 new `+ERROR:` lines**, no
+new value bug, timeout, unsupported-feature, or C-extension failure was found,
+and no Rust fix or allowlist/register/SQL/expected change was made.
+
+| Failing test | Diff observation | Category | Disposition |
+|---|---|---|---|
+| `window` | 67 hunks: 63 unordered/tie-order fixture hunks (`empsalary` queries without outer `ORDER BY` or with tied `ORDER BY` keys in `rank/row_number/first_value/last_value/ntile`; rows are permutations of the same multiset) + 4 EXPLAIN-only plan-shape hunks (Nested Loop/index-only vs Sort/Hash Join, window join plans); no errors | Unordered/tie-order fixture output + result-neutral plan-shape | Corpus ordering fixture / planner-parity follow-up; no engine fix |
+| `with` | 3 EXPLAIN-only hunks: materialized CTE plans use Seq Scan/Sort/Hash Semi Join instead of Index Only Scan/Nested Loop/Merge Semi Join; query result rows/values match | Result-neutral plan-shape | Planner-parity follow-up |
+| `select_parallel` | 46 hunks: 44 EXPLAIN-only parallel plan-shape hunks (Expected Gather/Parallel Append/Parallel Seq Scan vs serial Append/Seq Scan/Aggregate), 1 missing `parallel worker` context line on a division-by-zero query, and 1 `pg_stat_database` parallel worker launch/launch count `t\|t` vs `f\|f`; query result values match and no new errors | Parallel/Gather carve (§12) + plan-shape + parallel instrumentation/stat fields | Parallel executor/planner follow-up; not a query value bug |
+| `write_parallel` | 4 EXPLAIN-only hunks: `CREATE TABLE AS`/`SELECT INTO`/`CREATE MATERIALIZED VIEW`/prepared CTAS plans expected Finalize/Partial HashAggregate + Gather/Parallel Seq Scan vs serial HashAggregate + Seq Scan; DDL and writes complete, no errors | Result-neutral plan-shape + parallel/Gather carve | Parallel planner follow-up; not a write value bug |
+| `create_index` (prereq, `alter_table`) | 1 tie-order hunk: infinite-distance `ORDER BY f1 <-> '0,1'` swaps `(Infinity,1e+300)` / `(1e+300,Infinity)` | Known accepted 112-test baseline tie-order divergence | Unchanged baseline policy; still creates `onek_unique1`, so `alter_table` runs and passes |
+
+Category totals for the 4 extended failures: 2 pure plan-shape (`with`,
+`write_parallel` including parallel carve), 1 unordered/tie-order fixture +
+plan-shape (`window`), 1 parallel/Gather carve + plan-shape/stat/context fields
+(`select_parallel`). No failures were added to any allowlist/register.
+
+Remaining unselected upstream SQL corpus after W221: **19 of 233** tests
+(112 baseline + 87 extended + 15 harness-excluded C/test_setup = 214; 19
+unselected): `collate.icu.utf8`, `collate.linux.utf8`,
+`collate.windows.win1252`, `copy`, `copy2`, `copydml`, `copyencoding`,
+`copyselect`, `event_trigger`, `event_trigger_login`, `largeobject`, `numa`,
+`opr_sanity` (needs C `regress.so` `binary_coercible` helper), `plpgsql`,
+`psql`, `publication`, `select_views`, `subscription`, `tablespace`.
+
 ### W216 failure triage
 
 No new value bug, internal error, new `+ERROR:` line, timeout, unsupported
@@ -154,6 +273,9 @@ INSERT (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`, `insert`),
   plan (`--plan`), offline validation (`--check`), no-Docker/no-write
   `--dry-run`, and live mode (`--bin-dir`, `--artifacts-dir`,
   digest-pinned `postgres:18` image, `--only-batch`, `--timeout`, `--strict`).
+  Profiles: `all` (default, batch1+batch2+batch3 = 87 extended tests),
+  `batch1` (W212), `batch2` (W216), `batch3` (W221); bounds 15..100 extended /
+  120 total requested, per-batch max 20.
   Live mode invokes the existing `scripts/regress/run-sql-regression.sh` per
   batch in one disposable container; it never modifies SQL/expected files,
   installs host packages, or uses broad Docker kill/prune. Raw results/diffs
@@ -164,8 +286,8 @@ INSERT (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`, `insert`),
   default (exit 0, `completed-with-failures`), or exit 1 with `--strict`.
 - `scripts/regress/test_extended_sql_regression.sh` — offline test suite (no
   Docker daemon/server/network; fake `DOCKER` stub writes synthetic raw batch
-  artifacts): **130 passed, 0 failed** (W216 update; was 88). Covers profiles
-  (`all`/`batch1`/`batch2`), help/usage refusals (unknown
+  artifacts): **158 passed, 0 failed** (W221 update; was 130). Covers profiles
+  (`all`/`batch1`/`batch2`/`batch3`), help/usage refusals (unknown
   option, conflicting modes, bad timeout/platform/unpinned image/artifacts
   inside repo), `--plan`/`--check` no-Docker/no-apt and determinism, 112-name
   baseline parse/overlap/exclusion/prerequisite/bound checks, unknown-test and
@@ -290,15 +412,16 @@ baseline remains 99 PASS / 13 FAIL / 0 unexpected (W175/W208), and the
   ties) produce legal plan-dependent differences; future extended-lane
   semantic normalization could track these separately instead of raw byte
   comparison, but must not edit upstream SQL/expected files.
-- **Coverage gap:** 233 upstream `sql/*.sql` files total; at W212, after 112
-  baseline + 35 extended + 15 harness-excluded (`test_setup` + 14 C
-  `regress.so` tests), 71 remained unselected. W216 batch2 adds 32 more
-  extended tests, leaving **39 unselected** (see W216 section for the list and
-  categories: heavy load/COPY/INSERT/plpgsql/privileges/rowsecurity/window/
-  with/alter_table/foreign_key, largeobject/tablespace/event_trigger/
-  publication/subscription, ICU/Linux/Windows collation, psql/temp/tsearch/
-  stats_import/maintain_every/matview/numa/opr_sanity, parallel/planner suites).
-  This lane is intentionally bounded, not full-corpus.
+- **Coverage gap:** 233 upstream `sql/*.sql` files total; after W212 71
+  remained unselected, after W216 39, and W221 batch3 adds 20 more extended
+  tests, leaving **19 unselected**: ICU/Linux/Windows collation
+  (`collate.icu.utf8`, `collate.linux.utf8`, `collate.windows.win1252`), heavy
+  COPY (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`),
+  `event_trigger`, `event_trigger_login`, `largeobject`, `numa`, `opr_sanity`
+  (needs C `regress.so` `binary_coercible` helper), `plpgsql`, `psql`,
+  `publication`, `select_views` (depends on excluded `create_view`),
+  `subscription`, `tablespace`. This lane is intentionally bounded, not
+  full-corpus.
 - **Automation:** the extended lane is not wired into `verify-all.sh` or
   workflows (out of W212 scope; 112-test policy gate unchanged). Hosted
   Actions remain disabled on the fork; this evidence is local arm64 Docker
