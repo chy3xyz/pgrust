@@ -16,7 +16,10 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 KMS_WRAP_SCHEME=operator-command-v1
+MAC_ALG=hmac-sha256
 BACKUP_FILE=""
 META_FILE=""
 OLD_UNWRAP_COMMAND=""
@@ -42,9 +45,12 @@ Atomically rewrap the DEK of a local kms-envelope encrypted backup:
      metadata kms_key_id); wrong size/failure/command error fails closed;
   3. runs --new-wrap-command with the raw DEK on stdin and env
      KMS_KEY_ID=<new-key-id> to obtain new wrapped key bytes;
-  4. writes a new .meta temporary file (0600) with only kms_key_id and
-     wrapped_dek replaced, fsyncs it, atomically renames it over .meta, and
-     fsyncs the directory. Ciphertext and .sha256 are unchanged.
+  4. validates the existing ciphertext MAC (mac_alg=hmac-sha256,
+     ciphertext_mac over ciphertext + metadata) using the unwrapped DEK;
+  5. writes a new .meta temporary file (0600) with kms_key_id, wrapped_dek,
+     and the recomputed ciphertext_mac replaced, fsyncs it, atomically renames
+     it over .meta, and fsyncs the directory. Ciphertext and .sha256 are
+     unchanged.
 
 Options:
   --backup FILE           Encrypted backup path (FILE.dump.enc); .meta is
@@ -254,6 +260,18 @@ sha256_file() {
     fi
 }
 
+resolve_hmac_helper() {
+    [ -f "$HMAC_HELPER" ] && [ -r "$HMAC_HELPER" ] || die "shared HMAC helper is missing or unreadable: $HMAC_HELPER"
+    command -v perl >/dev/null 2>&1 || die "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
+}
+
+is_mac_hex() {
+    case "$1" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
 fsync_path() {
     local path=$1
     if command -v python3 >/dev/null 2>&1; then
@@ -340,6 +358,8 @@ META_KEY_ID=$(sed -n 's/^kms_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_WRAPPED=$(sed -n 's/^wrapped_dek=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_SHA=$(sed -n 's/^sha256=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_BYTES=$(sed -n 's/^dump_bytes=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+META_MAC_ALG=$(sed -n 's/^mac_alg=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+META_CIPHERTEXT_MAC=$(sed -n 's/^ciphertext_mac=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 
 if [ "$META_FMT" != "pgrust-backup-metadata-v1" ]; then
     die "unsupported metadata format '$META_FMT' in $META_FILE"
@@ -369,12 +389,19 @@ esac
 if [ "${#META_WRAPPED}" -gt 32768 ]; then
     die "wrapped_dek in metadata is too large: $META_FILE"
 fi
-for field in kms_key_id wrapped_dek; do
+for field in kms_key_id wrapped_dek mac_alg ciphertext_mac; do
     field_count=$(grep -c "^${field}=" "$META_FILE" || true)
     if [ "$field_count" -ne 1 ]; then
         die "metadata must contain exactly one ${field}= line (found $field_count): $META_FILE"
     fi
 done
+if [ "$META_MAC_ALG" != "$MAC_ALG" ]; then
+    die "unsupported or missing mac_alg '$META_MAC_ALG' in metadata (expected $MAC_ALG): $META_FILE"
+fi
+if ! is_mac_hex "$META_CIPHERTEXT_MAC"; then
+    die "missing or invalid ciphertext_mac in metadata (expected 64 hex): $META_FILE"
+fi
+META_CIPHERTEXT_MAC=$(printf '%s' "$META_CIPHERTEXT_MAC" | tr 'A-F' 'a-f')
 BACKUP_SHA=$(sha256_file "$BACKUP_FILE") || die "failed to hash backup file"
 BACKUP_SHA=$(printf '%s' "$BACKUP_SHA" | tr 'A-F' 'a-f')
 META_SHA_LC=$(printf '%s' "$META_SHA" | tr 'A-F' 'a-f')
@@ -399,7 +426,7 @@ if [ "${BASH_REMATCH[2]}" != "$BACKUP_BASENAME" ] || [ "$SIDE_SHA" != "$BACKUP_S
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    info "dry-run: validation OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=${NEW_KEY_ID:-<unchanged>} ciphertext_sha256=$BACKUP_SHA (no KMS command run, no files modified)"
+    info "dry-run: validation OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=${NEW_KEY_ID:-<unchanged>} ciphertext_sha256=$BACKUP_SHA mac_alg=$META_MAC_ALG (no KMS command run, no files modified)"
     exit 0
 fi
 
@@ -430,6 +457,12 @@ DEK_BYTES=$(wc -c < "$DEK_FILE" | tr -d ' ')
 if [ "$DEK_BYTES" != 32 ]; then
     die "old kms unwrap command returned $DEK_BYTES bytes (expected exactly 32); metadata unchanged"
 fi
+resolve_hmac_helper
+if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$META_FILE" \
+    | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
+        --data "$BACKUP_FILE" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
+    die "ciphertext MAC verification failed (wrong unwrap key or tampered ciphertext/metadata); metadata unchanged"
+fi
 if ! run_kms_command wrap "$NEW_WRAP_COMMAND" "$NEW_KEY_ID" "$DEK_FILE" "$WRAPPED_NEW"; then
     die "new kms wrap command failed (key_id=$NEW_KEY_ID); metadata unchanged"
 fi
@@ -443,10 +476,7 @@ case "$NEW_WRAPPED_B64" in
     ''|*[!A-Za-z0-9+/=]*) die "new wrapped key base64 encoding failed; metadata unchanged" ;;
 esac
 
-TMP_META=$(mktemp "${META_FILE}.new.XXXXXX") || die "cannot create temporary metadata file in $META_DIR"
-chmod 600 "$TMP_META" || die "cannot secure temporary metadata file"
-: > "$TMP_META" || die "cannot write temporary metadata file"
-{
+rekeyed_meta_body() {
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             kms_key_id=*)
@@ -455,11 +485,27 @@ chmod 600 "$TMP_META" || die "cannot secure temporary metadata file"
             wrapped_dek=*)
                 printf 'wrapped_dek=%s\n' "$NEW_WRAPPED_B64"
                 ;;
+            mac_alg=*|ciphertext_mac=*)
+                ;;
             *)
                 printf '%s\n' "$line"
                 ;;
         esac
     done < "$META_FILE"
+}
+NEW_MAC=$(rekeyed_meta_body | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
+    --data "$BACKUP_FILE" --context-file -) \
+    || die "failed to recompute ciphertext MAC for rekeyed metadata; metadata unchanged"
+if ! is_mac_hex "$NEW_MAC"; then
+    die "invalid recomputed ciphertext MAC for rekeyed metadata; metadata unchanged"
+fi
+TMP_META=$(mktemp "${META_FILE}.new.XXXXXX") || die "cannot create temporary metadata file in $META_DIR"
+chmod 600 "$TMP_META" || die "cannot secure temporary metadata file"
+: > "$TMP_META" || die "cannot write temporary metadata file"
+{
+    rekeyed_meta_body
+    printf 'mac_alg=%s\n' "$MAC_ALG"
+    printf 'ciphertext_mac=%s\n' "$NEW_MAC"
 } > "$TMP_META" || die "failed to write new metadata contents"
 NEW_META_KEY=$(sed -n 's/^kms_key_id=//p' "$TMP_META" | head -n 1 | tr -d '\r')
 if [ "$NEW_META_KEY" != "$NEW_KEY_ID" ]; then
@@ -480,5 +526,5 @@ if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
     rm -rf -- "$KMS_TMP_DIR"
 fi
 KMS_TMP_DIR=""
-info "rekey OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=$NEW_KEY_ID ciphertext_unchanged=yes sha256=$BACKUP_SHA"
+info "rekey OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=$NEW_KEY_ID ciphertext_unchanged=yes sha256=$BACKUP_SHA mac_alg=$MAC_ALG"
 exit 0

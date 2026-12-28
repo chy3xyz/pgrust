@@ -3028,3 +3028,51 @@ modes) and pgrust remains `v0.4-beta`; existing `pitr_drill.sh`/
   verify-only compatibility only, full pgrust-source encrypted cadence remains
   gated/experimental; existing `pitr_drill.sh`/`pitr_cadence.sh`/
   `backup_cadence.sh` unchanged and no pgrust Rust change.
+
+## W226 authenticated encryption (encrypt-then-MAC HMAC-SHA256) (2026-12-28)
+
+Scope: added encrypt-then-MAC HMAC-SHA256 authentication across the encrypted
+logical backup (`backup_logical.sh`/`restore_drill.sh`/`rekey_backup_envelope.sh`/
+`backup_cadence.sh`), encrypted WAL archive (`wal_archive_crypt.sh`), encrypted
+basebackup (`basebackup_crypt.sh`), and `pitr_encrypted_cadence.sh` verify/restore
+paths via shared streaming helper `scripts/ops/hmac_sha256_file.pl` (Perl core
+`Digest::SHA`). Key schedule: `mac_key = HMAC-SHA256(passphrase first line or
+raw unwrapped KMS-envelope DEK, "pgrust-encrypt-then-mac-v1")`; tag over
+canonical authenticated metadata/manifest context + ciphertext bytes
+(`mac_alg=hmac-sha256`, `ciphertext_mac=<64 hex>`, constant-time comparison).
+Manifests upgraded to `pgrust-wal-archive-manifest-v2`/immutable-v2,
+`pgrust-basebackup-manifest-v2`/immutable-v2, and logical
+`pgrust-immutable-offsite-manifest-v2`; legacy v1/missing-MAC encrypted
+artifacts are refused fail-closed. Passphrase/key stays in file/private temp
+only, never argv/logs/meta/reports.
+
+- **Offline:** `test_backup_encryption.sh` 45 passed, `test_backup_immutable_kms.sh`
+  73 passed, `test_wal_archive_crypt.sh` 146 passed, `test_basebackup_crypt.sh`
+  267 passed, `test_pitr_encrypted_cadence.sh` 209 passed, `test_backup_cadence.sh`
+  50 passed (0 failed; bash -n/shellcheck clean). Added tamper cases for
+  ciphertext flip with recomputed sidecar/manifest hash, stored MAC, manifest
+  sha256/key_id/encryption/authenticated metadata, legacy-v1/missing-MAC,
+  wrong passphrase, and immutable metadata/MAC mismatch.
+- **Live:** disposable `postgres:18 --network none --user postgres` arm64
+  (PostgreSQL 18.7, OpenSSL 3.5.10, Perl 5.40.1 with core `Digest::SHA`).
+  Encrypted logical backup + immutable 0444 offsite + `--offsite-verify-immutable`
+  + `restore_drill.sh` (`RESTORE_DRILL_OK`) PASS; encrypted WAL archive 6 entries
+  (5 segments + `.backup`) local/offsite immutable verify PASS + fetch plaintext
+  SHA-256 match; encrypted basebackup 32,604,192 B ciphertext verify + restore +
+  explicit `pg_verifybackup --no-parse-wal` PASS; encrypted PITR via W210 fetch
+  recovered T1 markers `before_backup,before_target` (excluded `after_target`),
+  promoted timeline 2; `pitr_encrypted_cadence.sh --verify-only` PASS with
+  `encryption.mac_alg=hmac-sha256`, `authenticated=true`, JSONL
+  `"mac":"hmac-sha256"`, and tampered-MAC copy FAIL. 24 fail-closed negatives
+  (logical 7, WAL 8, basebackup 8, cadence 1) all rc=1 with no target/partial
+  artifacts; secret sweep PASS. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w226-authenticated-encryption/`.
+- **Limits:** still OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 with
+  encrypt-then-MAC HMAC-SHA256 atop it (no AEAD/GCM); MAC key derives from the
+  same passphrase file or KMS-envelope DEK (no separate KMS/HSM MAC key or
+  automatic rotation); local 0444/append-only immutable offsite is not cloud
+  WORM/remote transport; W203/W210/W214/W222 gaps (globals, tablespace symlink
+  layouts, native-PG18-only cadence, operator-managed retention/transport/
+  archiver monitoring, timer firing) unchanged; pre-W226 encrypted artifacts/v1
+  manifests fail closed and need re-creation or explicit external handling; no
+  pgrust Rust change.

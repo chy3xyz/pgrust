@@ -19,10 +19,13 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 MANIFEST_NAME=wal-archive-manifest.tsv
 IMMUTABLE_MANIFEST_NAME='immutable-manifest.tsv'
-MANIFEST_FORMAT=pgrust-wal-archive-manifest-v1
-IMMUTABLE_MANIFEST_FORMAT=pgrust-wal-archive-immutable-manifest-v1
+MANIFEST_FORMAT=pgrust-wal-archive-manifest-v2
+IMMUTABLE_MANIFEST_FORMAT=pgrust-wal-archive-immutable-manifest-v2
+MAC_ALG=hmac-sha256
 ENC_SUFFIX=.enc
 ENC_MODE=openssl-aes-256-cbc
 KEY_ID=none
@@ -59,6 +62,9 @@ MATCH_CSHA=""
 MATCH_CBYTES=""
 MATCH_ENC=""
 MATCH_KEY=""
+MATCH_MAC_ALG=""
+MATCH_CMAC=""
+MATCH_RECEIVED=""
 
 usage() {
     cat <<'EOF'
@@ -112,7 +118,7 @@ push (PostgreSQL archive_command):
   --offsite-immutable     Local immutable-style offsite mode: published object
                           is chmod 0444, directory fsynced, and an append-only
                           DIR/immutable-manifest.tsv (format
-                          pgrust-wal-archive-immutable-manifest-v1) is
+                          pgrust-wal-archive-immutable-manifest-v2) is
                           validated/appended; conflicting records and existing
                           differing objects are refused. Never deletes or
                           prunes objects.
@@ -124,9 +130,12 @@ push (PostgreSQL archive_command):
                           archive objects.
 
   Published object name: <filename>.enc. Manifest format:
-  `# format=pgrust-wal-archive-manifest-v1` then tab-separated rows:
+  `# format=pgrust-wal-archive-manifest-v2` then tab-separated rows:
   received_at_utc, filename, stored_name, plaintext_sha256, plaintext_bytes,
-  ciphertext_sha256, ciphertext_bytes, encryption, key_id, status.
+  ciphertext_sha256, ciphertext_bytes, encryption, key_id, status, mac_alg,
+  ciphertext_mac. Encrypt-then-MAC HMAC-SHA256 authenticates the ciphertext
+  bytes and all other record fields (MAC key derived from the passphrase via
+  HMAC-SHA256 domain separation); missing/mismatched MAC fails closed.
   Re-pushing the same filename with the same plaintext SHA-256/bytes is
   idempotent (exit 0, no duplicate manifest record or re-encryption); a
   differing existing object/content, symlink, or orphaned object without a
@@ -158,9 +167,13 @@ fetch (PostgreSQL restore_command):
 verify / --verify-archive (read-only, no database connection):
   --archive-dir DIR       Validate wal-archive-manifest.tsv format/records,
                           every listed encrypted object (regular file, no
-                          symlink, hash/size, encryption/key metadata), no
-                          duplicate records, and no unexpected files or
-                          symlinks in the directory.
+                          symlink, hash/size, encryption/key/MAC metadata,
+                          recomputed ciphertext HMAC-SHA256 using
+                          --passphrase-file), no duplicate records, and no
+                          unexpected files or symlinks in the directory.
+  --passphrase-file FILE  Required for verify/--verify-archive (MAC
+                          recomputation) as well as push/fetch; value is never
+                          printed, logged, or stored in argv/manifests.
   --manifest-dir DIR      Optional manifest directory (default: --archive-dir).
   --offsite-dir DIR       Also validate the offsite manifest and all offsite
                           objects (hash/size/no unexpected files). If
@@ -177,9 +190,11 @@ Environment: WAL_ARCHIVE_DIR, WAL_ARCHIVE_MANIFEST_DIR,
 WAL_ARCHIVE_PASSPHRASE_FILE, WAL_ARCHIVE_OFFSITE_DIR, OPENSSL_BIN are honored.
 
 Limits (honest scope):
-  - Passphrase encryption is AES-256-CBC + PBKDF2 (salted, no AEAD/MAC); key
-    management/key rotation/HSM/KMS hooks are NOT implemented for the WAL
-    archive in this round. Store the passphrase file separately (mode 0600).
+  - Passphrase encryption is AES-256-CBC + PBKDF2 with encrypt-then-MAC
+    HMAC-SHA256 (mac_alg/ciphertext_mac in manifest; MAC key derived from the
+    same passphrase file); no AEAD/GCM, no separate KMS/HSM MAC key or key
+    management/automatic rotation hooks. Legacy unauthenticated manifests are
+    refused. Store the passphrase file separately (mode 0600).
   - Offsite mode is a local directory with mode-0444 files and append-only
     local manifests, optionally `chattr +i`; it is NOT cloud object-lock/WORM
     or remote transport. Push/retention/transport scheduling remain operator
@@ -262,6 +277,55 @@ sha256_file() {
     fi
 }
 
+resolve_hmac_helper() {
+    [ -f "$HMAC_HELPER" ] && [ -r "$HMAC_HELPER" ] || die "shared HMAC helper is missing or unreadable: $HMAC_HELPER"
+    command -v perl >/dev/null 2>&1 || die "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
+}
+
+is_mac_hex() {
+    case "$1" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
+wal_mac_context() {
+    local received=$1 name=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 status=${10}
+    printf 'pgrust-wal-archive-mac-v2\n'
+    printf 'received_at_utc=%s\n' "$received"
+    printf 'filename=%s\n' "$name"
+    printf 'stored_name=%s\n' "$stored"
+    printf 'plaintext_sha256=%s\n' "$(lower_hex "$psha")"
+    printf 'plaintext_bytes=%s\n' "$pbytes"
+    printf 'ciphertext_sha256=%s\n' "$(lower_hex "$csha")"
+    printf 'ciphertext_bytes=%s\n' "$cbytes"
+    printf 'encryption=%s\n' "$enc"
+    printf 'key_id=%s\n' "$key"
+    printf 'status=%s\n' "$status"
+    printf 'mac_alg=%s\n' "$MAC_ALG"
+}
+
+compute_wal_mac() {
+    # $1=data file; context is read from stdin
+    local data=$1
+    resolve_hmac_helper
+    perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file -
+}
+
+verify_wal_mac() {
+    # $1=data path, $2 name, rest=context fields (received name stored psha pbytes csha cbytes enc key status mac_alg cmac)
+    local data=$1 name=$2
+    shift 2
+    local received=$1 fname=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 status=${10} mac_alg=${11} cmac=${12}
+    [ "$mac_alg" = "$MAC_ALG" ] || die "missing/unsupported mac_alg for '$name' in WAL archive manifest (expected $MAC_ALG)"
+    is_mac_hex "$cmac" || die "missing/invalid ciphertext_mac for '$name' in WAL archive manifest (expected 64 hex)"
+    resolve_hmac_helper
+    if ! wal_mac_context "$received" "$fname" "$stored" "$psha" "$pbytes" "$csha" "$cbytes" "$enc" "$key" "$status" \
+        | perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+        die "ciphertext MAC verification failed for '$name' (wrong passphrase or tampered ciphertext/manifest)"
+    fi
+}
+
 lower_hex() {
     printf '%s' "$1" | tr 'A-F' 'a-f'
 }
@@ -340,7 +404,7 @@ validate_key_id_field() {
 }
 
 validate_record_name_and_metadata() {
-    local received=$1 name=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 status=${10}
+    local received=$1 name=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 status=${10} mac_alg=${11} cmac=${12}
     if [[ ! "$received" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
         die "invalid received_at_utc '$received' in WAL archive manifest"
     fi
@@ -368,6 +432,12 @@ validate_record_name_and_metadata() {
     if [ "$status" != "$RECORD_STATUS" ]; then
         die "invalid status '$status' in WAL archive manifest for '$name' (expected $RECORD_STATUS)"
     fi
+    if [ "$mac_alg" != "$MAC_ALG" ]; then
+        die "missing/unsupported mac_alg '$mac_alg' in WAL archive manifest for '$name' (expected $MAC_ALG)"
+    fi
+    if ! is_mac_hex "$cmac"; then
+        die "missing/invalid ciphertext_mac in WAL archive manifest for '$name' (expected 64 hex)"
+    fi
 }
 
 manifest_check_header() {
@@ -390,12 +460,12 @@ manifest_check_header() {
 manifest_validate_structure() {
     local manifest=$1 want_name=${2:-}
     local tab=$'\t' re line line_no=0
-    local f_received f_name f_stored f_psha f_pbytes f_csha f_cbytes f_enc f_key f_status
+    local f_received f_name f_stored f_psha f_pbytes f_csha f_cbytes f_enc f_key f_status f_mac_alg f_cmac
     MANIFEST_COUNT=0
     MANIFEST_SEEN_NAMES=""
     MATCH_FOUND=0
     manifest_check_header "$manifest" "$MANIFEST_FORMAT"
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -414,7 +484,9 @@ manifest_validate_structure() {
         f_enc=${BASH_REMATCH[8]}
         f_key=${BASH_REMATCH[9]}
         f_status=${BASH_REMATCH[10]}
-        validate_record_name_and_metadata "$f_received" "$f_name" "$f_stored" "$f_psha" "$f_pbytes" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status"
+        f_mac_alg=${BASH_REMATCH[11]}
+        f_cmac=$(lower_hex "${BASH_REMATCH[12]}")
+        validate_record_name_and_metadata "$f_received" "$f_name" "$f_stored" "$f_psha" "$f_pbytes" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status" "$f_mac_alg" "$f_cmac"
         if [ -n "$MANIFEST_SEEN_NAMES" ] && grep -Fqx -- "$f_name" <<< "$MANIFEST_SEEN_NAMES"; then
             die "duplicate WAL archive manifest record for '$f_name': $manifest"
         fi
@@ -428,6 +500,9 @@ manifest_validate_structure() {
             MATCH_CBYTES=$f_cbytes
             MATCH_ENC=$f_enc
             MATCH_KEY=$f_key
+            MATCH_MAC_ALG=$f_mac_alg
+            MATCH_CMAC=$f_cmac
+            MATCH_RECEIVED=$f_received
         fi
         MANIFEST_COUNT=$((MANIFEST_COUNT + 1))
     done < "$manifest"
@@ -436,12 +511,12 @@ manifest_validate_structure() {
 manifest_validate_full() {
     local dir=$1 manifest=$2 immutable_mode=${3:-0}
     local tab=$'\t' re line line_no=0
-    local f_received f_name f_stored f_psha f_pbytes f_csha f_cbytes f_enc f_key f_status
+    local f_received f_name f_stored f_psha f_pbytes f_csha f_cbytes f_enc f_key f_status f_mac_alg f_cmac
     local path actual_mode actual_sha actual_bytes stored_names
     MANIFEST_COUNT=0
     stored_names=""
     manifest_check_header "$manifest" "$MANIFEST_FORMAT"
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -460,7 +535,9 @@ manifest_validate_full() {
         f_enc=${BASH_REMATCH[8]}
         f_key=${BASH_REMATCH[9]}
         f_status=${BASH_REMATCH[10]}
-        validate_record_name_and_metadata "$f_received" "$f_name" "$f_stored" "$f_psha" "$f_pbytes" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status"
+        f_mac_alg=${BASH_REMATCH[11]}
+        f_cmac=$(lower_hex "${BASH_REMATCH[12]}")
+        validate_record_name_and_metadata "$f_received" "$f_name" "$f_stored" "$f_psha" "$f_pbytes" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status" "$f_mac_alg" "$f_cmac"
         if [ -n "$stored_names" ] && grep -Fqx -- "$f_stored" <<< "$stored_names"; then
             die "duplicate WAL archive manifest record for '$f_name': $manifest"
         fi
@@ -485,6 +562,7 @@ manifest_validate_full() {
         if [ "$actual_bytes" != "$f_cbytes" ]; then
             die "ciphertext bytes mismatch for '$f_stored': manifest=$f_cbytes actual=$actual_bytes"
         fi
+        verify_wal_mac "$path" "$f_name" "$f_received" "$f_name" "$f_stored" "$f_psha" "$f_pbytes" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status" "$f_mac_alg" "$f_cmac"
         MANIFEST_COUNT=$((MANIFEST_COUNT + 1))
     done < "$manifest"
     if [ "$MANIFEST_COUNT" -lt 1 ]; then
@@ -530,12 +608,12 @@ immutable_manifest_validate() {
     local dir=$1 full=${2:-1}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
     local tab=$'\t' re line line_no=0
-    local f_verified f_name f_stored f_csha f_cbytes f_enc f_key f_mode
+    local f_verified f_name f_stored f_csha f_cbytes f_enc f_key f_mode f_mac_alg f_cmac
     local seen_names="" path actual_mode actual_sha actual_bytes
     IMMUTABLE_ENTRY_COUNT=0
     IMMUTABLE_SEEN_STORED=""
     manifest_check_header "$manifest" "$IMMUTABLE_MANIFEST_FORMAT"
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}(0?[0-7]{3,4})$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}(0?[0-7]{3,4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -552,6 +630,8 @@ immutable_manifest_validate() {
         f_enc=${BASH_REMATCH[6]}
         f_key=${BASH_REMATCH[7]}
         f_mode=${BASH_REMATCH[8]}
+        f_mac_alg=${BASH_REMATCH[9]}
+        f_cmac=$(lower_hex "${BASH_REMATCH[10]}")
         if [[ ! "$f_verified" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
             die "invalid verified_at_utc in immutable WAL archive manifest line $line_no: $manifest"
         fi
@@ -563,6 +643,9 @@ immutable_manifest_validate() {
         fi
         if [ "$f_enc" != "$ENC_MODE" ] || [ "$f_key" != "$KEY_ID" ]; then
             die "unsupported encryption/key_id in immutable WAL archive manifest for '$f_name'"
+        fi
+        if [ "$f_mac_alg" != "$MAC_ALG" ] || ! is_mac_hex "$f_cmac"; then
+            die "missing/invalid mac_alg or ciphertext_mac in immutable WAL archive manifest for '$f_name'"
         fi
         if mode_has_write_bits "$f_mode"; then
             die "immutable WAL archive manifest record has write bits (mode $f_mode) for '$f_name'"
@@ -602,9 +685,9 @@ immutable_manifest_validate() {
 }
 
 immutable_precheck_conflict() {
-    local dir=$1 name=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7
+    local dir=$1 name=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7 mac_alg=${8:-} cmac=${9:-}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
-    local existing e_name e_stored e_csha e_cbytes e_enc e_key e_mode csha_lc
+    local existing e_name e_stored e_csha e_cbytes e_enc e_key e_mode e_mac_alg e_cmac csha_lc cmac_lc
     IMMUTABLE_RECORD_EXISTS=0
     if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
         return 0
@@ -612,10 +695,12 @@ immutable_precheck_conflict() {
     immutable_manifest_validate "$dir" 0
     existing=$(awk -F '\t' -v s="$stored" '!/^#/ && NF && $3 == s { print; exit }' "$manifest")
     if [ -n "$existing" ]; then
-        IFS=$'\t' read -r _ e_name e_stored e_csha e_cbytes e_enc e_key e_mode <<< "$existing"
+        IFS=$'\t' read -r _ e_name e_stored e_csha e_cbytes e_enc e_key e_mode e_mac_alg e_cmac <<< "$existing"
         csha_lc=$(lower_hex "$csha")
         e_csha=$(lower_hex "$e_csha")
-        if [ "$e_name" != "$name" ] || [ "$e_stored" != "$stored" ] || [ "$e_csha" != "$csha_lc" ] || [ "$e_cbytes" != "$cbytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key" ] || mode_has_write_bits "$e_mode"; then
+        cmac_lc=$(lower_hex "$cmac")
+        e_cmac=$(lower_hex "$e_cmac")
+        if [ "$e_name" != "$name" ] || [ "$e_stored" != "$stored" ] || [ "$e_csha" != "$csha_lc" ] || [ "$e_cbytes" != "$cbytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key" ] || [ "$e_mac_alg" != "$mac_alg" ] || [ "$e_cmac" != "$cmac_lc" ] || mode_has_write_bits "$e_mode"; then
             die "conflicting immutable WAL archive manifest record for '$name' (stored=$stored sha256=$csha_lc bytes=$cbytes); refusing to overwrite immutable record"
         fi
         IMMUTABLE_RECORD_EXISTS=1
@@ -623,7 +708,7 @@ immutable_precheck_conflict() {
 }
 
 immutable_append_record() {
-    local dir=$1 name=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7 mode=$8
+    local dir=$1 name=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7 mode=$8 mac_alg=$9 cmac=${10}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at
     if [ -L "$manifest" ]; then
         die "immutable WAL archive manifest is a symlink: $manifest"
@@ -631,13 +716,13 @@ immutable_append_record() {
     if [ ! -e "$manifest" ]; then
         {
             printf '# format=%s\n' "$IMMUTABLE_MANIFEST_FORMAT"
-            printf '# verified_at_utc\tfilename\tstored_name\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tmode\n'
+            printf '# verified_at_utc\tfilename\tstored_name\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tmode\tmac_alg\tciphertext_mac\n'
         } > "$manifest" || die "cannot create immutable WAL archive manifest: $manifest"
         chmod 600 "$manifest" 2>/dev/null || true
     fi
     verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$verified_at" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mode" >> "$manifest" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$verified_at" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
         || die "cannot append immutable WAL archive manifest record: $manifest"
     fsync_path "$manifest" || die "failed to fsync immutable WAL archive manifest: $manifest"
     fsync_path "$dir" || die "failed to fsync offsite directory after immutable manifest append: $dir"
@@ -684,7 +769,7 @@ append_manifest_record() {
         tmp=$(mktemp "$dir/.${MANIFEST_NAME}.new.XXXXXX") || die "cannot create temporary manifest in $dir"
         {
             printf '# format=%s\n' "$MANIFEST_FORMAT"
-            printf '# received_at_utc\tfilename\tstored_name\tplaintext_sha256\tplaintext_bytes\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\n'
+            printf '# received_at_utc\tfilename\tstored_name\tplaintext_sha256\tplaintext_bytes\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
             printf '%s\n' "$line"
         } > "$tmp" || die "cannot write temporary manifest: $tmp"
         chmod 600 "$tmp" 2>/dev/null || true
@@ -843,12 +928,12 @@ offsite_copy_verified() {
 }
 
 append_offsite_manifest() {
-    local off_dir=$1 line=$2 name=$3 stored=$4 csha=$5 cbytes=$6 enc=$7 key=$8
+    local off_dir=$1 line=$2 name=$3 stored=$4 csha=$5 cbytes=$6 enc=$7 key=$8 mac_alg=$9 cmac=${10}
     local manifest="$off_dir/$MANIFEST_NAME"
     if [ -e "$manifest" ] || [ -L "$manifest" ]; then
         manifest_validate_structure "$manifest" "$name"
         if [ "$MATCH_FOUND" -eq 1 ]; then
-            if [ "$MATCH_STORED" != "$stored" ] || [ "$MATCH_CSHA" != "$csha" ] || [ "$MATCH_CBYTES" != "$cbytes" ] || [ "$MATCH_ENC" != "$enc" ] || [ "$MATCH_KEY" != "$key" ]; then
+            if [ "$MATCH_STORED" != "$stored" ] || [ "$MATCH_CSHA" != "$csha" ] || [ "$MATCH_CBYTES" != "$cbytes" ] || [ "$MATCH_ENC" != "$enc" ] || [ "$MATCH_KEY" != "$key" ] || [ "$MATCH_MAC_ALG" != "$mac_alg" ] || [ "$MATCH_CMAC" != "$(lower_hex "$cmac")" ]; then
                 die "conflicting offsite WAL archive manifest record for '$name': refusing to overwrite"
             fi
             info "offsite manifest record already present for $name; not appending duplicate"
@@ -859,36 +944,37 @@ append_offsite_manifest() {
 }
 
 publish_offsite() {
-    local src=$1 name=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 line=${10}
+    local src=$1 name=$2 stored=$3 psha=$4 pbytes=$5 csha=$6 cbytes=$7 enc=$8 key=$9 line=${10} mac_alg=${11} cmac=${12}
     local dest="$OFFSITE_OUT_DIR/$stored"
     if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
-        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key"
+        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mac_alg" "$cmac"
     fi
     offsite_copy_verified "$src" "$dest" "$csha" "$cbytes" "WAL object" "$OFFSITE_OUT_DIR" "$OFFSITE_IMMUTABLE"
-    append_offsite_manifest "$OFFSITE_OUT_DIR" "$line" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key"
+    append_offsite_manifest "$OFFSITE_OUT_DIR" "$line" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mac_alg" "$cmac"
     if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
         ensure_readonly_file "$dest"
         fsync_path "$OFFSITE_OUT_DIR" || die "failed to fsync offsite directory after chmod 0444"
         if [ "${IMMUTABLE_RECORD_EXISTS:-0}" -eq 0 ]; then
-            immutable_append_record "$OFFSITE_OUT_DIR" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "0444"
+            immutable_append_record "$OFFSITE_OUT_DIR" "$name" "$stored" "$csha" "$cbytes" "$enc" "$key" "0444" "$mac_alg" "$cmac"
         else
             info "immutable manifest record already present for $name; not appending duplicate"
         fi
         if [ "$OFFSITE_CHATTR" -eq 1 ]; then
             immutable_apply_chattr "$dest"
         fi
-        info "offsite immutable WAL object verified: $dest (mode=0444 sha256=$csha bytes=$cbytes manifest=$IMMUTABLE_MANIFEST_NAME)"
+        info "offsite immutable WAL object verified: $dest (mode=0444 sha256=$csha bytes=$cbytes mac_alg=$mac_alg manifest=$IMMUTABLE_MANIFEST_NAME)"
     fi
-    info "offsite WAL object verified: $dest (sha256=$csha bytes=$cbytes)"
+    info "offsite WAL object verified: $dest (sha256=$csha bytes=$cbytes mac_alg=$mac_alg)"
 }
 
 push_mode() {
-    local name=$FILENAME stored plain_sha plain_bytes tmp cipher_sha cipher_bytes line received
+    local name=$FILENAME stored plain_sha plain_bytes tmp cipher_sha cipher_bytes cipher_mac line received
     local dest manifest_path
     validate_filename "$name"
     stored="${name}${ENC_SUFFIX}"
     validate_passphrase_file "$PASSPHRASE_FILE"
     resolve_openssl
+    resolve_hmac_helper
     if [ -L "$SOURCE_PATH" ]; then
         die "refusing symlink WAL source: $SOURCE_PATH"
     fi
@@ -965,6 +1051,12 @@ push_mode() {
             if [ "$actual_sha" != "$MATCH_CSHA" ] || [ "$actual_bytes" != "$MATCH_CBYTES" ]; then
                 die "existing encrypted object for '$name' does not match manifest (sha256/bytes mismatch); refusing overwrite"
             fi
+            if [ -e "$manifest_path" ]; then
+                line=$(awk -F '\t' -v n="$name" '!/^#/ && NF && $2 == n { print; exit }' "$manifest_path")
+            else
+                line=""
+            fi
+            verify_wal_mac "$dest" "$name" "${MATCH_RECEIVED:-}" "$name" "$MATCH_STORED" "$MATCH_PSHA" "$MATCH_PBYTES" "$MATCH_CSHA" "$MATCH_CBYTES" "$MATCH_ENC" "$MATCH_KEY" "verified" "$MATCH_MAC_ALG" "$MATCH_CMAC"
             if [ "$DRY_RUN" -eq 1 ]; then
                 info "dry-run: '$name' already archived with identical plaintext sha256=$plain_sha bytes=$plain_bytes (idempotent)"
             else
@@ -977,8 +1069,7 @@ push_mode() {
                         info "dry-run: offsite immutable mode would chmod 0444 and append immutable manifest if absent"
                     fi
                 else
-                    line=$(awk -F '\t' -v n="$name" '!/^#/ && NF && $2 == n { print; exit }' "$manifest_path")
-                    publish_offsite "$dest" "$name" "$stored" "$plain_sha" "$plain_bytes" "$MATCH_CSHA" "$MATCH_CBYTES" "$MATCH_ENC" "$MATCH_KEY" "$line"
+                    publish_offsite "$dest" "$name" "$stored" "$plain_sha" "$plain_bytes" "$MATCH_CSHA" "$MATCH_CBYTES" "$MATCH_ENC" "$MATCH_KEY" "$line" "$MATCH_MAC_ALG" "$MATCH_CMAC"
                 fi
             fi
             if [ "$DRY_RUN" -eq 1 ]; then
@@ -995,7 +1086,7 @@ push_mode() {
     if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: validation OK"
         info "dry-run: would encrypt WAL file '$name' (plaintext sha256=$plain_sha bytes=$plain_bytes) -> $dest"
-        info "dry-run: encryption=$ENC_MODE cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST key_id=$KEY_ID (passphrase file configured, value not printed)"
+        info "dry-run: encryption=$ENC_MODE cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST key_id=$KEY_ID mac_alg=$MAC_ALG (passphrase file configured, value not printed)"
         info "dry-run: would append manifest record to $manifest_path"
         if [ -n "$OFFSITE_DIR" ]; then
             info "dry-run: would replicate verified encrypted object to offsite directory: $OFFSITE_OUT_DIR"
@@ -1023,6 +1114,11 @@ push_mode() {
     if [ "$cipher_bytes" -lt 1 ]; then
         die "encryption produced empty ciphertext; no WAL object published"
     fi
+    received=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    cipher_mac=$(wal_mac_context "$received" "$name" "$stored" "$plain_sha" "$plain_bytes" "$cipher_sha" "$cipher_bytes" "$ENC_MODE" "$KEY_ID" "$RECORD_STATUS" \
+        | compute_wal_mac "$tmp") \
+        || die "failed to compute ciphertext HMAC-SHA256; no WAL object published"
+    is_mac_hex "$cipher_mac" || die "HMAC helper returned invalid ciphertext MAC; no WAL object published"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         die "refusing to overwrite archive destination that appeared concurrently: $dest"
     fi
@@ -1039,15 +1135,14 @@ push_mode() {
         die "encrypted WAL object checksum mismatch after publish: expected $cipher_sha got $published_sha"
     fi
 
-    received=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+    line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
         "$received" "$name" "$stored" "$plain_sha" "$plain_bytes" "$cipher_sha" "$cipher_bytes" \
-        "$ENC_MODE" "$KEY_ID" "$RECORD_STATUS")
+        "$ENC_MODE" "$KEY_ID" "$RECORD_STATUS" "$MAC_ALG" "$cipher_mac")
     append_manifest_record "$MANIFEST_DIR_CANON" "$manifest_path" "$line"
-    info "WAL archived: $dest (sha256=$plain_sha bytes=$plain_bytes ciphertext_sha256=$cipher_sha ciphertext_bytes=$cipher_bytes encryption=$ENC_MODE key_id=$KEY_ID)"
+    info "WAL archived: $dest (sha256=$plain_sha bytes=$plain_bytes ciphertext_sha256=$cipher_sha ciphertext_bytes=$cipher_bytes encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$MAC_ALG)"
 
     if [ -n "$OFFSITE_DIR" ]; then
-        publish_offsite "$dest" "$name" "$stored" "$plain_sha" "$plain_bytes" "$cipher_sha" "$cipher_bytes" "$ENC_MODE" "$KEY_ID" "$line"
+        publish_offsite "$dest" "$name" "$stored" "$plain_sha" "$plain_bytes" "$cipher_sha" "$cipher_bytes" "$ENC_MODE" "$KEY_ID" "$line" "$MAC_ALG" "$cipher_mac"
     fi
     info "push complete: filename=$name stored_name=$stored"
     return 0
@@ -1057,9 +1152,11 @@ fetch_mode() {
     local name=$FILENAME use_offsite=0 source_obj="" local_obj=""
     local dest_dir target_base plain_sha plain_bytes csha cbytes
     local actual_sha actual_bytes tmp out_sha out_bytes existing_sha
+    local mac_alg="" cmac="" received=""
     validate_filename "$name"
     validate_passphrase_file "$PASSPHRASE_FILE"
     resolve_openssl
+    resolve_hmac_helper
     if [ -z "$TARGET_PATH" ]; then
         die "missing --target PATH"
     fi
@@ -1113,6 +1210,9 @@ fetch_mode() {
                 plain_bytes=$MATCH_PBYTES
                 csha=$MATCH_CSHA
                 cbytes=$MATCH_CBYTES
+                mac_alg=$MATCH_MAC_ALG
+                cmac=$MATCH_CMAC
+                received=$MATCH_RECEIVED
             else
                 if [ -z "$OFFSITE_DIR" ]; then
                     die "archived WAL object missing locally and no --offsite-dir fallback supplied: $local_obj"
@@ -1148,6 +1248,9 @@ fetch_mode() {
         plain_bytes=$MATCH_PBYTES
         csha=$MATCH_CSHA
         cbytes=$MATCH_CBYTES
+        mac_alg=$MATCH_MAC_ALG
+        cmac=$MATCH_CMAC
+        received=$MATCH_RECEIVED
         use_offsite=1
         if [ -L "$source_obj" ]; then
             die "offsite archived WAL object is a symlink: $source_obj"
@@ -1172,7 +1275,7 @@ fetch_mode() {
     if [ "$actual_bytes" != "$cbytes" ]; then
         die "ciphertext bytes mismatch for '$name': manifest=$cbytes actual=$actual_bytes"
     fi
-
+    verify_wal_mac "$source_obj" "$name" "$received" "$name" "$name.enc" "$plain_sha" "$plain_bytes" "$csha" "$cbytes" "$ENC_MODE" "$KEY_ID" "$RECORD_STATUS" "$mac_alg" "$cmac"
     if [ -e "$TARGET_PATH" ] || [ -L "$TARGET_PATH" ]; then
         if [ -L "$TARGET_PATH" ]; then
             die "refusing symlink target path: $TARGET_PATH"
@@ -1190,7 +1293,7 @@ fetch_mode() {
     if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: validation OK"
         info "dry-run: would decrypt $source_obj ($( [ "$use_offsite" -eq 1 ] && printf 'offsite' || printf 'local' )) -> $TARGET_PATH (plaintext sha256=$plain_sha bytes=$plain_bytes)"
-        info "dry-run: encryption=$ENC_MODE key_id=$KEY_ID (passphrase file configured, value not printed)"
+        info "dry-run: encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$MAC_ALG (passphrase file configured, MAC verified, value not printed)"
         return 0
     fi
 
@@ -1228,12 +1331,14 @@ fetch_mode() {
     rm -f -- "$tmp"
     FETCH_PARTIAL_FILE=""
     fsync_path "$dest_dir" || die "failed to fsync target directory after publishing WAL file"
-    info "WAL fetched: filename=$name target=$TARGET_PATH sha256=$plain_sha bytes=$plain_bytes source=$( [ "$use_offsite" -eq 1 ] && printf 'offsite' || printf 'local' )"
+    info "WAL fetched: filename=$name target=$TARGET_PATH sha256=$plain_sha bytes=$plain_bytes mac_alg=$MAC_ALG source=$( [ "$use_offsite" -eq 1 ] && printf 'offsite' || printf 'local' )"
     return 0
 }
 
 verify_mode() {
     local archive_dir manifest off_manifest imm_manifest off_imm=0
+    validate_passphrase_file "$PASSPHRASE_FILE"
+    resolve_hmac_helper
     archive_dir=$(resolve_existing_dir "$ARCHIVE_DIR" "archive directory")
     if [ -n "$MANIFEST_DIR" ]; then
         MANIFEST_DIR_CANON=$(resolve_existing_dir "$MANIFEST_DIR" "manifest directory")
@@ -1271,12 +1376,12 @@ verify_mode() {
             awk -F '\t' '
                 FNR == NR {
                     if ($0 ~ /^#/ || NF == 0) next
-                    wm[$2] = $3 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9
+                    wm[$2] = $3 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9 SUBSEP $11 SUBSEP tolower($12)
                     next
                 }
                 $0 ~ /^#/ || NF == 0 { next }
                 {
-                    val = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP $6 SUBSEP $7
+                    val = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP $6 SUBSEP $7 SUBSEP $9 SUBSEP tolower($10)
                     if (!($2 in wm)) {
                         printf "immutable manifest record for %s missing from offsite wal archive manifest\n", $2 > "/dev/stderr"
                         exit 1
@@ -1303,12 +1408,12 @@ verify_mode() {
             awk -F '\t' '
                 FNR == NR {
                     if ($0 ~ /^#/ || NF == 0) next
-                    lm[$2] = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9
+                    lm[$2] = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9 SUBSEP $11 SUBSEP tolower($12)
                     next
                 }
                 $0 ~ /^#/ || NF == 0 { next }
                 ($2 in lm) {
-                    val = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9
+                    val = $3 SUBSEP tolower($4) SUBSEP $5 SUBSEP tolower($6) SUBSEP $7 SUBSEP $8 SUBSEP $9 SUBSEP $11 SUBSEP tolower($12)
                     if (lm[$2] != val) {
                         printf "local/offsite manifest mismatch for %s\n", $2 > "/dev/stderr"
                         exit 1

@@ -8,6 +8,7 @@ SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 CADENCE="$SCRIPT_DIR/backup_cadence.sh"
 RESTORE="$SCRIPT_DIR/restore_drill.sh"
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 
 usage() {
     cat <<'EOF'
@@ -353,9 +354,40 @@ FIXED_EPOCH=$(date -u -d "2026-12-23T12:00:00Z" +%s 2>/dev/null || \
 AGE_NOW=$((FIXED_EPOCH + 120))
 ITEMS_CHECKSUM=0123456789abcdef0123456789abcdef
 
+build_meta_body() {
+    local dir=$1 base=$2 enc=$3 sha=$4 bytes=$5
+    printf 'format=pgrust-backup-metadata-v1\n'
+    printf 'backup_file=%s\n' "$base"
+    printf 'backup_path=%s/%s\n' "$dir" "$base"
+    printf 'created_at_utc=%s\n' "$FIXED_ISO"
+    printf 'started_at_utc=%s\n' "$FIXED_ISO"
+    printf 'finished_at_utc=%s\n' "$FIXED_ISO"
+    printf 'duration_seconds=0\n'
+    printf 'database=appdb\n'
+    printf 'host=/tmp/stub-socket\n'
+    printf 'port=55432\n'
+    printf 'user=postgres\n'
+    printf 'server_version_num=180007\n'
+    printf 'server_version=PostgreSQL 18.7\n'
+    printf 'pg_dump_version=pg_dump (PostgreSQL) 18.7\n'
+    printf 'pg_dump_path=%s/pg_dump\n' "$PG_BIN"
+    printf 'compress=gzip:6\n'
+    printf 'dump_bytes=%s\n' "$bytes"
+    printf 'sha256=%s\n' "$sha"
+    if [ "$enc" -eq 1 ]; then
+        printf 'encryption=openssl-aes-256-cbc\n'
+        printf 'cipher=aes-256-cbc\n'
+        printf 'kdf=pbkdf2\n'
+        printf 'kdf_iter=200000\n'
+        printf 'kdf_digest=sha256\n'
+        printf 'salted=yes\n'
+        printf 'plaintext_format=pg_dump-custom\n'
+    fi
+}
+
 # make_set DIR BASE PAYLOAD ENC(0|1)
 make_set() {
-    local dir=$1 base=$2 payload=$3 enc=$4 sha bytes
+    local dir=$1 base=$2 payload=$3 enc=$4 sha bytes mac
     mkdir -p "$dir"
     chmod 700 "$dir"
     if [ "$enc" -eq 1 ]; then
@@ -369,35 +401,18 @@ make_set() {
     sha=$(sha256_of "$dir/$base")
     bytes=$(wc -c < "$dir/$base" | tr -d ' ')
     printf '%s  %s\n' "$sha" "$base" > "$dir/$base.sha256"
-    {
-        printf 'format=pgrust-backup-metadata-v1\n'
-        printf 'backup_file=%s\n' "$base"
-        printf 'backup_path=%s/%s\n' "$dir" "$base"
-        printf 'created_at_utc=%s\n' "$FIXED_ISO"
-        printf 'started_at_utc=%s\n' "$FIXED_ISO"
-        printf 'finished_at_utc=%s\n' "$FIXED_ISO"
-        printf 'duration_seconds=0\n'
-        printf 'database=appdb\n'
-        printf 'host=/tmp/stub-socket\n'
-        printf 'port=55432\n'
-        printf 'user=postgres\n'
-        printf 'server_version_num=180007\n'
-        printf 'server_version=PostgreSQL 18.7\n'
-        printf 'pg_dump_version=pg_dump (PostgreSQL) 18.7\n'
-        printf 'pg_dump_path=%s/pg_dump\n' "$PG_BIN"
-        printf 'compress=gzip:6\n'
-        printf 'dump_bytes=%s\n' "$bytes"
-        printf 'sha256=%s\n' "$sha"
-        if [ "$enc" -eq 1 ]; then
-            printf 'encryption=openssl-aes-256-cbc\n'
-            printf 'cipher=aes-256-cbc\n'
-            printf 'kdf=pbkdf2\n'
-            printf 'kdf_iter=200000\n'
-            printf 'kdf_digest=sha256\n'
-            printf 'salted=yes\n'
-            printf 'plaintext_format=pg_dump-custom\n'
-        fi
-    } > "$dir/$base.meta"
+    if [ "$enc" -eq 1 ]; then
+        mac=$(build_meta_body "$dir" "$base" "$enc" "$sha" "$bytes" \
+            | perl "$HMAC_HELPER" --key-file "$KEY_FILE" --key-mode passphrase \
+                --data "$dir/$base" --context-file -) || exit 1
+        {
+            build_meta_body "$dir" "$base" "$enc" "$sha" "$bytes"
+            printf 'mac_alg=hmac-sha256\n'
+            printf 'ciphertext_mac=%s\n' "$mac"
+        } > "$dir/$base.meta"
+    else
+        build_meta_body "$dir" "$base" "$enc" "$sha" "$bytes" > "$dir/$base.meta"
+    fi
     chmod 600 "$dir/$base.sha256" "$dir/$base.meta"
 }
 
@@ -477,6 +492,7 @@ mkdir -p "$PASS_TMP"
 # Dry-run (verify-only) checks artifacts but writes no reports/history/work dir.
 run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
     --backup-dir "$PASS_LOCAL" --offsite-dir "$PASS_OFF" \
+    --passphrase-file "$KEY_FILE" \
     --verify-only --dry-run --now-epoch "$AGE_NOW" \
     --report-json "$PASS_JSON" --report-markdown "$PASS_MD" \
     --history-file "$PASS_HISTORY" --work-dir "$PASS_WORK"
@@ -501,6 +517,7 @@ assert_tmp_empty "dry-run-full-tmp" "$PASS_TMP"
 # Verify-only with report + markdown + history, no restore, no work dir.
 run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
     --backup-dir "$PASS_LOCAL" --offsite-dir "$PASS_OFF" \
+    --passphrase-file "$KEY_FILE" \
     --verify-only --now-epoch "$AGE_NOW" \
     --report-json "$PASS_JSON" --report-markdown "$PASS_MD" \
     --history-file "$PASS_HISTORY" --work-dir "$PASS_WORK"
@@ -594,9 +611,11 @@ printf '{"schema":"sentinel","note":"preserve-existing"}\n' > "$HIST_FILE"
 chmod 600 "$HIST_FILE"
 run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
     --backup-dir "$PASS_LOCAL" --offsite-dir "$PASS_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" \
     --now-epoch "$AGE_NOW" --history-file "$HIST_FILE"
 expect_ok "history-append-verify"
 run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$PASS_LOCAL" --offsite-dir "$PASS_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --history-file "$HIST_FILE"
 expect_ok "history-append-second"
@@ -633,6 +652,7 @@ STALE_OFF="$CASE_OFF"
 STALE_JSON="$PASS_REPORT_DIR/stale.json"
 run_cmd bash "$CADENCE" \
     --backup-dir "$STALE_LOCAL" --offsite-dir "$STALE_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" \
     --now-epoch "$AGE_NOW" --max-age-seconds 60 \
     --report-json "$STALE_JSON"
 expect_fail_rc_substr "stale-max-age" 1 "newest backup is stale"
@@ -641,6 +661,7 @@ json_check "stale-max-age-json" "$STALE_JSON" \
 
 run_cmd bash "$CADENCE" \
     --backup-dir "$STALE_LOCAL" --offsite-dir "$STALE_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" \
     --now-epoch "$AGE_NOW" --max-rpo-seconds 60
 expect_fail_rc_substr "stale-max-rpo-alias" 1 "newest backup is stale"
 
@@ -656,6 +677,7 @@ append_manifest "$RET_OFF" "appdb_20261223T110000Z.dump.enc" 1 verified
 RET_JSON="$PASS_REPORT_DIR/retention.json"
 run_cmd bash "$CADENCE" \
     --backup-dir "$RET_LOCAL" --offsite-dir "$RET_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" \
     --now-epoch "$AGE_NOW" --min-keep 3 --report-json "$RET_JSON"
 expect_fail_rc_substr "retention-min-keep" 1 "retention violation"
 json_check "retention-min-keep-json" "$RET_JSON" \
@@ -663,6 +685,7 @@ json_check "retention-min-keep-json" "$RET_JSON" \
 
 run_cmd bash "$CADENCE" \
     --backup-dir "$RET_LOCAL" --offsite-dir "$RET_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" \
     --now-epoch "$AGE_NOW" --max-keep 1
 expect_fail_rc_substr "retention-max-keep" 1 "retention violation"
 
@@ -682,6 +705,21 @@ expect_fail_rc_substr "checksum-mismatch" 1 "checksum mismatch"
 json_check "checksum-mismatch-json" "$T_JSON" \
     'd["status"]=="FAIL" and d["integrity"]["checksum_ok"] is False and d["restore"]["performed"] is False and d["restore"]["skipped_reason"]=="precheck-failed"'
 
+new_pair tamper-mac
+T_LOCAL="$CASE_LOCAL"
+T_OFF="$CASE_OFF"
+T_BASE="$CASE_BASE"
+sed -i.bak 's/^ciphertext_mac=.*/ciphertext_mac=0000000000000000000000000000000000000000000000000000000000000000/' "$T_LOCAL/$T_BASE.meta"
+rm -f "$T_LOCAL/$T_BASE.meta.bak"
+chmod 600 "$T_LOCAL/$T_BASE.meta"
+T_JSON="$PASS_REPORT_DIR/tamper-mac.json"
+run_cmd bash "$CADENCE" \
+    --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
+    --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" --report-json "$T_JSON"
+expect_fail_rc_substr "tamper-mac" 1 "ciphertext MAC verification failed"
+json_check "tamper-mac-json" "$T_JSON" \
+    'd["status"]=="FAIL" and d["integrity"]["metadata_ok"] is False'
+
 new_pair bad-sidecar-format
 T_LOCAL="$CASE_LOCAL"
 T_OFF="$CASE_OFF"
@@ -689,6 +727,7 @@ T_BASE="$CASE_BASE"
 printf 'not-a-valid-sidecar\n' > "$T_LOCAL/$T_BASE.sha256"
 chmod 600 "$T_LOCAL/$T_BASE.sha256"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "sidecar-format" 1 "checksum sidecar format"
 
@@ -699,6 +738,7 @@ T_BASE="$CASE_BASE"
 rm -f "$T_LOCAL/$T_BASE.sha256"
 T_JSON="$PASS_REPORT_DIR/missing-checksum.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "missing-checksum" 1 "missing checksum sidecar"
@@ -712,6 +752,7 @@ T_BASE="$CASE_BASE"
 rm -f "$T_LOCAL/$T_BASE.meta"
 T_JSON="$PASS_REPORT_DIR/missing-meta.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "missing-meta" 1 "missing metadata sidecar"
@@ -726,6 +767,7 @@ sed -i.bak 's/^sha256=.*/sha256=000000000000000000000000000000000000000000000000
 rm -f "$T_LOCAL/$T_BASE.meta.bak"
 chmod 600 "$T_LOCAL/$T_BASE.meta"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "meta-sha-mismatch" 1 "metadata sha256 does not match"
 
@@ -737,6 +779,7 @@ sed -i.bak 's/^format=.*/format=bogus-v0/' "$T_LOCAL/$T_BASE.meta"
 rm -f "$T_LOCAL/$T_BASE.meta.bak"
 chmod 600 "$T_LOCAL/$T_BASE.meta"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "meta-format" 1 "unsupported or missing metadata format"
 
@@ -748,6 +791,7 @@ sed -i.bak 's/^encryption=.*/encryption=none/' "$T_LOCAL/$T_BASE.meta"
 rm -f "$T_LOCAL/$T_BASE.meta.bak"
 chmod 600 "$T_LOCAL/$T_BASE.meta"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "meta-encryption-conflict" 1 "encrypted dump metadata has encryption='none'"
 
@@ -758,6 +802,7 @@ T_BASE="$CASE_BASE"
 rm -f "$T_OFF/$T_BASE" "$T_OFF/$T_BASE.sha256" "$T_OFF/$T_BASE.meta"
 T_JSON="$PASS_REPORT_DIR/missing-offsite.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "missing-offsite" 1 "no timestamped backup sets found in offsite directory"
@@ -770,6 +815,7 @@ T_LOCAL="$CASE_LOCAL"
 T_OFF="$CASE_OFF"
 make_set "$T_LOCAL" "appdb_20261223T130000Z.dump.enc" newer 1
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "offsite-lag" 1 "does not match local newest"
 
@@ -781,6 +827,7 @@ printf 'zz' >> "$T_OFF/$T_BASE"
 chmod 600 "$T_OFF/$T_BASE"
 T_JSON="$PASS_REPORT_DIR/offsite-tamper.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "offsite-tamper" 1 "checksum mismatch"
@@ -796,6 +843,7 @@ rm -f "$T_OFF/offsite-manifest.tsv.bak"
 chmod 600 "$T_OFF/offsite-manifest.tsv"
 T_JSON="$PASS_REPORT_DIR/manifest-unverified.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "manifest-unverified" 1 "expected verified"
@@ -809,6 +857,7 @@ rm -f "$T_OFF/offsite-manifest.tsv"
 printf '# format=pgrust-offsite-manifest-v1\n' > "$T_OFF/offsite-manifest.tsv"
 chmod 600 "$T_OFF/offsite-manifest.tsv"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "manifest-missing-row" 1 "has no row for"
 
@@ -820,6 +869,7 @@ sed -i.bak 's/\t[0-9a-f]\{64\}\t/\t000000000000000000000000000000000000000000000
 rm -f "$T_OFF/offsite-manifest.tsv.bak"
 chmod 600 "$T_OFF/offsite-manifest.tsv"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "manifest-sha-mismatch" 1 "offsite manifest sha256"
 
@@ -830,6 +880,7 @@ T_BASE="$CASE_BASE"
 make_set "$T_LOCAL" "appdb_20261223T100000Z.dump" stray-plain 0
 T_JSON="$PASS_REPORT_DIR/plaintext-present.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --require-encryption --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "plaintext-present" 1 "plaintext backup present while encryption is required"
@@ -843,6 +894,7 @@ T_BASE="$CASE_BASE"
 chmod 644 "$T_LOCAL/$T_BASE"
 T_JSON="$PASS_REPORT_DIR/insecure-dump.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --report-json "$T_JSON"
 expect_fail_rc_substr "insecure-dump-mode" 1 "insecure permissions"
@@ -855,6 +907,7 @@ T_OFF="$CASE_OFF"
 T_BASE="$CASE_BASE"
 chmod 646 "$T_LOCAL/$T_BASE.sha256"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" --verify-only --now-epoch "$AGE_NOW"
 expect_fail_rc_substr "insecure-sidecar-mode" 1 "insecure permissions"
 
@@ -876,6 +929,7 @@ mkdir -p "$T_LOCAL"
 chmod 700 "$T_LOCAL"
 T_JSON="$PASS_REPORT_DIR/no-backups.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$T_LOCAL" --verify-only --now-epoch "$AGE_NOW" \
     --report-json "$T_JSON"
 expect_fail_rc_substr "no-backups" 1 "no timestamped backup sets found in local directory"
@@ -895,9 +949,9 @@ run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
     --passphrase-file "$WRONG_KEY_FILE" --now-epoch "$AGE_NOW" \
     "${COMMON_RESTORE[@]}" --table public.items --expect-rows public.items=3 \
     --report-json "$T_JSON" --report-markdown "$T_MD" --work-dir "$TMPROOT/wrong-key-work"
-expect_fail_rc_substr "wrong-key-restore" 1 "failed to decrypt backup"
+expect_fail_rc_substr "wrong-key-restore" 1 "ciphertext MAC verification failed"
 json_check "wrong-key-restore-json" "$T_JSON" \
-    'd["status"]=="FAIL" and d["restore"]["performed"] is True and d["restore"]["verified"] is False and d["restore"]["error"] is not None and "decrypt" in d["restore"]["error"] and len(d["errors"])>0'
+    'd["status"]=="FAIL" and d["restore"]["performed"] is False and d["restore"]["verified"] is False and d["restore"]["error"] is None and any("MAC verification failed" in e for e in d["errors"])'
 assert_file_contains "wrong-key-restore-md" "$T_MD" "**Status:** FAIL"
 assert_tmp_empty "wrong-key-tmp" "$PASS_TMP"
 assert_tmp_empty "wrong-key-worktmp" "$TMPROOT/wrong-key-work/tmp"
@@ -911,9 +965,9 @@ run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
     --backup-dir "$T_LOCAL" --offsite-dir "$T_OFF" \
     --now-epoch "$AGE_NOW" "${COMMON_RESTORE[@]}" \
     --report-json "$T_JSON"
-expect_fail_rc_substr "missing-key-full" 1 "encrypted backup requires --passphrase-file"
+expect_fail_rc_substr "missing-key-full" 1 "requires --passphrase-file"
 json_check "missing-key-full-json" "$T_JSON" \
-    'd["status"]=="FAIL" and d["restore"]["performed"] is False and any("passphrase-required" in e for e in d["errors"])'
+    'd["status"]=="FAIL" and d["restore"]["performed"] is False and any("passphrase" in e.lower() for e in d["errors"])'
 
 new_pair restore-fail
 T_LOCAL="$CASE_LOCAL"
@@ -1012,6 +1066,7 @@ chmod 600 "$C_OFF/$C_BASE" "$C_OFF/$C_BASE.sha256" "$C_OFF/$C_BASE.meta"
 append_manifest "$C_OFF" "$C_BASE" 1 verified
 C_JSON="$PASS_REPORT_DIR/collision.json"
 run_cmd bash "$CADENCE" \
+    --passphrase-file "$KEY_FILE" \
     --backup-dir "$C_LOCAL" --offsite-dir "$C_OFF" --verify-only \
     --now-epoch "$AGE_NOW" --min-keep 2 --report-json "$C_JSON"
 expect_ok "collision-suffix-newest"

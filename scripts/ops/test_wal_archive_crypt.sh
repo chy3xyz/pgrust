@@ -272,7 +272,7 @@ run_cmd bash "$WAL" fetch --archive-dir "$TMPROOT/x" --passphrase-file "$PASS_FI
     --filename "$SEG1" --target "$TMPROOT/out/$SEG1" --offsite-dir "$TMPROOT/offx" --offsite-immutable
 expect_fail_rc_substr "fetch-rejects-offsite-immutable" 2 "only valid with push or verify"
 
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/x" --filename "$SEG1"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/x" --filename "$SEG1" --passphrase-file "$PASS_FILE"
 expect_fail_rc_substr "verify-rejects-filename" 2 "not valid with verify"
 
 run_cmd bash "$WAL" push --archive-dir "$TMPROOT/x" --passphrase-file "$PASS_FILE" \
@@ -403,20 +403,26 @@ if grep -a -Fq "PGWALW210" "$ENC1" || grep -a -Fq "segment-one-plaintext-marker"
 fi
 pass "ciphertext-no-raw-wal-header"
 
-assert_file_contains "manifest-format-header" "$MAN1" "# format=pgrust-wal-archive-manifest-v1"
+assert_file_contains "manifest-format-header" "$MAN1" "# format=pgrust-wal-archive-manifest-v2"
 assert_file_contains "manifest-entry-filename" "$MAN1" "$SEG1"
 assert_file_contains "manifest-entry-stored-name" "$MAN1" "${SEG1}.enc"
 assert_file_contains "manifest-entry-encryption" "$MAN1" "openssl-aes-256-cbc"
 assert_file_contains "manifest-entry-key-id" "$MAN1" "none"
 assert_file_contains "manifest-entry-status" "$MAN1" "verified"
+assert_file_contains "manifest-entry-mac-alg" "$MAN1" "hmac-sha256"
+if ! awk -F '\t' '!/^#/ && NF { if ($11 != "hmac-sha256" || $12 !~ /^[0-9a-f]{64}$/) exit 1 }' "$MAN1"; then
+    fail "manifest-entry-mac" "missing/invalid mac fields in manifest" "$(cat "$MAN1")"
+fi
+pass "manifest-entry-mac"
 assert_eq "manifest-single-record" "$(manifest_records "$MAN1")" "1"
-assert_file_contains "immutable-manifest-header" "$OFF1/immutable-manifest.tsv" "# format=pgrust-wal-archive-immutable-manifest-v1"
+assert_file_contains "immutable-manifest-header" "$OFF1/immutable-manifest.tsv" "# format=pgrust-wal-archive-immutable-manifest-v2"
+assert_file_contains "immutable-manifest-mac" "$OFF1/immutable-manifest.tsv" "hmac-sha256"
 assert_file_contains "immutable-manifest-mode" "$OFF1/immutable-manifest.tsv" "0444"
 assert_eq "offsite-object-mode-0444" "$(file_mode "$OFF1/${SEG1}.enc")" "444"
 assert_eq "local-object-mode-0600" "$(file_mode "$ENC1")" "600"
 assert_eq "offsite-shas-match" "$(sha256_of "$OFF1/${SEG1}.enc")" "$(sha256_of "$ENC1")"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-local-pass"
 case "$LAST_OUT" in
     *"entries=1"*) ;;
@@ -424,17 +430,17 @@ case "$LAST_OUT" in
 esac
 pass "verify-local-count"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --manifest-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --manifest-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-local-explicit-manifest-dir"
 
-run_cmd bash "$WAL" --verify-archive --archive-dir "$ARCH1" --offsite-dir "$OFF1" --offsite-immutable
+run_cmd bash "$WAL" --verify-archive --archive-dir "$ARCH1" --offsite-dir "$OFF1" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_ok "verify-offsite-immutable-pass"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --offsite-dir "$OFF1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --offsite-dir "$OFF1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-offsite-auto-detects-immutable"
 
 INPUT_SHA1=$(sha256_of "$FIX/$SEG1")
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 if grep -Fq "$(sha256_of "$ENC1")" <<< "$LAST_OUT"; then
     fail "verify-no-secret-leak-local" "ciphertext hash unexpectedly printed" "$LAST_OUT"
 fi
@@ -447,7 +453,7 @@ expect_ok "push-timeline-history"
 assert_file "history-encrypted-object" "$ARCH1/${HIST}.enc"
 assert_eq "manifest-two-records" "$(manifest_records "$MAN1")" "2"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-two-entries"
 
 # PostgreSQL 18 backup history/label files (<24hex>.<8hex>.backup) are also
@@ -458,7 +464,7 @@ expect_ok "push-backup-history-file"
 assert_file "backup-history-encrypted-object" "$ARCH1/${BAK}.enc"
 assert_eq "manifest-three-records" "$(manifest_records "$MAN1")" "3"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-three-entries"
 
 # pgrust 0.4 by-reference columnar archive parts (<24hex>.<8hex>.pgrc) are
@@ -470,7 +476,7 @@ expect_ok "push-pgrust-pgrc-archive-part"
 assert_file "pgrust-pgrc-encrypted-object" "$ARCH1/${PGRC}.enc"
 assert_eq "manifest-four-records" "$(manifest_records "$MAN1")" "4"
 
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-four-entries"
 
 # Separate manifest directory.
@@ -481,7 +487,7 @@ run_cmd bash "$WAL" push --archive-dir "$ARCH_MD" --manifest-dir "$MAN_MD" \
 expect_ok "push-separate-manifest-dir"
 assert_file "separate-manifest-exists" "$MAN_MD/wal-archive-manifest.tsv"
 assert_no_path "separate-manifest-not-in-archive-dir" "$ARCH_MD/wal-archive-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_MD" --manifest-dir "$MAN_MD"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_MD" --manifest-dir "$MAN_MD" --passphrase-file "$PASS_FILE"
 expect_ok "verify-separate-manifest-dir"
 run_cmd bash "$WAL" fetch --archive-dir "$ARCH_MD" --manifest-dir "$MAN_MD" \
     --passphrase-file "$PASS_FILE" --filename "$SEG2" --target "$TMPROOT/fetch-md/$SEG2"
@@ -535,7 +541,7 @@ pass "offsite-existing-differing-object-refused"
 
 OUT1="$TMPROOT/fetch1"
 mkdir -p "$OUT1"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --manifest-dir "$ARCH1" --offsite-dir "$TMPROOT/off1-does-not-exist"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --manifest-dir "$ARCH1" --offsite-dir "$TMPROOT/off1-does-not-exist" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-missing-offsite-dir-refused" "does not exist or is not a directory"
 
 run_cmd bash "$WAL" fetch --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
@@ -581,7 +587,7 @@ expect_fail_substr "fetch-symlink-target-refused" "refusing symlink target path"
 
 run_cmd bash "$WAL" fetch --archive-dir "$ARCH1" --passphrase-file "$WRONG_PASS" \
     --filename "$SEG1" --target "$OUT1/wrong-pass-$SEG1"
-expect_fail_substr "fetch-wrong-passphrase-refused" "decryption failed"
+expect_fail_substr "fetch-wrong-passphrase-refused" "ciphertext MAC verification failed"
 assert_no_path "fetch-wrong-pass-no-target" "$OUT1/wrong-pass-$SEG1"
 
 run_cmd bash "$WAL" fetch --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
@@ -618,91 +624,145 @@ make_verified_pair() {
 
 make_verified_pair "$ARCH_V" "$OFF_V"
 
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V"
+expect_fail_substr "verify-missing-passphrase-refused" "passphrase encryption is mandatory"
+
 # Corrupt local object.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-corrupt"
 chmod 600 "$TMPROOT/arch-neg-corrupt/${SEG1}.enc"
 printf 'Z' | dd of="$TMPROOT/arch-neg-corrupt/${SEG1}.enc" bs=1 seek=12 conv=notrunc 2>/dev/null
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-corrupt"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-corrupt" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-corrupt-object-failed" "ciphertext sha256 mismatch"
 
 # Missing local object.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-missing"
 rm -f "$TMPROOT/arch-neg-missing/${SEG1}.enc"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-missing"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-missing" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-missing-object-failed" "missing or not a regular readable file"
 
 # Extra local file.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-extra"
 printf 'extra\n' > "$TMPROOT/arch-neg-extra/unexpected.bin"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-extra"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-extra" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-extra-file-failed" "unaccounted file"
 
 # Symlink local object.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-symlink"
 mv "$TMPROOT/arch-neg-symlink/${SEG1}.enc" "$TMPROOT/arch-neg-symlink/real.enc"
 ln -s real.enc "$TMPROOT/arch-neg-symlink/${SEG1}.enc"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-symlink"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-symlink" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-symlink-object-failed" "is a symlink"
 
 # Tampered local manifest (format header).
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-manifest-hdr"
-sed '1s/pgrust-wal-archive-manifest-v1/bogus-format-v9/' \
+sed '1s/pgrust-wal-archive-manifest-v2/bogus-format-v9/' \
     "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-manifest-hdr/wal-archive-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-hdr"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-hdr" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-manifest-header-failed" "invalid manifest header"
 
 # Tampered local manifest (record hash).
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-manifest-hash"
 sed 's/openssl-aes-256-cbc/openssl-aes-128-cbc/' \
     "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-manifest-hash/wal-archive-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-hash"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-hash" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-manifest-record-failed" "unsupported encryption"
+
+# Tampered ciphertext with manifest sha256/bytes updated (no MAC recompute):
+# MAC verification must fail closed.
+cp -R "$ARCH_V" "$TMPROOT/arch-neg-mac-cipher"
+chmod 600 "$TMPROOT/arch-neg-mac-cipher/${SEG1}.enc"
+printf 'K' | dd of="$TMPROOT/arch-neg-mac-cipher/${SEG1}.enc" bs=1 seek=14 conv=notrunc 2>/dev/null
+new_csha=$(sha256_of "$TMPROOT/arch-neg-mac-cipher/${SEG1}.enc")
+new_cbytes=$(wc -c < "$TMPROOT/arch-neg-mac-cipher/${SEG1}.enc" | tr -d ' ')
+awk -F '\t' -v OFS='\t' -v sha="$new_csha" -v bytes="$new_cbytes" '!/^#/ && NF { $6=sha; $7=bytes } { print }' \
+    "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-mac-cipher/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-mac-cipher" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-ciphertext-updated-sha-mac-failed" "ciphertext MAC verification failed"
+run_cmd bash "$WAL" fetch --archive-dir "$TMPROOT/arch-neg-mac-cipher" --passphrase-file "$PASS_FILE" \
+    --filename "$SEG1" --target "$OUT1/mac-cipher-$SEG1"
+expect_fail_substr "fetch-tampered-ciphertext-updated-sha-mac-failed" "ciphertext MAC verification failed"
+assert_no_path "fetch-mac-cipher-no-target" "$OUT1/mac-cipher-$SEG1"
+
+# Tampered stored ciphertext_mac fails closed.
+cp -R "$ARCH_V" "$TMPROOT/arch-neg-mac-field"
+sed 's/\t[0-9a-f]\{64\}$/\t0000000000000000000000000000000000000000000000000000000000000000/' \
+    "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-mac-field/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-mac-field" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-mac-field-failed" "ciphertext MAC verification failed"
+
+# Tampered authenticated manifest field (plaintext_sha256) fails MAC closed.
+cp -R "$ARCH_V" "$TMPROOT/arch-neg-mac-meta"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $4="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } { print }' \
+    "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-mac-meta/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-mac-meta" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-meta-field-mac-failed" "ciphertext MAC verification failed"
+
+# Legacy v1 manifest is refused (fail closed, no unauthenticated acceptance).
+cp -R "$ARCH_V" "$TMPROOT/arch-neg-legacy-v1"
+sed '1s/pgrust-wal-archive-manifest-v2/pgrust-wal-archive-manifest-v1/' \
+    "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-legacy-v1/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-legacy-v1" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-legacy-v1-manifest-refused" "invalid manifest header"
+
+# Missing ciphertext_mac field in v2 manifest fails closed.
+cp -R "$ARCH_V" "$TMPROOT/arch-neg-missing-mac"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $12="none" } { print }' \
+    "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-missing-mac/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-missing-mac" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-missing-mac-field-failed" "missing/invalid ciphertext_mac"
 
 # Tampered manifest duplicate record.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-manifest-dup"
 grep -v '^#' "$ARCH_V/wal-archive-manifest.tsv" >> "$TMPROOT/arch-neg-manifest-dup/wal-archive-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-dup"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-manifest-dup" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-duplicate-record-failed" "duplicate WAL archive manifest record"
 
 # Empty manifest (only header) fails closed.
 cp -R "$ARCH_V" "$TMPROOT/arch-neg-empty"
 grep '^#' "$ARCH_V/wal-archive-manifest.tsv" > "$TMPROOT/arch-neg-empty/wal-archive-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-empty"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-neg-empty" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-empty-manifest-failed" "has no records"
 
 # Offsite immutable negatives.
 cp -R "$OFF_V" "$TMPROOT/off-neg-writable"
 chmod 644 "$TMPROOT/off-neg-writable/${SEG1}.enc"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-writable" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-writable" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-writable-object-failed" "has write bits"
 
 cp -R "$OFF_V" "$TMPROOT/off-neg-missing-imm"
 rm -f "$TMPROOT/off-neg-missing-imm/immutable-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-missing-imm" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-missing-imm" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-missing-immutable-manifest-failed" "immutable WAL archive manifest not found"
 
 cp -R "$OFF_V" "$TMPROOT/off-neg-missing-obj"
 chmod 700 "$TMPROOT/off-neg-missing-obj"
 chmod 600 "$TMPROOT/off-neg-missing-obj/${SEG1}.enc"
 rm -f "$TMPROOT/off-neg-missing-obj/${SEG1}.enc"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-missing-obj" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-missing-obj" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-missing-object-failed" "missing or not a regular readable file"
 
 cp -R "$OFF_V" "$TMPROOT/off-neg-extra"
 printf 'extra offsite\n' > "$TMPROOT/off-neg-extra/extra.bin"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-extra" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-extra" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-extra-file-failed" "unaccounted file"
 
 cp -R "$OFF_V" "$TMPROOT/off-neg-bad-manifest"
 printf 'garbage-line\n' >> "$TMPROOT/off-neg-bad-manifest/immutable-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-bad-manifest" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-bad-manifest" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-tampered-immutable-manifest-failed" "invalid immutable WAL archive manifest record"
 
 cp -R "$OFF_V" "$TMPROOT/off-neg-mismatch"
 awk '{ gsub(/openssl-aes-256-cbc/, "openssl-aes-128-cbc"); print }' \
     "$OFF_V/immutable-manifest.tsv" > "$TMPROOT/off-neg-mismatch/immutable-manifest.tsv"
-run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-mismatch" --offsite-immutable
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-mismatch" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-mismatched-immutable-manifest-failed" "unsupported encryption/key_id"
+
+# Tampered immutable mac field must mismatch offsite manifest (fail closed).
+cp -R "$OFF_V" "$TMPROOT/off-neg-imm-mac"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $10="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } { print }' \
+    "$OFF_V/immutable-manifest.tsv" > "$TMPROOT/off-neg-imm-mac/immutable-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_V" --offsite-dir "$TMPROOT/off-neg-imm-mac" --offsite-immutable --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-offsite-immutable-mac-mismatch-failed" "immutable WAL archive manifest does not match offsite manifest"
 
 # Offsite immutable conflict: same filename with different plaintext after
 # removing local archive (simulate a different archive dir pushing to same

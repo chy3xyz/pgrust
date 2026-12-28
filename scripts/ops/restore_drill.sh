@@ -18,6 +18,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 REQUIRED_PG_MAJOR=18
 DEFAULT_PORT=55432
 
@@ -34,6 +36,10 @@ ENCRYPTION_MODE=""
 META_KMS_KEY_ID=""
 META_KMS_WRAP_SCHEME=""
 META_WRAPPED_DEK=""
+META_MAC_ALG=""
+META_CIPHERTEXT_MAC=""
+META_MAC_ALG_COUNT=0
+META_CIPHERTEXT_MAC_COUNT=0
 EFFECTIVE_KMS_KEY_ID=""
 KMS_WRAP_SCHEME=operator-command-v1
 DECRYPT_DIR=""
@@ -87,10 +93,14 @@ Dump integrity:
                           dumps (<base>.dump.enc, or .meta encryption=). Also
                           reads BACKUP_ENCRYPT_PASSPHRASE_FILE. The passphrase
                           is never printed or passed in argv (OpenSSL reads
-                          -pass file:<path>). The ciphertext SHA-256 is
-                          verified before decryption, and the decrypted dump
-                          is written only to a private 0700 temporary directory
-                          that is removed on exit even with --keep.
+                          -pass file:<path>). The ciphertext SHA-256 and
+                          encrypt-then-MAC HMAC-SHA256 (mac_alg=hmac-sha256,
+                          ciphertext_mac in .meta, authenticated over
+                          ciphertext + other .meta lines) are verified before
+                          decryption; missing/tampered MAC fails closed. The
+                          decrypted dump is written only to a private
+                          0700 temporary directory that is removed on exit even
+                          with --keep.
   --kms-unwrap-command CMD
                           Operator KMS/HSM unwrap command for kms-envelope
                           dumps (or BACKUP_KMS_UNWRAP_COMMAND). Executed
@@ -525,6 +535,25 @@ sha256_file() {
     fi
 }
 
+resolve_hmac_helper() {
+    if [ ! -f "$HMAC_HELPER" ] || [ ! -r "$HMAC_HELPER" ]; then
+        die "shared HMAC helper is missing or unreadable: $HMAC_HELPER"
+    fi
+    if ! command -v perl >/dev/null 2>&1; then
+        die "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
+    fi
+}
+
+verify_meta_mac() {
+    local meta=$1 data=$2 key_file=$3 key_mode=$4 label=$5
+    resolve_hmac_helper
+    if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+        | perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" \
+            --data "$data" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
+        die "ciphertext MAC verification failed (wrong passphrase/key or tampered ciphertext/metadata): $label"
+    fi
+}
+
 verify_dump_checksum() {
     local dump=$1
     local cksum_file=${CHECKSUM_FILE:-}
@@ -768,6 +797,10 @@ if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
     if [ -n "$META_KDF_DIGEST" ] && [ "$META_KDF_DIGEST" != sha256 ]; then
         die "unsupported dump kdf_digest '$META_KDF_DIGEST' in $META_FILE (expected sha256)"
     fi
+    META_MAC_ALG=$(sed -n 's/^mac_alg=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_CIPHERTEXT_MAC=$(sed -n 's/^ciphertext_mac=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_MAC_ALG_COUNT=$(grep -c '^mac_alg=' "$META_FILE" || true)
+    META_CIPHERTEXT_MAC_COUNT=$(grep -c '^ciphertext_mac=' "$META_FILE" || true)
     if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
         META_KMS_KEY_ID=$(sed -n 's/^kms_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
         META_KMS_WRAP_SCHEME=$(sed -n 's/^kms_wrap_scheme=//p' "$META_FILE" | head -n 1 | tr -d '\r')
@@ -792,6 +825,22 @@ if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
 fi
 
 if [ "$IS_ENCRYPTED" -eq 1 ]; then
+    if [ ! -e "$META_FILE" ] || [ ! -f "$META_FILE" ]; then
+        die "encrypted dump requires metadata with mac_alg=hmac-sha256 and ciphertext_mac: $DUMP_FILE"
+    fi
+    if [ "$META_MAC_ALG_COUNT" -ne 1 ] || [ "$META_CIPHERTEXT_MAC_COUNT" -ne 1 ]; then
+        die "encrypted dump metadata must contain exactly one mac_alg and ciphertext_mac line: $META_FILE"
+    fi
+    if [ "$META_MAC_ALG" != "hmac-sha256" ]; then
+        die "unsupported or missing mac_alg '$META_MAC_ALG' in metadata (expected hmac-sha256): $META_FILE"
+    fi
+    case "$META_CIPHERTEXT_MAC" in
+        ''|*[!0-9a-fA-F]*) die "missing or invalid ciphertext_mac in metadata (expected 64 hex): $META_FILE" ;;
+    esac
+    if [ "${#META_CIPHERTEXT_MAC}" -ne 64 ]; then
+        die "ciphertext_mac in metadata must be 64 hex characters: $META_FILE"
+    fi
+    META_CIPHERTEXT_MAC=$(printf '%s' "$META_CIPHERTEXT_MAC" | tr 'A-F' 'a-f')
     if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
         if [ -n "$PASSPHRASE_FILE" ]; then
             die "--passphrase-file is not valid for kms-envelope dump; use --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND: $DUMP_FILE"
@@ -830,6 +879,10 @@ fi
 
 verify_dump_checksum "$DUMP_FILE"
 
+if [ "$IS_ENCRYPTED" -eq 1 ] && [ "$ENCRYPTION_MODE" != kms-envelope ]; then
+    verify_meta_mac "$META_FILE" "$DUMP_FILE" "$PASSPHRASE_FILE" passphrase "$DUMP_FILE"
+fi
+
 if [ "$IS_ENCRYPTED" -eq 1 ]; then
     DECRYPT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-restore-decrypt.XXXXXX") || die "cannot create temporary decryption directory"
     chmod 700 "$DECRYPT_DIR" || die "cannot secure temporary decryption directory"
@@ -860,6 +913,7 @@ if [ "$IS_ENCRYPTED" -eq 1 ]; then
         if [ "$UNWRAPPED_BYTES" != 32 ]; then
             die "kms unwrap command returned $UNWRAPPED_BYTES bytes (expected exactly 32): $DUMP_FILE"
         fi
+        verify_meta_mac "$META_FILE" "$DUMP_FILE" "$UNWRAPPED_FILE" raw "$DUMP_FILE"
         DEK_HEX=$(od -An -tx1 -v "$UNWRAPPED_FILE" | tr -d ' \n')
         rm -f -- "$UNWRAPPED_FILE"
         case "$DEK_HEX" in
@@ -891,7 +945,7 @@ if [ "$IS_ENCRYPTED" -eq 1 ]; then
         die "decrypted dump is empty: $DUMP_FILE"
     fi
     RESTORE_DUMP=$DECRYPT_FILE
-    info "decrypted encrypted dump in private temporary directory (ciphertext checksum OK)"
+    info "decrypted encrypted dump in private temporary directory (ciphertext checksum + HMAC-SHA256 MAC OK; authenticated metadata+ciphertext)"
 else
     RESTORE_DUMP=$DUMP_FILE
 fi
@@ -913,9 +967,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
     if [ "$IS_ENCRYPTED" -eq 1 ]; then
         if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
-            info "dry-run: encrypted=yes encryption=kms-envelope kms_key_id=$META_KMS_KEY_ID (ciphertext sha256 verified before unwrap/decryption)"
+            info "dry-run: encrypted=yes encryption=kms-envelope kms_key_id=$META_KMS_KEY_ID mac=hmac-sha256 (ciphertext sha256 + MAC verified before unwrap/decryption)"
         else
-            info "dry-run: encrypted=yes (ciphertext sha256 verified before decryption)"
+            info "dry-run: encrypted=yes mac=hmac-sha256 (ciphertext sha256 + MAC verified before decryption)"
         fi
     fi
     if [ "$MODE" = local ]; then
@@ -1167,7 +1221,7 @@ DRILL_END=$(date +%s)
 DRILL_SECONDS=$((DRILL_END - RESTORE_START))
 info "target_server=$SERVER_VERSION"
 if [ "$IS_ENCRYPTED" -eq 1 ]; then
-    info "encrypted_backup=yes (ciphertext checksum verified; plaintext temp removed on exit)"
+    info "encrypted_backup=yes mac=hmac-sha256 (ciphertext checksum + authenticated MAC verified; plaintext temp removed on exit)"
 fi
 info "RESTORE_DRILL_OK mode=$MODE dump=$(basename "$DUMP_FILE") target_db=$TARGET_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT restore_seconds=$RESTORE_SECONDS total_seconds=$DRILL_SECONDS"
 

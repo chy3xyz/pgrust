@@ -9,6 +9,7 @@ set -euo pipefail
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 BB="$SCRIPT_DIR/basebackup_crypt.sh"
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 
 usage() {
     cat <<'EOF'
@@ -367,12 +368,16 @@ write_manifest_fixture() {
     # $5 = backup_label sha, $6 = ciphertext sha, $7 = ciphertext bytes,
     # $8 = encryption, $9 = key_id, ${10} = status
     local dir=$1 label=$2 psha=$3 pbytes=$4 blsha=$5 csha=$6 cbytes=$7 enc=$8 key=$9 status=${10}
+    local data="$dir/basebackup.tar.enc" mac_alg=hmac-sha256 cmac
     mkdir -p "$dir"
+    cmac=$(printf 'pgrust-basebackup-mac-v2\nrecorded_at_utc=%s\nbackup_label=%s\nstored_name=%s\nplaintext_tar_sha256=%s\nplaintext_tar_bytes=%s\nbackup_label_sha256=%s\nciphertext_sha256=%s\nciphertext_bytes=%s\nencryption=%s\nkey_id=%s\nstatus=%s\nmac_alg=%s\n' \
+        "2026-12-28T00:00:00Z" "$label" "basebackup.tar.enc" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status" "$mac_alg" \
+        | perl "$HMAC_HELPER" --key-file "$PASS_FILE" --key-mode passphrase --data "$data" --context-file -) || exit 1
     {
-        printf '# format=pgrust-basebackup-manifest-v1\n'
-        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\n'
-        printf '2026-12-28T00:00:00Z\t%s\tbasebackup.tar.enc\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$label" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status"
+        printf '# format=pgrust-basebackup-manifest-v2\n'
+        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
+        printf '2026-12-28T00:00:00Z\t%s\tbasebackup.tar.enc\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$label" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status" "$mac_alg" "$cmac"
     } > "$dir/basebackup-manifest.tsv"
     chmod 600 "$dir/basebackup-manifest.tsv"
 }
@@ -405,7 +410,7 @@ expect_fail_rc_substr "restore-missing-target" 2 "requires --target"
 run_cmd bash "$BB" restore --backup-dir "$TMPROOT/x" --target "$TMPROOT/y" --passphrase-file "$PASS_FILE"
 expect_fail_rc_substr "restore-missing-label" 2 "requires --label"
 
-run_cmd bash "$BB" verify --label x
+run_cmd bash "$BB" verify --label x --passphrase-file "$PASS_FILE"
 expect_fail_rc_substr "verify-missing-dir" 2 "requires --backup-dir"
 
 run_cmd bash "$BB" backup --backup-dir "$TMPROOT/x" --label x --passphrase-file "$PASS_FILE" --offsite-prune
@@ -444,7 +449,7 @@ expect_fail_rc_substr "restore-rejects-list" 2 "--list is only valid with verify
 run_cmd bash "$BB" restore --backup-dir "$TMPROOT/x" --label x --target "$TMPROOT/y" --passphrase-file "$PASS_FILE" --host db
 expect_fail_rc_substr "restore-rejects-connection" 2 "connection options"
 
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/x" --host db
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/x" --host db --passphrase-file "$PASS_FILE"
 expect_fail_rc_substr "verify-rejects-connection" 2 "connection options"
 
 run_cmd bash "$BB" backup --backup-dir "$TMPROOT/x" --label x --passphrase-file "$PASS_FILE" --port 0
@@ -569,7 +574,7 @@ assert_not_contains_file "ciphertext-no-json-manifest" "$OBJ1" "PostgreSQL-Backu
 assert_not_contains_file "ciphertext-no-passphrase" "$OBJ1" "$SECRET"
 assert_not_contains_file "ciphertext-no-conn-password" "$OBJ1" "$CONN_PASSWORD"
 
-assert_file_contains "manifest-format-header" "$MAN1" "# format=pgrust-basebackup-manifest-v1"
+assert_file_contains "manifest-format-header" "$MAN1" "# format=pgrust-basebackup-manifest-v2"
 assert_eq "manifest-one-record" "$(manifest_records "$MAN1")" "1"
 assert_eq "manifest-field-label" "$(manifest_field "$MAN1" 2)" "$LABEL1"
 assert_eq "manifest-field-stored" "$(manifest_field "$MAN1" 3)" "basebackup.tar.enc"
@@ -580,8 +585,13 @@ assert_eq "manifest-field-cipher-bytes" "$(manifest_field "$MAN1" 8)" "$(wc -c <
 assert_eq "manifest-field-encryption" "$(manifest_field "$MAN1" 9)" "openssl-aes-256-cbc"
 assert_eq "manifest-field-key-id" "$(manifest_field "$MAN1" 10)" "none"
 assert_eq "manifest-field-status" "$(manifest_field "$MAN1" 11)" "verified"
+assert_eq "manifest-field-mac-alg" "$(manifest_field "$MAN1" 12)" "hmac-sha256"
+if ! grep -Eq '^[0-9a-f]{64}$' <<< "$(manifest_field "$MAN1" 13)"; then
+    fail "manifest-field-mac" "invalid ciphertext_mac field" "$(manifest_field "$MAN1" 13)"
+fi
+pass "manifest-field-mac"
 assert_eq "manifest-field-recorded-format" "$(printf '%s' "$(manifest_field "$MAN1" 1)" | grep -Ec '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' || true)" "1"
-assert_eq "manifest-fields-11" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print NF; exit }' "$MAN1")" "11"
+assert_eq "manifest-fields-13" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print NF; exit }' "$MAN1")" "13"
 assert_eq "manifest-no-secret" "$(grep -a -Fq -- "$SECRET" "$MAN1" && echo leaked || echo clean)" "clean"
 
 # Verify that pg_basebackup received bounded non-secret args and password was
@@ -598,20 +608,20 @@ if [ -n "$(find "$B1" "$O1" \( -name '*.tar' -o -name '*.partial.*' -o -name '*.
 fi
 pass "backup-no-plaintext-tar-or-partials"
 
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-basic-local"
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$O1"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$O1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-basic-offsite"
-run_cmd bash "$BB" --verify-backup --backup-dir "$B1" --list
+run_cmd bash "$BB" --verify-backup --backup-dir "$B1" --list --passphrase-file "$PASS_FILE"
 expect_ok "verify-backup-alias-list"
 case "$LAST_OUT" in
     *"verified label=$LABEL1 stored_name=basebackup.tar.enc"*) ;;
     *) fail "verify-list-content" "missing verified label line" "$LAST_OUT" ;;
 esac
 pass "verify-list-content"
-run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$O1"
+run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$O1" --passphrase-file "$PASS_FILE"
 expect_ok "verify-all-labels-and-offsite"
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --dry-run
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --dry-run --passphrase-file "$PASS_FILE"
 expect_ok "verify-dry-run"
 
 # Read-only verify must not modify object/manifest.
@@ -707,8 +717,8 @@ O_CONFLICT_MAN="$TMPROOT/offsite-conflict-man"
 cp -R "$O1" "$O_CONFLICT_MAN"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $4="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } { print }' \
     "$OMAN1" > "$O_CONFLICT_MAN/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$O_CONFLICT_MAN"
-expect_fail_substr "local-offsite-manifest-mismatch" "manifests disagree"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$O_CONFLICT_MAN" --passphrase-file "$PASS_FILE"
+expect_fail_substr "local-offsite-manifest-mismatch" "ciphertext MAC verification failed"
 
 # --- Immutable offsite mode ------------------------------------------------
 
@@ -730,20 +740,22 @@ assert_file "immutable-offsite-manifest" "$OMAN2"
 assert_file "immutable-offsite-manifest-file" "$IMM2"
 assert_eq "immutable-offsite-object-mode-0444" "$(file_mode "$OOBJ2")" "444"
 assert_eq "immutable-local-object-mode-600" "$(file_mode "$OBJ2")" "600"
-assert_file_contains "immutable-manifest-header" "$IMM2" "# format=pgrust-basebackup-immutable-manifest-v1"
+assert_file_contains "immutable-manifest-header" "$IMM2" "# format=pgrust-basebackup-immutable-manifest-v2"
 assert_eq "immutable-manifest-one-record" "$(manifest_records "$IMM2")" "1"
-assert_eq "immutable-manifest-fields-8" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print NF; exit }' "$IMM2")" "8"
+assert_eq "immutable-manifest-fields-10" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print NF; exit }' "$IMM2")" "10"
+assert_eq "immutable-manifest-mac-alg" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $9; exit }' "$IMM2")" "hmac-sha256"
+assert_eq "immutable-manifest-cmac" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $10; exit }' "$IMM2")" "$(manifest_field "$MAN2" 13)"
 assert_eq "immutable-manifest-label" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $2; exit }' "$IMM2")" "$LABEL2"
 assert_eq "immutable-manifest-stored" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $3; exit }' "$IMM2")" "basebackup.tar.enc"
 assert_eq "immutable-manifest-csha" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $4; exit }' "$IMM2")" "$(sha256_of "$OOBJ2")"
 assert_eq "immutable-manifest-mode-0444" "$(awk -F '\t' 'NF && $0 !~ /^#/ { print $8; exit }' "$IMM2")" "0444"
 assert_eq "immutable-offsite-manifest-same" "$(sha256_of "$OMAN2")" "$(sha256_of "$MAN2")"
 
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O2" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O2" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_ok "verify-immutable-offsite"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O2"
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O2" --passphrase-file "$PASS_FILE"
 expect_ok "verify-immutable-auto-detect"
-run_cmd bash "$BB" verify --backup-dir "$B2" --offsite-dir "$O2" --offsite-immutable --list
+run_cmd bash "$BB" verify --backup-dir "$B2" --offsite-dir "$O2" --offsite-immutable --list --passphrase-file "$PASS_FILE"
 expect_ok "verify-immutable-all-list"
 
 # Immutable conflict refusal (existing immutable record with different hash).
@@ -759,7 +771,7 @@ expect_fail_substr "immutable-conflicting-record-refused" "conflicting immutable
 O_WRITABLE="$TMPROOT/offsite-writable"
 cp -R "$O2" "$O_WRITABLE"
 chmod 644 "$O_WRITABLE/$LABEL2/basebackup.tar.enc"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O_WRITABLE" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O_WRITABLE" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "immutable-writable-verify-refused" "has write bits"
 run_cmd bash "$BB" backup --backup-dir "$B2" --label "$LABEL2" --passphrase-file "$PASS_FILE" \
     --offsite-dir "$O_WRITABLE" --offsite-immutable
@@ -770,7 +782,7 @@ O_NOIMM="$TMPROOT/offsite-noimm"
 cp -R "$O2" "$O_NOIMM"
 chmod 600 "$O_NOIMM/$LABEL2/immutable-manifest.tsv"
 rm -f "$O_NOIMM/$LABEL2/immutable-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O_NOIMM" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$O_NOIMM" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "missing-immutable-manifest-refused" "immutable basebackup manifest not found"
 
 # --- Restore success and negatives -----------------------------------------
@@ -810,7 +822,7 @@ assert_file "pgrust-flavor-object" "$B_PG/$LABEL_PG/basebackup.tar.enc"
 assert_eq "pgrust-flavor-offsite-mode-444" "$(file_mode "$O_PG/$LABEL_PG/basebackup.tar.enc")" "444"
 assert_eq "pgrust-flavor-backup-label-sha" "$(manifest_field "$B_PG/$LABEL_PG/basebackup-manifest.tsv" 6)" "$(expected_backup_label_sha "$LABEL_PG")"
 run_cmd bash "$BB" verify --backup-dir "$B_PG" --label "$LABEL_PG" \
-    --offsite-dir "$O_PG" --offsite-immutable
+    --offsite-dir "$O_PG" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_ok "pgrust-flavor-verify"
 run_cmd bash "$BB" restore --backup-dir "$B_PG" --label "$LABEL_PG" --target "$R_PG" \
     --passphrase-file "$PASS_FILE" --offsite-dir "$O_PG" --offsite-immutable
@@ -859,7 +871,7 @@ expect_fail_substr "restore-missing-parent-refused" "parent directory does not e
 # Wrong passphrase fails closed and leaves target absent.
 R_WRONG="$TMPROOT/restored-wrong"
 run_cmd bash "$BB" restore --backup-dir "$B1" --label "$LABEL1" --target "$R_WRONG" --passphrase-file "$WRONG_PASS"
-expect_fail_substr "restore-wrong-passphrase-refused" "OpenSSL decryption failed"
+expect_fail_substr "restore-wrong-passphrase-refused" "ciphertext MAC verification failed"
 assert_no_path "restore-wrong-passphrase-no-target" "$R_WRONG"
 assert_no_workdirs "restore-wrong-passphrase-no-workdirs"
 
@@ -910,7 +922,7 @@ B1_BADSHA="$TMPROOT/backups1-badsha"
 cp -R "$B1" "$B1_BADSHA"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $6="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" } { print }' "$MAN1" > "$B1_BADSHA/$LABEL1/basebackup-manifest.tsv"
 run_cmd bash "$BB" restore --backup-dir "$B1_BADSHA" --label "$LABEL1" --target "$TMPROOT/restored-badsha" --passphrase-file "$PASS_FILE"
-expect_fail_substr "restore-backup-label-sha-mismatch-refused" "backup_label sha256 mismatch"
+expect_fail_substr "restore-backup-label-sha-mismatch-refused" "ciphertext MAC verification failed"
 assert_no_path "restore-badsha-no-target" "$TMPROOT/restored-badsha"
 assert_no_partials "restore-badsha-no-staging" "$TMPROOT"
 
@@ -963,7 +975,7 @@ B1_MISS_O="$TMPROOT/backups1-missing-offsite-mismatch"
 cp -R "$B1_MISSING" "$B1_MISS_O"
 run_cmd bash "$BB" restore --backup-dir "$B1_MISS_O" --label "$LABEL1" --target "$TMPROOT/restored-off-mismatch" \
     --passphrase-file "$PASS_FILE" --offsite-dir "$O_CONFLICT_MAN"
-expect_fail_substr "restore-fallback-manifest-mismatch" "manifests disagree"
+expect_fail_substr "restore-fallback-manifest-mismatch" "ciphertext MAC verification failed"
 assert_no_path "restore-fallback-mismatch-no-target" "$TMPROOT/restored-off-mismatch"
 
 # --- Verify fail-closed negatives ------------------------------------------
@@ -974,152 +986,203 @@ cp -R "$B1" "$B_V"
 cp -R "$B_V" "$TMPROOT/verify-corrupt"
 chmod 600 "$TMPROOT/verify-corrupt/$LABEL1/basebackup.tar.enc"
 printf 'Q' | dd of="$TMPROOT/verify-corrupt/$LABEL1/basebackup.tar.enc" bs=1 seek=15 conv=notrunc 2>/dev/null
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-corrupt"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-corrupt" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-corrupt-object-failed" "ciphertext sha256 mismatch"
 
 cp -R "$B1" "$TMPROOT/verify-missing"
 rm -f "$TMPROOT/verify-missing/$LABEL1/basebackup.tar.enc"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-missing"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-missing" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-missing-object-failed" "missing or not readable"
 
 cp -R "$B1" "$TMPROOT/verify-extra"
 printf 'extra\n' > "$TMPROOT/verify-extra/$LABEL1/unexpected.bin"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-extra"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-extra" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-extra-label-file-failed" "unaccounted file"
 
 cp -R "$B1" "$TMPROOT/verify-extra-root"
 printf 'stray\n' > "$TMPROOT/verify-extra-root/stray.txt"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-extra-root"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-extra-root" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-extra-root-file-failed" "unexpected non-directory entry"
 
 cp -R "$B1" "$TMPROOT/verify-symlink-obj"
 chmod 600 "$TMPROOT/verify-symlink-obj/$LABEL1/basebackup.tar.enc"
 mv "$TMPROOT/verify-symlink-obj/$LABEL1/basebackup.tar.enc" "$TMPROOT/outside-real.enc"
 ln -s "$TMPROOT/outside-real.enc" "$TMPROOT/verify-symlink-obj/$LABEL1/basebackup.tar.enc"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-obj"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-obj" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-symlink-object-failed" "is a symlink"
 
 mkdir -p "$TMPROOT/verify-symlink-label-root/real"
 ln -s "$TMPROOT/verify-symlink-label-root/real" "$TMPROOT/verify-symlink-label-root/labsym"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-label-root"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-label-root" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-symlink-label-failed" "unexpected symlink"
 
 mkdir -p "$TMPROOT/verify-empty-root"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-empty-root"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-empty-root" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-empty-root-failed" "no basebackup label directories"
 
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/no-such-verify-root"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/no-such-verify-root" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-missing-root-failed" "does not exist or is not a directory"
 
 # Tampered manifests.
 cp -R "$B1" "$TMPROOT/verify-bad-header"
-sed '1s/pgrust-basebackup-manifest-v1/bogus-format-v9/' "$MAN1" > "$TMPROOT/verify-bad-header/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-header"
+sed '1s/pgrust-basebackup-manifest-v2/bogus-format-v9/' "$MAN1" > "$TMPROOT/verify-bad-header/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-header" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-header-failed" "invalid basebackup manifest header"
 
 cp -R "$B1" "$TMPROOT/verify-bad-enc"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $9="openssl-aes-128-cbc" } { print }' "$MAN1" > "$TMPROOT/verify-bad-enc/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-enc"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-enc" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-encryption-failed" "unsupported encryption"
 
 cp -R "$B1" "$TMPROOT/verify-bad-key"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $10="kms-key" } { print }' "$MAN1" > "$TMPROOT/verify-bad-key/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-key"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-key" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-key-id-failed" "unsupported key_id"
+
+# Missing passphrase refuses verify (MAC cannot be recomputed).
+run_cmd bash "$BB" verify --backup-dir "$B1"
+expect_fail_substr "verify-missing-passphrase-refused" "passphrase encryption is mandatory"
+
+# Tampered ciphertext with manifest sha256/bytes updated fails MAC closed.
+cp -R "$B1" "$TMPROOT/verify-mac-cipher"
+chmod 600 "$TMPROOT/verify-mac-cipher/$LABEL1/basebackup.tar.enc"
+printf 'W' | dd of="$TMPROOT/verify-mac-cipher/$LABEL1/basebackup.tar.enc" bs=1 seek=18 conv=notrunc 2>/dev/null
+ncsha=$(sha256_of "$TMPROOT/verify-mac-cipher/$LABEL1/basebackup.tar.enc")
+nbytes=$(wc -c < "$TMPROOT/verify-mac-cipher/$LABEL1/basebackup.tar.enc" | tr -d ' ')
+awk -F '\t' -v OFS='\t' -v sha="$ncsha" -v bytes="$nbytes" '!/^#/ && NF { $7=sha; $8=bytes } { print }' \
+    "$MAN1" > "$TMPROOT/verify-mac-cipher/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-mac-cipher" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-ciphertext-updated-sha-mac-failed" "ciphertext MAC verification failed"
+run_cmd bash "$BB" restore --backup-dir "$TMPROOT/verify-mac-cipher" --label "$LABEL1" --target "$TMPROOT/restored-mac-cipher" --passphrase-file "$PASS_FILE"
+expect_fail_substr "restore-tampered-ciphertext-updated-sha-mac-failed" "ciphertext MAC verification failed"
+assert_no_path "restore-mac-cipher-no-target" "$TMPROOT/restored-mac-cipher"
+
+# Tampered stored ciphertext_mac fails closed.
+cp -R "$B1" "$TMPROOT/verify-mac-field"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $13="0000000000000000000000000000000000000000000000000000000000000000" } { print }' \
+    "$MAN1" > "$TMPROOT/verify-mac-field/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-mac-field" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-mac-field-failed" "ciphertext MAC verification failed"
+
+# Tampered authenticated metadata (plaintext sha field) fails MAC closed.
+cp -R "$B1" "$TMPROOT/verify-mac-meta"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $4="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } { print }' \
+    "$MAN1" > "$TMPROOT/verify-mac-meta/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-mac-meta" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-tampered-meta-field-mac-failed" "ciphertext MAC verification failed"
+
+# Legacy v1 manifest refused (fail closed, no unauthenticated acceptance).
+cp -R "$B1" "$TMPROOT/verify-legacy-v1"
+sed '1s/pgrust-basebackup-manifest-v2/pgrust-basebackup-manifest-v1/' "$MAN1" > "$TMPROOT/verify-legacy-v1/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-legacy-v1" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-legacy-v1-refused" "invalid basebackup manifest header"
+
+# Missing/invalid MAC field fails closed.
+cp -R "$B1" "$TMPROOT/verify-missing-mac"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $13="none" } { print }' \
+    "$MAN1" > "$TMPROOT/verify-missing-mac/$LABEL1/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-missing-mac" --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-missing-mac-field-failed" "missing/invalid ciphertext_mac"
 
 cp -R "$B1" "$TMPROOT/verify-bad-status"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $11="unverified" } { print }' "$MAN1" > "$TMPROOT/verify-bad-status/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-status"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-status" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-status-failed" "invalid status"
 
 cp -R "$B1" "$TMPROOT/verify-bad-stored"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $3="../escape.enc" } { print }' "$MAN1" > "$TMPROOT/verify-bad-stored/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-stored"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-stored" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-tampered-stored-name-failed" "does not match expected"
 
 cp -R "$B1" "$TMPROOT/verify-zero-bytes"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $5="0" } { print }' "$MAN1" > "$TMPROOT/verify-zero-bytes/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-zero-bytes"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-zero-bytes" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-zero-bytes-failed" "zero byte count"
 
 cp -R "$B1" "$TMPROOT/verify-dup"
 grep -v '^#' "$MAN1" >> "$TMPROOT/verify-dup/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-dup"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-dup" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-duplicate-record-failed" "duplicate/extra records"
 
 cp -R "$B1" "$TMPROOT/verify-empty-manifest"
 grep '^#' "$MAN1" > "$TMPROOT/verify-empty-manifest/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-empty-manifest"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-empty-manifest" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-empty-manifest-failed" "exactly one record (found 0)"
 
 cp -R "$B1" "$TMPROOT/verify-bad-label-record"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $2="other-label" } { print }' "$MAN1" > "$TMPROOT/verify-bad-label-record/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-label-record" --label "$LABEL1"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-bad-label-record" --label "$LABEL1" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-label-mismatch-failed" "does not match expected"
 
 cp -R "$B1" "$TMPROOT/verify-symlink-manifest"
 mv "$TMPROOT/verify-symlink-manifest/$LABEL1/basebackup-manifest.tsv" "$TMPROOT/outside-real-manifest"
 ln -s "$TMPROOT/outside-real-manifest" "$TMPROOT/verify-symlink-manifest/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-manifest"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/verify-symlink-manifest" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-symlink-manifest-failed" "is a symlink"
 
 # Offsite verify negatives.
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/no-such-offsite"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/no-such-offsite" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-missing-offsite-dir" "does not exist or is not a directory"
 
 cp -R "$O1" "$TMPROOT/verify-off-extra"
 printf 'extra offsite\n' > "$TMPROOT/verify-off-extra/$LABEL1/extra.bin"
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-extra"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-extra" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-extra-file" "unaccounted file"
 
 cp -R "$O1" "$TMPROOT/verify-off-corrupt"
 chmod 600 "$TMPROOT/verify-off-corrupt/$LABEL1/basebackup.tar.enc"
 printf 'C' | dd of="$TMPROOT/verify-off-corrupt/$LABEL1/basebackup.tar.enc" bs=1 seek=16 conv=notrunc 2>/dev/null
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-corrupt"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-corrupt" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-corrupt-object" "offsite ciphertext sha256 mismatch"
 
 cp -R "$O1" "$TMPROOT/verify-off-missing-man"
 rm -f "$TMPROOT/verify-off-missing-man/$LABEL1/basebackup-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-missing-man"
+run_cmd bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$TMPROOT/verify-off-missing-man" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-missing-manifest" "manifest does not exist"
 
 cp -R "$O1" "$TMPROOT/verify-off-extra-label"
 mkdir -p "$TMPROOT/verify-off-extra-label/extra-label"
-run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$TMPROOT/verify-off-extra-label"
+run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$TMPROOT/verify-off-extra-label" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-extra-label" "not present in local backup directory"
 
 cp -R "$O1" "$TMPROOT/verify-off-missing-label"
 rm -rf "$TMPROOT/verify-off-missing-label/$LABEL1"
-run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$TMPROOT/verify-off-missing-label"
+run_cmd bash "$BB" verify --backup-dir "$B1" --offsite-dir "$TMPROOT/verify-off-missing-label" --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-offsite-missing-label" "offsite label directory does not exist"
 
 # Immutable negative variants.
 cp -R "$O2" "$TMPROOT/verify-imm-bad-header"
-sed '1s/pgrust-basebackup-immutable-manifest-v1/bogus/' "$IMM2" > "$TMPROOT/verify-imm-bad-header/$LABEL2/immutable-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-bad-header" --offsite-immutable
+sed '1s/pgrust-basebackup-immutable-manifest-v2/bogus/' "$IMM2" > "$TMPROOT/verify-imm-bad-header/$LABEL2/immutable-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-bad-header" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-immutable-bad-header" "invalid immutable basebackup manifest header"
 
 cp -R "$O2" "$TMPROOT/verify-imm-bad-record"
 printf 'garbage\n' >> "$TMPROOT/verify-imm-bad-record/$LABEL2/immutable-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-bad-record" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-bad-record" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-immutable-bad-record" "invalid immutable basebackup manifest record"
 
 cp -R "$O2" "$TMPROOT/verify-imm-mismatch"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $4="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } { print }' \
     "$IMM2" > "$TMPROOT/verify-imm-mismatch/$LABEL2/immutable-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-mismatch" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-mismatch" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-immutable-record-mismatch" "immutable basebackup manifest record does not match"
+
+cp -R "$O2" "$TMPROOT/verify-imm-mac-mismatch"
+awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $10="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" } { print }' \
+    "$IMM2" > "$TMPROOT/verify-imm-mac-mismatch/$LABEL2/immutable-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-mac-mismatch" --offsite-immutable --passphrase-file "$PASS_FILE"
+expect_fail_substr "verify-immutable-mac-mismatch" "immutable basebackup manifest record does not match"
 
 cp -R "$O2" "$TMPROOT/verify-imm-writebits"
 awk -F '\t' 'BEGIN{OFS="\t"} !/^#/ { $8="0644" } { print }' "$IMM2" > "$TMPROOT/verify-imm-writebits/$LABEL2/immutable-manifest.tsv"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-writebits" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-writebits" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-immutable-record-write-bits" "has write bits"
 
 cp -R "$O2" "$TMPROOT/verify-imm-symlink-obj"
 chmod 600 "$TMPROOT/verify-imm-symlink-obj/$LABEL2/basebackup.tar.enc"
 mv "$TMPROOT/verify-imm-symlink-obj/$LABEL2/basebackup.tar.enc" "$TMPROOT/outside-imm-real.enc"
 ln -s "$TMPROOT/outside-imm-real.enc" "$TMPROOT/verify-imm-symlink-obj/$LABEL2/basebackup.tar.enc"
-run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-symlink-obj" --offsite-immutable
+run_cmd bash "$BB" verify --backup-dir "$B2" --label "$LABEL2" --offsite-dir "$TMPROOT/verify-imm-symlink-obj" --offsite-immutable --passphrase-file "$PASS_FILE"
 expect_fail_substr "verify-immutable-symlink-object" "is a symlink"
 
 # --- Tar traversal / symlink member fixtures rejected ----------------------

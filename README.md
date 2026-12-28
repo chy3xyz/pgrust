@@ -364,42 +364,51 @@ W210 adds encrypted WAL archive and verified immutable offsite delivery in
 §5.1.1): `push` streams completed WAL segments, timeline history, and
 PostgreSQL `.backup` history files through OpenSSL AES-256-CBC/PBKDF2
 (passphrase file only, no plaintext temp) into `<name>.enc` with an fsynced
-`wal-archive-manifest.tsv` (`pgrust-wal-archive-manifest-v1`, plaintext and
-ciphertext SHA-256/size, encryption/key metadata), idempotent re-push, and
+`wal-archive-manifest.tsv` (W226 `pgrust-wal-archive-manifest-v2`, plaintext
+and ciphertext SHA-256/size, encryption/key metadata, `mac_alg` +
+`ciphertext_mac` HMAC-SHA256 over authenticated record fields + ciphertext),
+idempotent re-push, and
 fail-closed conflict/symlink/traversal/partial-file refusal; `fetch` verifies
 hashes and atomically decrypts to the exact `restore_command` target with
 offsite fallback; `verify` is read-only fail-closed; `--offsite-dir
 --offsite-immutable` publishes verified 0444 objects plus an append-only
-`immutable-manifest.tsv` (optional `--offsite-chattr`, prune refused). 124
-offline cases pass in `scripts/ops/test_wal_archive_crypt.sh`; a disposable
+`immutable-manifest.tsv` v2 with MAC fields (optional `--offsite-chattr`, prune
+refused). Offline cases pass in `scripts/ops/test_wal_archive_crypt.sh`
+(W226: 146); a disposable
 `postgres:18 --network none` non-root arm64 live run validated real PG18.7
 `archive_command`/`restore_command`, 5 encrypted archive/offsite objects with
 mode-0444 offsite manifests, verify PASS, two time-target PITR restores
 (marker inclusion/exclusion, promoted timeline 2, checkpoint), and
 wrong-passphrase/corrupt/missing/offsite-writable fail-closed negatives
 (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w210-wal-archive-crypt/`).
-Limits: passphrase-only (no KMS/HSM hook, no AEAD, no automatic WAL-archive
-key rotation), local 0444/append-only manifests are not cloud WORM/remote
+Limits: passphrase-only (no KMS/HSM hook, no AEAD/GCM; W226 adds
+encrypt-then-MAC HMAC-SHA256 keyed from the same passphrase, no separate KMS/
+HSM MAC key or automatic WAL-archive key rotation), local 0444/append-only
+manifests are not cloud WORM/remote
 transport, and retention/transport/scheduled timer firing remain
 operator-managed/open.
 
 W214 adds encrypted basebackup + verified immutable offsite + end-to-end
 encrypted WAL PITR in `scripts/ops/basebackup_crypt.sh`
 (`backup`/`restore`/`verify`/`--verify-backup`, passphrase AES-256-CBC/PBKDF2,
-manifest `pgrust-basebackup-manifest-v1`, optional 0444 append-only
-`immutable-manifest.tsv`, stream-decrypting safe-tar restore with
+manifest `pgrust-basebackup-manifest-v2` with W226 `mac_alg` +
+`ciphertext_mac` encrypt-then-MAC HMAC-SHA256, optional 0444 append-only
+`immutable-manifest.tsv` v2, stream-decrypting safe-tar restore with
 `pg_verifybackup` before atomic publish; details in
-[backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.2): 243
-offline cases pass in `scripts/ops/test_basebackup_crypt.sh`, and a disposable
+[backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.2): 267
+offline cases pass in `scripts/ops/test_basebackup_crypt.sh` (W226 adds
+MAC/tamper/legacy-refusal cases), and a disposable
 native PG18.7 `postgres:18 --network none` arm64 live run validated encrypted
 24.66 MB basebackup + 0444 immutable offsite + no plaintext temp, verify PASS,
 two PITR restores using `wal_archive_crypt.sh` restore_command (local and
 immutable-offsite fallback, markers/timeline 2), and wrong-passphrase/corrupt/
 missing/tampered/writable-immutable negatives with targets absent
 (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w214-encrypted-basebackup/`).
-Limits: passphrase-only (no AEAD/MAC or KMS/HSM hook/key rotation), local
-0444/append-only is not cloud WORM/remote transport, tablespace symlink layouts
-rejected, globals not included, retention/scheduling operator-managed.
+Limits: passphrase-only (W226 adds encrypt-then-MAC HMAC-SHA256 over
+ciphertext + authenticated manifest fields keyed from the same passphrase; no
+AEAD/GCM, separate KMS/HSM MAC key, or key rotation), local 0444/append-only is
+not cloud WORM/remote transport, tablespace symlink layouts rejected, globals
+not included, retention/scheduling operator-managed.
 
 W219 validates the same encrypted WAL archive + encrypted basebackup + PITR
 flow on a **pgrust 0.4 source** (W199 arm64 artifact, disposable
@@ -442,6 +451,33 @@ unchanged), passphrase-only AES-256-CBC/PBKDF2 without AEAD/KMS/HSM/automatic
 key rotation, separate local 0444/append-only offsites are not cloud WORM or
 remote transport, reports/history local only, and the timer was statically
 verified but not installed/fired on a host.
+
+W226 adds encrypt-then-MAC HMAC-SHA256 authentication across encrypted backup
+paths via shared streaming helper `scripts/ops/hmac_sha256_file.pl` (Perl core
+`Digest::SHA`): `mac_key = HMAC-SHA256(passphrase-or-DEK,
+"pgrust-encrypt-then-mac-v1")`, tag over canonical authenticated metadata +
+ciphertext bytes (`mac_alg=hmac-sha256`, `ciphertext_mac=<64 hex>`; constant-time
+verification). Logical `.meta`, `pgrust-immutable-offsite-manifest-v2`, WAL
+`pgrust-wal-archive-manifest-v2`/`-immutable-manifest-v2`, and basebackup
+`pgrust-basebackup-manifest-v2`/`-immutable-manifest-v2` carry the MAC;
+restore/fetch/verify/offsite/cadence/rekey paths recompute it and refuse
+missing/tampered MAC or legacy v1/unauthenticated artifacts fail-closed;
+`pitr_encrypted_cadence.sh` reports `encryption.mac_alg=hmac-sha256`,
+`authenticated=true` and JSONL `mac`; passphrase/key stays in file/private temp
+only, never argv/logs/meta/report. Offline suites: 45 encryption + 73
+immutable/KMS + 146 WAL + 267 basebackup + 209 PITR cadence + 50 backup cadence
+all PASS. Disposable `postgres:18 --network none` arm64 live (PG18.7, OpenSSL
+3.5.10, Perl 5.40.1): encrypted logical backup/restore + immutable verify,
+encrypted WAL push/fetch/verify, encrypted basebackup verify/restore, encrypted
+PITR T1 (`before_backup,before_target`, timeline 2), cadence verify-only PASS +
+tampered-MAC FAIL, 24 fail-closed tamper/wrong-passphrase negatives with no
+targets left, secret sweep PASS (evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w226-authenticated-encryption/`).
+Limits: still AES-256-CBC/PBKDF2 (no AEAD/GCM), MAC key derived from same
+passphrase/DEK (no separate KMS/HSM MAC key or automatic rotation), local 0444
+immutable offsite is not cloud WORM/remote transport, globals/tablespace/gaps
+from W203/W210/W214 unchanged; pre-W226 encrypted artifacts fail closed and
+must be re-created.
 
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace

@@ -490,21 +490,21 @@ make_fixture() {
     rm -rf "$root"
     mkdir -p "$root/backup/$LABEL" "$root/wal"
     {
-        printf '# format=pgrust-basebackup-manifest-v1\n'
-        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\n'
-        printf '%s\t%s\tbasebackup.tar.enc\t%s\t1234\t%s\t%s\t1234\topenssl-aes-256-cbc\tnone\tverified\n' \
-            "$bts" "$LABEL" "$H64A" "$H64B" "$H64C"
+        printf '# format=pgrust-basebackup-manifest-v2\n'
+        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
+        printf '%s\t%s\tbasebackup.tar.enc\t%s\t1234\t%s\t%s\t1234\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\n' \
+            "$bts" "$LABEL" "$H64A" "$H64B" "$H64C" "$H64C"
     } > "$root/backup/$LABEL/basebackup-manifest.tsv"
     printf 'ciphertext-placeholder\n' > "$root/backup/$LABEL/basebackup.tar.enc"
     {
-        printf '# format=pgrust-wal-archive-manifest-v1\n'
-        printf '# received_at_utc\tfilename\tstored_name\tplaintext_sha256\tplaintext_bytes\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\n'
-        printf '%s\t000000010000000000000001\t000000010000000000000001.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\n' \
-            "$wts" "$H64A" "$H64B"
-        printf '%s\t000000010000000000000002\t000000010000000000000002.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\n' \
-            "$wts" "$H64A" "$H64B"
-        printf '%s\t000000010000000000000001.00000028.backup\t000000010000000000000001.00000028.backup.enc\t%s\t256\t%s\t256\topenssl-aes-256-cbc\tnone\tverified\n' \
-            "$wts" "$H64A" "$H64B"
+        printf '# format=pgrust-wal-archive-manifest-v2\n'
+        printf '# received_at_utc\tfilename\tstored_name\tplaintext_sha256\tplaintext_bytes\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
+        printf '%s\t000000010000000000000001\t000000010000000000000001.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C"
+        printf '%s\t000000010000000000000002\t000000010000000000000002.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C"
+        printf '%s\t000000010000000000000001.00000028.backup\t000000010000000000000001.00000028.backup.enc\t%s\t256\t%s\t256\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C"
     } > "$root/wal/wal-archive-manifest.tsv"
     printf 'wal-ciphertext-placeholder\n' > "$root/wal/000000010000000000000001.enc"
 }
@@ -677,11 +677,11 @@ if grep -Eq '^(basebackup_crypt restore|basebackup_crypt verify.*--label.*|wal_a
         fail "check-verify-only-no-restore" "unexpected restore/server invocation" "$(cat "$STUB_ARGV_LOG")"
     fi
 fi
-if ! grep -Fq "basebackup_crypt verify --backup-dir $BACKUP_DIR --label $LABEL --offsite-dir $OFFSITE_DIR --offsite-immutable" "$STUB_ARGV_LOG"; then
+if ! grep -Fq "basebackup_crypt verify --backup-dir $BACKUP_DIR --label $LABEL --passphrase-file $PASS_FILE --offsite-dir $OFFSITE_DIR --offsite-immutable" "$STUB_ARGV_LOG"; then
     fail "check-verify-only-verify-args" "expected basebackup verify offsite args" "$(cat "$STUB_ARGV_LOG")"
 fi
 pass "check-verify-only-verify-args"
-if ! grep -Fq "wal_archive_crypt verify --archive-dir $WAL_DIR --offsite-dir $WAL_OFFSITE_DIR --offsite-immutable" "$STUB_ARGV_LOG"; then
+if ! grep -Fq "wal_archive_crypt verify --archive-dir $WAL_DIR --passphrase-file $PASS_FILE --offsite-dir $WAL_OFFSITE_DIR --offsite-immutable" "$STUB_ARGV_LOG"; then
     fail "check-verify-only-wal-args" "expected WAL verify offsite args" "$(cat "$STUB_ARGV_LOG")"
 fi
 pass "check-verify-only-wal-args"
@@ -717,7 +717,7 @@ run_cadence --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_
 expect_ok "verify-only-ok"
 expect_substr "verify-only-output" "PITR_ENCRYPTED_CADENCE_OK status=PASS mode=verify-only"
 json_check "verify-only-report-core" "$OUT1/report.json" 'd["schema"] == "pgrust-encrypted-pitr-cadence-report-v1" and d["status"] == "PASS" and d["exit_code"] == 0 and d["mode"] == "verify-only" and d["verify_only"] is True and d["dry_run"] is False'
-json_check "verify-only-report-scope" "$OUT1/report.json" 'd["experimental"] is False and d["production_supported"] is True and d["encryption"]["scheme"] == "openssl-aes-256-cbc" and d["encryption"]["aead"] is False and d["encryption"]["kms"] is False and d["offsite"]["configured"] is True and d["offsite"]["basebackup_dir"] == "'"$OFFSITE_DIR"'" and d["offsite"]["wal_dir"] == "'"$WAL_OFFSITE_DIR"'" and d["offsite"]["immutable"] is True and d["offsite"]["local_only"] is True and d["offsite"]["worm"] is False'
+json_check "verify-only-report-scope" "$OUT1/report.json" 'd["experimental"] is False and d["production_supported"] is True and d["encryption"]["scheme"] == "openssl-aes-256-cbc" and d["encryption"]["aead"] is False and d["encryption"]["mac_alg"] == "hmac-sha256" and d["encryption"]["authenticated"] is True and d["encryption"]["kms"] is False and d["offsite"]["configured"] is True and d["offsite"]["basebackup_dir"] == "'"$OFFSITE_DIR"'" and d["offsite"]["wal_dir"] == "'"$WAL_OFFSITE_DIR"'" and d["offsite"]["immutable"] is True and d["offsite"]["local_only"] is True and d["offsite"]["worm"] is False'
 json_check "verify-only-report-basebackup" "$OUT1/report.json" 'd["basebackup"]["label"] == "w222-test-001" and d["basebackup"]["verified"] is True and d["basebackup"]["age_seconds"] == 60 and d["basebackup"]["max_age_seconds"] == 86400 and d["basebackup"]["age_ok"] is True and d["basebackup"]["stale"] is False and d["basebackup"]["recorded_at_utc"] == "'"$TS_BASE"'"'
 json_check "verify-only-report-wal" "$OUT1/report.json" 'd["wal_archive"]["verified"] is True and d["wal_archive"]["entry_count"] == 3 and d["wal_archive"]["segment_count"] == 2 and d["wal_archive"]["newest_entry"] == "000000010000000000000001" and d["wal_archive"]["rpo_seconds"] == 30 and d["wal_archive"]["max_rpo_seconds"] == 86400 and d["wal_archive"]["rpo_ok"] is True'
 json_check "verify-only-report-drill" "$OUT1/report.json" 'd["drill"]["requested"] is False and d["drill"]["performed"] is False and d["drill"]["skipped_reason"] == "verify-only" and d["drill"]["verified"] is False'
@@ -857,8 +857,8 @@ json_check "env-config-report" "$OUT_ENV/report.json" 'd["status"] == "PASS" and
 clear_state
 FIX_PGRC="$TMPROOT/fixtures/pgrc"
 make_fixture "$FIX_PGRC" "$TS_BASE" "$TS_WAL"
-printf '%s\t000000010000000000000001.00802690.pgrc\t000000010000000000000001.00802690.pgrc.enc\t%s\t512\t%s\t512\topenssl-aes-256-cbc\tnone\tverified\n' \
-    "$TS_WAL" "$H64A" "$H64B" >> "$FIX_PGRC/wal/wal-archive-manifest.tsv"
+printf '%s\t000000010000000000000001.00802690.pgrc\t000000010000000000000001.00802690.pgrc.enc\t%s\t512\t%s\t512\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\n' \
+    "$TS_WAL" "$H64A" "$H64B" "$H64C" >> "$FIX_PGRC/wal/wal-archive-manifest.tsv"
 OUT_PGRC="$TMPROOT/out/pgrc-compat"
 run_cadence --backup-dir "$FIX_PGRC/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRC/wal" --passphrase-file "$PASS_FILE" --verify-only --report-json "$OUT_PGRC/report.json"
 expect_ok "pgrc-verify-only-ok"
