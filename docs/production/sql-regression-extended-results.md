@@ -1,7 +1,7 @@
-# Extended upstream SQL regression results (W212, non-gating)
+# Extended upstream SQL regression results (W212 + W216 batch2, non-gating)
 
-Status: W212 deliverable (2026-12-28), branch
-`swarm/w212-sql-extended-coverage`, base `c901d87029`. This adds a
+Status: W212 deliverable (2026-12-28), updated by W216 batch2 (2026-12-28)
+on branch `swarm/w216-sql-extended-batch2`, base `f19ce1726f`. This adds a
 deterministic, bounded **non-gating extended coverage lane** beyond the
 112-test SQL regression policy baseline in
 [`regression-divergence-policy.md`](regression-divergence-policy.md). The
@@ -29,6 +29,125 @@ SHA-256 `6b2e733292bae326b44cb0945c10b80515d678fad0be73826d9edacf5cdfa5d5`;
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w212-sql-extended/reports/extended-sql-report.md`
 SHA-256 `864896a9bff9119c7bf9eb4910dce41e4115611b1d4845d8baa57c12a7c5c7a1`.
 
+## W216 batch2 update (2026-12-28): second curated batch and profiles
+
+W216 extends the same lane with a second curated selection of **32 additional
+upstream 18.6 tests** in 5 new batches, all disjoint from the 112-test policy
+baseline and from W212's 35 tests. The lane now has explicit profiles:
+`--profile all` (default: batch1 + batch2), `--profile batch1` (W212 35 tests),
+and `--profile batch2` (W216 32 tests); `--plan`/`--check`/`--dry-run`/live and
+report JSON/Markdown expose the profile. Combined selection is 67 extended
+tests + 12 baseline prerequisite runs (79 requested; bounds raised to 15..80
+extended / 80 total requested, per-batch max 20). A baseline prerequisite may
+be reused by different batches because each batch gets a fresh cluster, while
+duplicate prerequisites within one batch remain rejected. Offline
+`scripts/regress/test_extended_sql_regression.sh` is **130 passed, 0 failed**
+(was 88; includes profile plans/checks/dry-run/live filtering, duplicate
+prerequisite negative, and updated counts).
+
+**Live result (profile all, Linux aarch64, same W199/W168 `main_main/full`
+artifact): 10 batches, 67 extended + 12 baseline prerequisite runs = 79
+requested → extended 53 PASS / 14 FAIL / 0 SKIP, prerequisite 9 PASS / 3 FAIL
+/ 0 SKIP = total 62 PASS / 17 FAIL / 0 SKIP; harness OK, 0 timeouts, 0 missing
+TAP results, 0 internal errors, 0 skipped.** W216 batch2 alone: extended 24
+PASS / 8 FAIL, prerequisite 9 PASS / 2 FAIL, total 33 PASS / 10 FAIL (43
+requested).
+
+| Batch | Profile | Timeout | Baseline prerequisites | Extended tests (all outside 112 baseline) |
+|---|---|---:|---|---|
+| `dml` | W216 | 300s | none | `insert_conflict returning merge fast_default rowtypes` |
+| `query_rules` | W216 | 300s | none | `rules rangefuncs plancache functional_deps polymorphism` |
+| `partition` | W216 | 420s | none | `hash_part partition_info partition_aggregate partition_join partition_prune indexing` |
+| `planner` | W216 | 300s | none | `explain memoize tuplesort join_hash` |
+| `catalog_xml` | W216 | 420s | `create_index line lseg box path polygon circle geometry hash_index create_index_spgist brin` (all baseline) | `stats_ext stats alter_operator amutils cluster collate object_address oidjoins reindex_catalog xml xmlmap sanity_check` |
+
+Prerequisites are grouped to reproduce upstream schedule state: the
+`catalog_xml` batch runs type fixture tests before `geometry`/`line`/etc. so
+`geometry` and `amutils` see `box_tbl`/`circle_tbl`/`gcircleind`/
+`hash_i4_index`/`sp_*_ind`/`botharrayidx`/`brinidx`/`onek_hundred`, and runs
+`stats_ext` before `stats` (the former defines `check_estimated_rows()`
+consumed by `stats`; both extended tests pass). `sanity_check` runs last in
+`catalog_xml`; `xml`/`xmlmap` and `cluster`/`collate`/`object_address`/
+`oidjoins`/`reindex_catalog` pass.
+
+| Batch | Extended | Prereq | Requested | PASS | FAIL | SKIP | Harness |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `ddl` | 8 | 0 | 8 | 7 | 1 | 0 | ok |
+| `query` | 12 | 0 | 12 | 10 | 2 | 0 | ok |
+| `planner_json` | 7 | 0 | 7 | 4 | 3 | 0 | ok |
+| `brin` | 2 | 1 | 3 | 2 | 1 | 0 | ok |
+| `catalog` | 6 | 0 | 6 | 6 | 0 | 0 | ok |
+| `dml` | 5 | 0 | 5 | 3 | 2 | 0 | ok |
+| `query_rules` | 5 | 0 | 5 | 5 | 0 | 0 | ok |
+| `partition` | 6 | 0 | 6 | 3 | 3 | 0 | ok |
+| `planner` | 4 | 0 | 4 | 1 | 3 | 0 | ok |
+| `catalog_xml` | 12 | 11 | 23 | 21 | 2 | 0 | ok |
+| **Total** | **67** | **12** | **79** | **62** | **17** | **0** | **ok** |
+
+Evidence (outside repo):
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w216-sql-extended-batch2/` —
+`README.md`, same `env/`/`logs/`/`reports/`/`sql/<batch>/` layout as W212,
+186 hashed files in report JSON. Preserved report hashes:
+`reports/extended-sql-report.json` SHA-256
+`c42840b7e6c63893f3e2b501c0e658f9a534fc56f0eabd3486378a7e6850a517`;
+`reports/extended-sql-report.md` SHA-256
+`5edff17d0ee060bfedd121fbda19ceb5cb3e9c624d22711a2563bb6ddad50ab9`.
+Same W199/W168 artifact and artifact/share hashes as W212, same digest-pinned
+`postgres:18` image, Debian 13 aarch64 and `postgresql-server-dev-18=18.7-1`
++ pinned `libpq5/libpq-dev=18.7-1` container packages (`env/container-env.txt`).
+Exact command (also in `env/commands.txt`):
+
+```bash
+cd /Users/nx3/ws_outrepo/pgrust-wt/w216-sql-extended-batch2
+bash scripts/regress/run-extended-sql-regression.sh --check
+DOCKER=docker bash scripts/regress/run-extended-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art \
+  --artifacts-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w216-sql-extended-batch2 \
+  --postgres-image postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579 \
+  --pgdg-libpq-pin 18.7-1.pgdg13+5 --profile all --timeout 1800
+```
+
+### W216 failure triage
+
+No new value bug, internal error, new `+ERROR:` line, timeout, unsupported
+feature, or C-extension requirement was found in the 8 new batch2 extended
+failures; no Rust fix was applied and no allowlist/register/SQL/expected file
+was touched. The 24 passing batch2 extended tests include `insert_conflict`,
+`returning`, `fast_default`, `rules`, `rangefuncs`, `plancache`,
+`functional_deps`, `polymorphism`, `hash_part`, `partition_info`, `indexing`,
+`tuplesort`, `stats_ext`, `stats`, `alter_operator`, `amutils`, `cluster`,
+`collate`, `object_address`, `oidjoins`, `reindex_catalog`, `xml`, `xmlmap`,
+`sanity_check`.
+
+| Failing test | Diff observation | Category | Disposition |
+|---|---|---|---|
+| `merge` | 6 hunks: MERGE trigger/NOTICE and RETURNING row order differs (no ORDER BY); EXPLAIN ANALYZE shows `actual: not counted`, omits Sort Method/Memory; query rows match | Unordered/nondeterministic fixture output + EXPLAIN ANALYZE instrumentation/format shape | Corpus fixture/explain follow-up; no value fix |
+| `rowtypes` | 8 hunks: EXPLAIN index-only/bitmap vs seq-scan+sort; three `row_to_json` two-row outputs swap order without ORDER BY; values/rows match as multiset | Result-neutral plan-shape + unordered fixture output | Planner-parity/corpus follow-up |
+| `partition_aggregate` | 19 EXPLAIN-only hunks: Finalize/Partial HashAggregate, Merge Append, parallel Aggregate/Gather vs Append/Sort/serial; result rows match | Result-neutral plan-shape + ratified parallel/Gather carve (§12) | Planner/parallel-parity follow-up |
+| `partition_join` | 2 EXPLAIN-only hunks: Merge Append/Group vs Append/Sort, missing parallel Gather; query result rows match | Result-neutral plan-shape + parallel/Gather carve | Planner/parallel-parity follow-up |
+| `partition_prune` | 11 EXPLAIN-only hunks: Memoize/parallel Append/Gather and plan shape (including expected errors unchanged); no new errors | Result-neutral plan-shape + parallel/Gather carve | Planner/parallel-parity follow-up |
+| `explain` | 4 EXPLAIN hunks: generic_plan index vs seq scan, JSON plan fields/Parallel Aware/Gather Merge, Window storage fields vs pgrust `Gravity:` diagnostics; no new errors | EXPLAIN format/plan-shape (result-neutral) | EXPLAIN/planner-parity follow-up |
+| `memoize` | 14 plan-shape hunks: Nested Loop/Memoize + Index Only Scan expected vs Merge Join/Seq Scan, aggregate shapes; results match | Result-neutral plan-shape | Planner-parity follow-up |
+| `join_hash` | 19 hunks: parallel/Gather/Parallel Hash plan shape plus executor hash-batching stats differ (`original|final` 1|8 vs expected 1|2/1|4; final multibatch false vs true); count query results match (20000) | Plan-shape + parallel/Gather carve + executor hash-batching statistic difference (no user-visible value mismatch) | Planner/hash-join-batching follow-up; not a query value bug |
+
+Known accepted baseline prerequisite failures remain visible and unchanged:
+`create_index` (tie-order; `brin` and `catalog_xml`) and `geometry`
+(tie-order 2 hunks; `catalog_xml`). They still created `tenk1_unique1` and the
+geometry fixture objects, so all enabled extended tests ran; these are not new
+divergences and are already covered by the 112-test accepted policy/register.
+
+Remaining unselected upstream SQL corpus after W216: **39 of 233** tests
+(112 baseline + 67 extended + 15 harness-excluded C/test_setup = 194; 39
+unselected): `alter_table`, ICU/Linux/Windows collation (`collate.icu.utf8`,
+`collate.linux.utf8`, `collate.windows.win1252`), `compression`, heavy COPY/
+INSERT (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`, `insert`),
+`event_trigger`, `event_trigger_login`, `foreign_key`, `largeobject`,
+`maintain_every`, `matview`, `numa`, `numeric_big`, `opr_sanity`, `plpgsql`,
+`privileges`, `psql`, `psql_crosstab`, `psql_pipeline`, `publication`,
+`rowsecurity`, `select_parallel`, `select_views`, `stats_import`,
+`subscription`, `tablespace`, `temp`, `tsdicts`, `tsearch`, `vacuum_parallel`,
+`window`, `with`, `write_parallel`.
+
 ## Lane deliverables
 
 - `scripts/regress/run-extended-sql-regression.sh` — deterministic curated
@@ -45,7 +164,8 @@ SHA-256 `864896a9bff9119c7bf9eb4910dce41e4115611b1d4845d8baa57c12a7c5c7a1`.
   default (exit 0, `completed-with-failures`), or exit 1 with `--strict`.
 - `scripts/regress/test_extended_sql_regression.sh` — offline test suite (no
   Docker daemon/server/network; fake `DOCKER` stub writes synthetic raw batch
-  artifacts): **88 passed, 0 failed**. Covers help/usage refusals (unknown
+  artifacts): **130 passed, 0 failed** (W216 update; was 88). Covers profiles
+  (`all`/`batch1`/`batch2`), help/usage refusals (unknown
   option, conflicting modes, bad timeout/platform/unpinned image/artifacts
   inside repo), `--plan`/`--check` no-Docker/no-apt and determinism, 112-name
   baseline parse/overlap/exclusion/prerequisite/bound checks, unknown-test and
@@ -60,8 +180,9 @@ The extended tests are 35 upstream SQL tests **disjoint from the 112-test
 baseline** (the script parses the baseline from
 `scripts/ci/linux-full-regress.sh` and `--check` asserts 112 unique names, no
 extended overlap, prerequisites only from the baseline, no `test_setup` or C
-`regress.so` exclusions). Selection is bounded to 15-40 extended tests and
-chosen from upstream `parallel_schedule`/SQL contents for bounded runtime,
+`regress.so` exclusions). W212 bounded its selection to 15-40 extended tests
+(W216 raises the combined profile bound to 15-80) and chose them from upstream
+`parallel_schedule`/SQL contents for bounded runtime,
 no C-extension requirement, and coverage gaps not represented in the baseline:
 DDL/constraints/sequences/generated columns, TID/bitmap/combocid/advisory-lock/
 prepare/LIMIT/SRF-executor paths, SQL/JSON constructors/query functions/
@@ -169,13 +290,15 @@ baseline remains 99 PASS / 13 FAIL / 0 unexpected (W175/W208), and the
   ties) produce legal plan-dependent differences; future extended-lane
   semantic normalization could track these separately instead of raw byte
   comparison, but must not edit upstream SQL/expected files.
-- **Coverage gap:** 233 upstream `sql/*.sql` files total; after 112 baseline +
-  35 extended + 15 harness-excluded (`test_setup` + 14 C `regress.so` tests),
-  71 remain unselected (heavy data-load/copy/insert/plpgsql/window/with/
-  alter_table/privileges/foreign_key, extension/contrib/tablespace/largeobject/
-  event_trigger/publication/subscription, ICU/Windows collation, partition/
-  partition_prune/indexing/stats/tuplesort/memoize/explain/expression-heavy
-  planner suites, etc.). This lane is intentionally bounded, not full-corpus.
+- **Coverage gap:** 233 upstream `sql/*.sql` files total; at W212, after 112
+  baseline + 35 extended + 15 harness-excluded (`test_setup` + 14 C
+  `regress.so` tests), 71 remained unselected. W216 batch2 adds 32 more
+  extended tests, leaving **39 unselected** (see W216 section for the list and
+  categories: heavy load/COPY/INSERT/plpgsql/privileges/rowsecurity/window/
+  with/alter_table/foreign_key, largeobject/tablespace/event_trigger/
+  publication/subscription, ICU/Linux/Windows collation, psql/temp/tsearch/
+  stats_import/maintain_every/matview/numa/opr_sanity, parallel/planner suites).
+  This lane is intentionally bounded, not full-corpus.
 - **Automation:** the extended lane is not wired into `verify-all.sh` or
   workflows (out of W212 scope; 112-test policy gate unchanged). Hosted
   Actions remain disabled on the fork; this evidence is local arm64 Docker

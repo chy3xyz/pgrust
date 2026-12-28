@@ -341,6 +341,26 @@ failures are result-neutral plan-shape/parallel carve (`generated_virtual`,
 [`sql-regression-extended-results.md`](sql-regression-extended-results.md).
 The 112-test baseline remains **99 PASS / 13 FAIL / 0 unexpected** (W175/W208).
 
+### W216 extended batch2 addendum (112 policy baseline unchanged)
+
+W216 adds a second curated non-gating selection to
+`scripts/regress/run-extended-sql-regression.sh` (profiles `all`/`batch1`/
+`batch2`): 5 batches / 32 additional upstream 18.6 tests disjoint from the
+112-test baseline and W212's 35 (67 extended total; 12 baseline prerequisite
+runs with `create_index` reused across fresh-cluster batches, 79 requested;
+offline tests 130 passing). Live arm64 Docker profile all: extended 53 PASS /
+14 FAIL (W212 29/6 + W216 24/8), prerequisite 9 PASS / 3 FAIL (accepted
+baseline `create_index` x2 and `geometry` tie-order), total 62 PASS / 17 FAIL.
+New batch2 failures are result-neutral plan/EXPLAIN shape
+(`partition_aggregate`, `partition_join`, `partition_prune`, `explain`,
+`memoize`, `rowtypes`), parallel/Gather carve + hash-batching statistic
+difference with matching query results (`join_hash`), or unspecified-order
+MERGE/rowtypes output + EXPLAIN ANALYZE instrumentation (`merge`); no new
+value/error/unsupported failure, and no allowlist, register, expected-output,
+or test-SQL change. See
+[`sql-regression-extended-results.md`](sql-regression-extended-results.md) for
+selection/triage; 39 of 233 upstream SQL tests remain unselected.
+
 ## Non-goals and open items
 
 - No expected-output edits, test exclusions, or fabricated EXPLAIN/Gather/

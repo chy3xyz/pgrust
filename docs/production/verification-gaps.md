@@ -3551,6 +3551,50 @@ GitHub Actions (currently disabled, HTTP 422); container digest/SBOM is not
 auto-attached to the draft release/MANIFEST, no combined multi-arch index,
 and AGPL/source-offer + base-image policy reviews remain open.
 
+## W216 update (2026-12-28): extended SQL batch2 + profiles (non-gating)
+
+- Extended `scripts/regress/run-extended-sql-regression.sh` with
+  `--profile {all,batch1,batch2}` (default all), a second curated 5-batch /
+  **32-test** selection disjoint from the 112-test baseline and W212's 35
+  (67 extended total), bounded 15..80 extended / 80 requested (79 requested:
+  67 extended + 12 baseline prerequisite runs; `create_index` reused across
+  fresh-cluster `brin`/`catalog_xml` batches, duplicate within batch rejected).
+  `catalog_xml` prerequisite chain
+  (`create_index line lseg box path polygon circle geometry hash_index
+  create_index_spgist brin`) provides full fixtures for `geometry`/`amutils`
+  and runs `stats_ext` before `stats` (both pass).
+- Offline `scripts/regress/test_extended_sql_regression.sh` **130 passed,
+  0 failed** (was 88; profiles plan/check/dry-run/live filtering, duplicate
+  prerequisite negative, updated counts); `bash -n`/shellcheck clean.
+- Live Linux aarch64 disposable `postgres:18` (same digest, Debian 13,
+  `postgresql-server-dev-18=18.7-1.pgdg13+5`, pinned libpq 18.7; same
+  W199/W168 `main_main/full` artifact, hashes recorded) profile all: harness
+  OK, 0 timeouts/missing TAP/skips; extended **53 PASS / 14 FAIL / 0 SKIP**
+  (W212 29/6 + W216 batch2 24/8), prerequisites **9 PASS / 3 FAIL** (known
+  baseline tie-order `create_index` x2 + `geometry`), total **62 PASS / 17
+  FAIL / 0 SKIP**. New batch2 failures: `merge` (unordered trigger/RETURNING +
+  EXPLAIN instrumentation), `rowtypes` (plan-shape + unordered two-row output),
+  `partition_aggregate`/`partition_join`/`partition_prune` (EXPLAIN/parallel
+  plan shape), `explain` (EXPLAIN format/shape), `memoize` (plan shape),
+  `join_hash` (plan/parallel + hash-batching stats; query results match); no
+  new value/error/unsupported bug, no fix/allowlist/register/SQL/expected
+  changes. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w216-sql-extended-batch2/`
+  (`README.md`, `env/`, `logs/`, `reports/extended-sql-report.{json,md}`,
+  `sql/<batch>/`, 186 hashed files); report JSON SHA-256
+  `c42840b7e6c63893f3e2b501c0e658f9a534fc56f0eabd3486378a7e6850a517`.
+  Docs updated (`sql-regression-extended-results.md`, GOALS/README/this doc/
+  `regression-divergence-policy.md`).
+- Remaining gaps: 39 of 233 upstream SQL tests unselected (heavy COPY/INSERT/
+  plpgsql/privileges/rowsecurity/window/with/alter_table/foreign_key,
+  largeobject/tablespace/event_trigger/publication/subscription, ICU/Linux/
+  Windows collation, psql/tsearch/stats_import/parallel/planner suites,
+  etc.); extended lane remains non-gating and not wired into
+  `verify-all.sh`/workflows; planner/parallel parity + EXPLAIN/hash-batching
+  instrumentation follow-ups; local arm64 Docker only (no x86_64 live run or
+  hosted Actions); `verify-all.sh` W212 comment still mentions 88 offline
+  cases (not edited per W216 scope).
+
 ## W212 update (2026-12-28): extended SQL regression coverage lane (non-gating)
 
 - Added `scripts/regress/run-extended-sql-regression.sh` with `--help`,

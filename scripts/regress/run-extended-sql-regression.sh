@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016,SC2329
 # run-extended-sql-regression.sh — deterministic, non-gating extended upstream
-# SQL regression coverage lane (W212).
+# SQL regression coverage lane (W212 + W216 batch2).
 #
 # Purpose:
 #   Run a curated set of additional upstream PostgreSQL 18.6 SQL regression
@@ -11,10 +11,13 @@
 #   This lane is evidence/coverage only and never edits SQL or expected files.
 #
 # Design:
-#   - Selection is a deterministic, bounded (15-40 extended tests) plan of
-#     batches. Each batch lists extended tests plus optional prerequisite
-#     tests from the 112-test baseline (for server state such as create_index)
-#     and runs them in order in a fresh disposable pgrust cluster.
+#   - Selection is a deterministic, bounded (15-80 extended tests) plan of
+#     batches across profiles: `batch1` (W212, 35 tests), `batch2` (W216, 32
+#     tests), or the default `all` (both, 67 tests). Each batch lists extended
+#     tests plus optional prerequisite tests from the 112-test baseline (for
+#     server state such as create_index) and runs them in order in a fresh
+#     disposable pgrust cluster. A baseline prerequisite may be reused by
+#     multiple batches because each batch gets its own fresh cluster.
 #   - Live mode runs the existing scripts/regress/run-sql-regression.sh inside
 #     a disposable, digest-pinned postgres:18 container (no host installs).
 #     Only containers created by this script are removed on exit; no broad
@@ -53,6 +56,7 @@ ARTIFACTS_DIR_OPT=""
 PLATFORM=""
 CONTAINER_TIMEOUT=1800
 ONLY_BATCH=""
+PROFILE="all"
 STRICT=0
 MODE="live"
 
@@ -60,28 +64,57 @@ HOST_UID=$(id -u)
 HOST_GID=$(id -g)
 
 # ---------------------------------------------------------------------------
-# Curated extended selection (W212). Do not add these to the 112 policy lane.
-# Fields: batch|timeout_seconds|baseline_prerequisites|extended_tests
+# Curated extended selection (W212 batch1 + W216 batch2). Do not add these to
+# the 112 policy lane. Fields: batch|timeout_seconds|baseline_prerequisites|extended_tests
 # Prerequisite tests must come from the 112-test baseline and are counted
-# separately; extended tests must be disjoint from the 112-test baseline.
+# separately (per batch run; the same baseline prerequisite may be reused by
+# different batches because each batch gets a fresh cluster). Extended tests
+# must be disjoint from the 112-test baseline and from each other; the 112
+# policy baseline itself is unchanged.
 # ---------------------------------------------------------------------------
 extended_batches_spec() {
     cat <<'EOF'
+# W212 batch1
 ddl|300||sequence identity create_table_like generated_stored generated_virtual truncate domain without_overlaps
 query|300||limit prepare incremental_sort tid tidscan tidrangescan bitmapops combocid async advisory_lock predicate portals_p2
 planner_json|300||sqljson sqljson_queryfuncs sqljson_jsontable jsonb_jsonpath groupingsets equivclass tsrf
 brin|420|create_index|brin_bloom brin_multi
 catalog|300||collate.utf8 create_role password security_label guc reloptions
+# W216 batch2
+dml|300||insert_conflict returning merge fast_default rowtypes
+query_rules|300||rules rangefuncs plancache functional_deps polymorphism
+partition|420||hash_part partition_info partition_aggregate partition_join partition_prune indexing
+planner|300||explain memoize tuplesort join_hash
+catalog_xml|420|create_index,line,lseg,box,path,polygon,circle,geometry,hash_index,create_index_spgist,brin|stats_ext stats alter_operator amutils cluster collate object_address oidjoins reindex_catalog xml xmlmap sanity_check
 EOF
+}
+
+batch_in_profile() {
+    local bname="$1" profile="$2"
+    case "$profile" in
+        all) return 0 ;;
+        batch1)
+            case "$bname" in
+                ddl|query|planner_json|brin|catalog) return 0 ;;
+            esac
+            ;;
+        batch2)
+            case "$bname" in
+                dml|query_rules|partition|planner|catalog_xml) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
 }
 
 usage() {
     cat <<'EOF'
 Usage: run-extended-sql-regression.sh [options]
 
-Run the W212 curated extended upstream SQL regression coverage lane (35
-additional upstream 18.6 tests outside the 112-test policy baseline) using
-the existing scripts/regress/run-sql-regression.sh harness.
+Run the curated extended upstream SQL regression coverage lane (W212 batch1
+35 tests + W216 batch2 32 tests = 67 additional upstream 18.6 tests outside
+the 112-test policy baseline) using the existing
+scripts/regress/run-sql-regression.sh harness.
 
 Modes:
   --plan                  Validate the curated selection and print the
@@ -116,6 +149,9 @@ Live options:
   --timeout SECONDS       Overall container watchdog timeout (default: 1800).
                           Per-batch pg_regress timeouts are fixed by the plan.
   --only-batch NAME       Run only one named planned batch (live/dry-run).
+  --profile NAME          Curated selection profile: all (default: batch1 +
+                          batch2, 67 extended tests), batch1 (W212, 35 tests),
+                          or batch2 (W216, 32 tests).
   --strict                Exit 1 when any extended/prerequisite test fails
                           (default: non-gating; test failures are reported but
                           only harness errors/timeouts fail closed).
@@ -258,6 +294,11 @@ while [ "$#" -gt 0 ]; do
             ONLY_BATCH="$2"
             shift 2
             ;;
+        --profile)
+            need_value "$1" "$#"
+            PROFILE="$2"
+            shift 2
+            ;;
         --strict)
             STRICT=1
             shift
@@ -280,6 +321,10 @@ done
 # ---------------------------------------------------------------------------
 # Selection validation (offline; no Docker, no writes)
 # ---------------------------------------------------------------------------
+case "$PROFILE" in
+    all|batch1|batch2) ;;
+    *) usage_error "--profile must be one of all, batch1, batch2 (got '$PROFILE')" ;;
+esac
 BASELINE_SPACE=""
 BASELINE_COUNT=0
 VALIDATION_FAILED=0
@@ -345,11 +390,13 @@ validate_selection() {
         validation_error "vendored regression corpus not found at $REGRESS_DIR"
     fi
 
-    local seen_ext=" " seen_prereq=" " seen_batches=" "
+    local seen_ext=" " seen_batches=" " selected_batches=" "
     local line bname btimeout bprereq bextrest
-    local ext_list prereq_list t name_count
+    local ext_list prereq_list t name_count prereq_runs
+    local seen_batch_prereq
     BATCH_COUNT=0
     EXTENDED_COUNT=0
+    PREREQ_COUNT=0
     PLAN_LINES=""
 
     while IFS= read -r line; do
@@ -376,7 +423,6 @@ validate_selection() {
             validation_error "duplicate batch name '$bname'"
         fi
         seen_batches="$seen_batches$bname "
-        BATCH_COUNT=$((BATCH_COUNT + 1))
         if ! is_uint "$btimeout" || [ "$btimeout" -le 0 ]; then
             validation_error "batch $bname has invalid timeout '$btimeout'"
         fi
@@ -386,17 +432,20 @@ validate_selection() {
             validation_error "batch $bname has no extended tests"
         fi
 
+        prereq_runs=0
+        seen_batch_prereq=" "
         for t in $prereq_list; do
+            prereq_runs=$((prereq_runs + 1))
             if is_builtin_excluded "$t"; then
                 validation_error "batch $bname prerequisite '$t' is excluded by the harness (C regress.so/test_setup)"
             fi
             if ! in_space_list "$t" "$BASELINE_SPACE"; then
                 validation_error "batch $bname prerequisite '$t' is not in the 112-test baseline"
             fi
-            if in_space_list "$t" "$seen_prereq"; then
-                validation_error "duplicate prerequisite test '$t'"
+            if in_space_list "$t" "$seen_batch_prereq"; then
+                validation_error "duplicate prerequisite test '$t' in batch $bname"
             fi
-            seen_prereq="$seen_prereq$t "
+            seen_batch_prereq="$seen_batch_prereq$t "
             if [ ! -f "$REGRESS_DIR/sql/$t.sql" ] || [ ! -f "$REGRESS_DIR/expected/$t.out" ]; then
                 validation_error "unknown prerequisite test '$t' (missing sql/expected files)"
             fi
@@ -425,37 +474,42 @@ validate_selection() {
         if [ "$name_count" -gt 20 ]; then
             validation_error "batch $bname has $name_count extended tests (max 20)"
         fi
-        EXTENDED_COUNT=$((EXTENDED_COUNT + name_count))
-        PLAN_LINES="${PLAN_LINES}batch ${bname} timeout=${btimeout} prerequisites=${prereq_list:-none} extended=${ext_list}
+        if batch_in_profile "$bname" "$PROFILE"; then
+            BATCH_COUNT=$((BATCH_COUNT + 1))
+            EXTENDED_COUNT=$((EXTENDED_COUNT + name_count))
+            PREREQ_COUNT=$((PREREQ_COUNT + prereq_runs))
+            selected_batches="$selected_batches$bname "
+            PLAN_LINES="${PLAN_LINES}batch ${bname} timeout=${btimeout} prerequisites=${prereq_list:-none} extended=${ext_list}
 "
+        fi
     done <<EOF
 $(extended_batches_spec)
 EOF
 
-    PREREQ_COUNT=$(printf '%s' "$seen_prereq" | wc -w | tr -d '[:space:]')
     TOTAL_REQUESTED=$((EXTENDED_COUNT + PREREQ_COUNT))
     if [ "$BATCH_COUNT" -lt 1 ]; then
-        validation_error "no batches defined"
+        validation_error "profile '$PROFILE' selected no batches"
     fi
-    if [ "$EXTENDED_COUNT" -lt 15 ] || [ "$EXTENDED_COUNT" -gt 40 ]; then
-        validation_error "extended test count $EXTENDED_COUNT outside bounded range 15..40"
+    if [ "$EXTENDED_COUNT" -lt 15 ] || [ "$EXTENDED_COUNT" -gt 80 ]; then
+        validation_error "extended test count $EXTENDED_COUNT outside bounded range 15..80"
     fi
-    if [ "$TOTAL_REQUESTED" -gt 40 ]; then
-        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 40"
+    if [ "$TOTAL_REQUESTED" -gt 80 ]; then
+        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 80"
     fi
-    if [ -n "$ONLY_BATCH" ] && ! in_space_list "$ONLY_BATCH" "$seen_batches"; then
-        validation_error "--only-batch '$ONLY_BATCH' is not a planned batch"
+    if [ -n "$ONLY_BATCH" ] && ! in_space_list "$ONLY_BATCH" "$selected_batches"; then
+        validation_error "--only-batch '$ONLY_BATCH' is not a planned batch in profile '$PROFILE'"
     fi
 }
 
 print_plan() {
-    printf 'extended_sql_plan=v1\n'
+    printf 'extended_sql_plan=v2\n'
+    printf 'profile=%s\n' "$PROFILE"
     printf 'baseline_tests=%s\n' "$BASELINE_COUNT"
     printf 'batches=%s\n' "$BATCH_COUNT"
     printf 'extended_tests=%s\n' "$EXTENDED_COUNT"
     printf 'prerequisite_tests=%s\n' "$PREREQ_COUNT"
     printf 'total_requested_tests=%s\n' "$TOTAL_REQUESTED"
-    printf 'extended_count_bounds=15..40\n'
+    printf 'extended_count_bounds=15..80\n'
     printf 'corpus=%s\n' "$REGRESS_DIR"
     if [ -n "$ONLY_BATCH" ]; then
         printf 'selected_batch=%s\n' "$ONLY_BATCH"
@@ -495,8 +549,8 @@ if [ "$MODE" = "check" ]; then
     if [ "$VALIDATION_FAILED" -ne 0 ]; then
         exit 1
     fi
-    printf '%s: check OK: %s batches, %s extended tests, %s baseline prerequisite test(s), %s total requested (112-test policy baseline unchanged)\n' \
-        "$SCRIPT_NAME" "$BATCH_COUNT" "$EXTENDED_COUNT" "$PREREQ_COUNT" "$TOTAL_REQUESTED"
+    printf '%s: check OK: profile %s: %s batches, %s extended tests, %s baseline prerequisite run(s), %s total requested (112-test policy baseline unchanged)\n' \
+        "$SCRIPT_NAME" "$PROFILE" "$BATCH_COUNT" "$EXTENDED_COUNT" "$PREREQ_COUNT" "$TOTAL_REQUESTED"
     exit 0
 fi
 
@@ -539,6 +593,9 @@ selected_batches_spec() {
             ''|'#'*) continue ;;
         esac
         bname=${line%%|*}
+        if ! batch_in_profile "$bname" "$PROFILE"; then
+            continue
+        fi
         if [ -n "$ONLY_BATCH" ] && [ "$bname" != "$ONLY_BATCH" ]; then
             continue
         fi
@@ -663,6 +720,7 @@ if [ "$MODE" = "dryrun" ]; then
     printf '  pgdg_libpq_pin=%s\n' "$PG_LIBPQ_PIN"
     printf '  platform=%s\n' "${PLATFORM:-<host default>}"
     printf '  container_timeout=%ss\n' "$CONTAINER_TIMEOUT"
+    printf '  profile=%s\n' "$PROFILE"
     printf '  batches=%s extended_tests=%s prerequisite_tests=%s total_requested=%s\n' \
         "$BATCH_COUNT" "$EXTENDED_COUNT" "$PREREQ_COUNT" "$TOTAL_REQUESTED"
     printf '  strict=%s\n' "$STRICT"
@@ -732,6 +790,7 @@ print_plan > "$ARTIFACTS_DIR/env/plan.txt"
     printf 'pgdg_libpq_pin=%s\n' "$PG_LIBPQ_PIN"
     printf 'platform=%s\n' "${PLATFORM:-<host default>}"
     printf 'container_timeout=%ss\n' "$CONTAINER_TIMEOUT"
+    printf 'profile=%s\n' "$PROFILE"
     printf 'host_uname=%s\n' "$(uname -a)"
     printf 'host_uid=%s\n' "$HOST_UID"
     printf 'host_gid=%s\n' "$HOST_GID"
@@ -773,6 +832,7 @@ chmod 0644 "$ARTIFACTS_DIR/env/container-script.sh"
     printf '  --artifacts-dir %s \\\n' "$ARTIFACTS_DIR"
     printf '  --postgres-image %s \\\n' "$POSTGRES_IMAGE"
     printf '  --pgdg-libpq-pin %s \\\n' "$PG_LIBPQ_PIN"
+    printf '  --profile %s \\\n' "$PROFILE"
     if [ -n "$PLATFORM" ]; then
         printf '  --platform %s \\\n' "$PLATFORM"
     fi
@@ -1163,6 +1223,7 @@ report = {
     "policy_baseline_tests": 112,
     "policy_baseline_unchanged": True,
     "selection": {
+        "profile": env.get("profile", "all"),
         "batches": len(specs),
         "extended_tests": sum(len(s["extended_tests"]) for s in specs),
         "prerequisite_tests": sum(len(s["prerequisites"]) for s in specs),
@@ -1214,7 +1275,8 @@ md.append("")
 md.append("- Overall: **%s**" % overall.upper())
 md.append("- Harness status: **%s**" % report["summary"]["harness_status"].upper())
 md.append("- Generated (UTC): %s" % generated_at)
-md.append("- Lane: `extended-sql-regression` (non-gating, W212); 112-test policy baseline/repository register unchanged")
+md.append("- Lane: `extended-sql-regression` (non-gating, W212/W216); 112-test policy baseline/repository register unchanged")
+md.append("- Selection profile: `%s`" % env.get("profile", "all"))
 md.append("- Image: `%s` (pgrust artifact: `%s`)" % (env.get("postgres_image", "?"), env.get("bin_dir", "?")))
 md.append("- Selection: %s batches, %s extended tests + %s baseline prerequisite tests = %s requested" % (
     len(specs),
