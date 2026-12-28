@@ -401,6 +401,21 @@ Limits: passphrase-only (no AEAD/MAC or KMS/HSM hook/key rotation), local
 0444/append-only is not cloud WORM/remote transport, tablespace symlink layouts
 rejected, globals not included, retention/scheduling operator-managed.
 
+W219 validates the same encrypted WAL archive + encrypted basebackup + PITR
+flow on a **pgrust 0.4 source** (W199 arm64 artifact, disposable
+`postgres:18 --network none`), including pgrust by-reference `.pgrc` archive
+parts (`wal_archive_crypt.sh` filename support, 134 WAL + 254 basebackup
+offline cases): 27 encrypted WAL/offsite entries, encrypted 24.85 MB
+basebackup + 0444 immutable offsite, local/immutable-offsite restore verified
+by official PG18 `pg_verifybackup`, T1/T2 PITR pgrust target recovery with
+expected markers/columnar rows/timeline 2/`pg_checksums --check` PASS, and 18
+fail-closed negatives (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w219-pgrust-encrypted-pitr/`).
+This remains small-scale arm64 experimental evidence (`production_supported=false`;
+pgrust self-PITR gate unchanged, native PG18 remains the production PITR path);
+passphrase-only AES-CBC/PBKDF2 without AEAD/KMS/HSM/key rotation, local
+0444/append-only offsite is not cloud WORM/remote transport, and
+x86_64/hosted CI/scale/cadence wiring remain open.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,

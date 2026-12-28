@@ -92,12 +92,16 @@ push (PostgreSQL archive_command):
                           by OpenSSL; no plaintext temporary file is written.
   --filename NAME         WAL name passed by PostgreSQL as %f. Accepted:
                           completed WAL segment [0-9A-F]{24}, timeline
-                          history [0-9A-F]{8}.history, or PostgreSQL backup
+                          history [0-9A-F]{8}.history, PostgreSQL backup
                           history/label file [0-9A-F]{24}.[0-9A-F]{8}.backup
                           (which PostgreSQL 18 archive_command also invokes for
-                          backup history). `.partial` and all other names are
-                          refused (PostgreSQL retries on failure; partial WAL
-                          files are not archived by archive_command).
+                          backup history), or pgrust by-reference archived
+                          columnar part [0-9A-F]{24}.[0-9A-F]{8}.pgrc (pgrust
+                          0.4 archive_command with pgrust.pgrc_archive_parts=on
+                          also passes these to archive_command/restore_command).
+                          `.partial` and all other names are refused
+                          (PostgreSQL retries on failure; partial WAL files are
+                          not archived by archive_command).
   --manifest-dir DIR      Directory holding wal-archive-manifest.tsv (default:
                           --archive-dir).
   --offsite-dir DIR       Optional verified replication target directory (must
@@ -180,8 +184,10 @@ Limits (honest scope):
     local manifests, optionally `chattr +i`; it is NOT cloud object-lock/WORM
     or remote transport. Push/retention/transport scheduling remain operator
     managed.
-  - No WAL format changes; any standard PostgreSQL 18 WAL segment or timeline
-    history file can be archived, and restore returns exact original bytes.
+  - No WAL format changes; any standard PostgreSQL 18 WAL segment, timeline
+    history file, backup-history file, or pgrust by-reference archived
+    columnar part (<24hex>.<8hex>.pgrc) can be archived, and restore returns
+    exact original bytes.
 EOF
 }
 
@@ -298,6 +304,11 @@ is_valid_wal_name() {
     if [[ "$name" =~ ^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$ ]]; then
         return 0
     fi
+    # pgrust 0.4 by-reference columnar archive parts (pgrust.pgrc_archive_parts=on)
+    # are passed to archive_command/restore_command as <24hex>.<8hex>.pgrc.
+    if [[ "$name" =~ ^[0-9A-F]{24}\.[0-9A-F]{8}\.pgrc$ ]]; then
+        return 0
+    fi
     return 1
 }
 
@@ -317,7 +328,7 @@ validate_filename() {
             ;;
     esac
     if ! is_valid_wal_name "$name"; then
-        die "invalid WAL archive filename '$name' (expected 24 uppercase hex WAL segment, 8 uppercase hex .history, or <24hex>.<8hex>.backup backup-history file)"
+        die "invalid WAL archive filename '$name' (expected 24 uppercase hex WAL segment, 8 uppercase hex .history, <24hex>.<8hex>.backup backup-history file, or <24hex>.<8hex>.pgrc pgrust archived columnar part)"
     fi
 }
 

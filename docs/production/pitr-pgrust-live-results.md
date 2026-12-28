@@ -2885,3 +2885,86 @@ state-patched real PGDATA copies, no separately built live standby stop").
   Still single-host small-scale experimental evidence
   (`production_supported=false`); multi-node/fencing/scale, x86_64/hosted
   CI and online recovery checks remain open.
+
+## W219 pgrust-source encrypted WAL + encrypted basebackup + PITR (2026-12-28)
+
+Scope: live validation of encrypted WAL archiving, encrypted immutable-offsite
+basebackup, and PITR recovery for a **pgrust 0.4 source** (W210/W214 previously
+validated encrypted WAL/basebackup only with native PostgreSQL 18 sources).
+This remains small-scale arm64 experimental evidence; `production_supported=false`
+and the gated pgrust self-PITR cadence/drill gate are unchanged. Native
+PostgreSQL 18 remains the production PITR path.
+
+- **Artifact/environment:** W199 pgrust arm64 art (`postgres` 0.4-beta
+  PostgreSQL 18.6-compatible build `f1f6ea6`, artifact tarball sha256
+  `97b6218d...825ae`, `pg_checksums` W199 binary) in disposable
+  `postgres:18 --network none --user postgres` (arm64, official PG18.7
+  `pg_basebackup`/`pg_verifybackup`, OpenSSL 3.5.10); host macOS 27.2.1 arm64
+  Docker 29.8.2. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w219-pgrust-encrypted-pitr/`.
+- **Source fixture:** pgrust `initdb` cluster with `wal_level=logical`,
+  `archive_mode=on`, `archive_command` invoking `wal_archive_crypt.sh push
+  --offsite-dir ... --offsite-immutable`, and pgrust by-reference columnar
+  parts (`pgrust.pgrc_parts_in_wal=reference`, `pgrust.pgrc_archive_parts=on`,
+  `pgrust.pgrc_ref_min_bytes=1`). Workload: `markers` before_backup,
+  before_target, after_target, post_target, post_switch; `items` 20 rows;
+  `pgrcolumnar` `events` batches 1-6 (3000 pre-backup, 4000 at T1, 5000 at T2,
+  7000 final) with `pgrc_flush` each; `CHECKPOINT` +
+  `pg_switch_wal`. Archive quiescent at 27 encrypted local/offsite entries
+  (4 WAL segments + 1 `.backup` history + 22 pgrust `.pgrc` by-reference
+  parts), all offsite objects mode 0444 with append-only immutable manifest;
+  `wal_archive_crypt.sh verify --offsite-immutable` PASS.
+- **Basebackup:** `basebackup_crypt.sh backup --offsite-immutable
+  --offsite-chattr` using official PG18 `pg_basebackup`/`pg_verifybackup`
+  against the pgrust source produced a 24,852,512 B ciphertext (plaintext tar
+  24,852,480 B), local mode 600, offsite mode 444, honest chattr-unavailable
+  warning, no plaintext basebackup/tar/workdir, ciphertext not readable as
+  PG_VERSION/backup_label/START WAL LOCATION/markers; `verify --list
+  --offsite-immutable` PASS. `restore` local and immutable-offsite fallback
+  (absent local backup dir) each passed explicit official `pg_verifybackup
+  --no-parse-wal`; restored PGDATA contained pgrust columnar
+  manifest/part/WALGEN files.
+- **PITR T1/T2 (pgrust target):** `basebackup_crypt.sh restore` +
+  `restore_command` invoking `wal_archive_crypt.sh fetch` from local/offsite
+  encrypted archive, `recovery_target_time` T1/T2, inclusive, promote:
+  - T1 (`2026-12-28 08:26:22.828062+00`): markers
+    `before_backup,before_target` (later markers absent), items=20,
+    pgrcolumnar events=4000 with MD5 `763376d1852e0973c35ec82e247c75f7`,
+    `pgrcolumnar` AM present, `pg_is_in_recovery()=f`, timeline 2,
+    post-promote `CHECKPOINT` timeline 2, stopped `pgrust pg_checksums --check`
+    rc=0 (0 bad checksums/columnar files).
+  - T2 (`2026-12-28 08:26:24.913930+00`): markers
+    `after_target,before_backup,before_target` (post_target/post_switch absent),
+    items=20, pgrcolumnar events=5000 with MD5
+    `56e2fc93404a5aca0070a65bb7208fdb`, `pgrcolumnar` AM present,
+    `pg_is_in_recovery()=f`, timeline 2, post-promote `CHECKPOINT` timeline 2,
+    stopped `pgrust pg_checksums --check` rc=0.
+  pgrust recovery invoked `restore_command` for archived `.pgrc` parts and
+  fetched them from the encrypted archive. (`pg_checksums --check --wal-dir`
+  is not claimed for a promoted PITR target: archived source WAL contains
+  later columnar generations ahead of the restored target.)
+- **Fix:** extended `scripts/ops/wal_archive_crypt.sh` accepted `%f` names to
+  include pgrust by-reference archived columnar parts
+  `[0-9A-F]{24}.[0-9A-F]{8}.pgrc` (previously W210's allowlist would reject
+  these pgrust `archive_command`/`restore_command` names and stall archiving);
+  push/fetch/verify/manifests treat them as opaque encrypted objects.
+  `scripts/ops/test_wal_archive_crypt.sh` **134 passed** (+10) and
+  `scripts/ops/test_basebackup_crypt.sh` **254 passed** (+11, pgrust-flavored
+  nested `pgrcolumnar` fixture); bash -n/shellcheck 0.12.0 clean.
+- **Negatives (18 fail-closed PASS):** basebackup wrong passphrase (`bad
+  decrypt`), corrupt/missing local object verify+restore, tampered manifest
+  verify+restore, writable immutable offsite verify+restore, tampered
+  immutable manifest verify (all failed restores left targets absent); WAL
+  wrong-passphrase fetch, corrupt/missing WAL verify+fetch, tampered WAL
+  manifest fetch, writable immutable offsite WAL verify, and real pgrust
+  recovery startup with wrong WAL passphrase (no promotion, process exited).
+  Secret sweep PASS (passphrases generated in-container, absent from
+  logs/manifests/artifacts).
+- **Remaining gaps:** small-scale arm64 single-container evidence only; local
+  0444/append-only offsite is not cloud WORM/remote transport; passphrase-only
+  AES-256-CBC/PBKDF2 (no AEAD/MAC/KMS/HSM/automatic key rotation); pgrust
+  self-PITR cadence/drill remains gated experimental with
+  `production_supported=false`; no x86_64/hosted CI, multi-GB/scale RTO/RPO,
+  scheduled cadence/timer firing, or promoted-target `--wal-dir` checksum
+  binding; encrypted helpers are not wired into `pitr_drill.sh`/
+  `pitr_cadence.sh`/`backup_cadence.sh`.
