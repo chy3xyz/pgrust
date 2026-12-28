@@ -183,8 +183,10 @@ plus the local-only concurrency-models lane):
                                       offline container packaging tests;
                                       scripts/regress/
                                       test_analyze_sql_divergences.py synthetic
-                                      SQL divergence classifier fixtures (23
-                                      cases, W175);
+                                      SQL divergence classifier/register fixtures
+                                      (30 cases, W175/W208) and
+                                      test_extended_sql_regression.sh (88 cases,
+                                      W212);
                                       supervisor temp --check (no server or
                                       PostgreSQL client needed)
   security-ratchet   [gate]           python3 scripts/ci/security_ratchet.py
@@ -625,6 +627,17 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/regress/test_analyze_sql_divergences.py tests OK"
+    if ! out="$(bash scripts/regress/test_extended_sql_regression.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/regress/test_extended_sql_regression.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_extended_sql_regression.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/regress/test_extended_sql_regression.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/regress/test_extended_sql_regression.sh offline tests OK"
 
     if ! out="$(python3 scripts/replication/test_netns_partition_report.py 2>&1)"; then
         printf '%s\n' "$out" >&2
