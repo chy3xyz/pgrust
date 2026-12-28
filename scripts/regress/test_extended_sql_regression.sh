@@ -100,6 +100,7 @@ check_contains "$LAST_OUT" "--artifacts-dir" "help documents artifacts dir"
 check_contains "$LAST_OUT" "--profile NAME" "help documents profile option"
 check_contains "$LAST_OUT" "batch2" "help documents batch2 profile"
 check_contains "$LAST_OUT" "batch3" "help documents batch3 profile"
+check_contains "$LAST_OUT" "batch4" "help documents batch4 profile"
 check_contains "$LAST_OUT" "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579" "help documents pinned postgres image"
 
 expect_rc 2 "unknown option" bash "$SCRIPT" --no-such-option
@@ -229,15 +230,22 @@ expect_rc 0 "plan" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --plan
 PLAN_OUT="$LAST_OUT"
 check_contains "$PLAN_OUT" "profile=all" "plan profile"
 check_contains "$PLAN_OUT" "baseline_tests=112" "plan baseline count"
-check_contains "$PLAN_OUT" "batches=16" "plan batch count"
-check_contains "$PLAN_OUT" "extended_tests=87" "plan extended count"
-check_contains "$PLAN_OUT" "prerequisite_tests=16" "plan prerequisite count"
-check_contains "$PLAN_OUT" "total_requested_tests=103" "plan total count"
-check_contains "$PLAN_OUT" "extended_count_bounds=15..100" "plan count bounds"
+check_contains "$PLAN_OUT" "batches=23" "plan batch count"
+check_contains "$PLAN_OUT" "extended_tests=101" "plan extended count"
+check_contains "$PLAN_OUT" "prerequisite_tests=20" "plan prerequisite count"
+check_contains "$PLAN_OUT" "total_requested_tests=121" "plan total count"
+check_contains "$PLAN_OUT" "extended_count_bounds=10..110" "plan count bounds"
+check_contains "$PLAN_OUT" "corpus_tests=233" "plan corpus count"
+check_contains "$PLAN_OUT" "harness_excluded_tests=15" "plan harness excluded count"
+check_contains "$PLAN_OUT" "explicit_excluded_tests=5" "plan explicit excluded count"
+check_contains "$PLAN_OUT" "accounted_corpus_tests=233" "plan accounted corpus count"
 check_contains "$PLAN_OUT" "batch brin timeout=420 prerequisites=create_index extended=brin_bloom brin_multi" "plan brin prerequisite"
 check_contains "$PLAN_OUT" "batch catalog_xml timeout=420 prerequisites=create_index line lseg box path polygon circle geometry hash_index create_index_spgist brin extended=stats_ext stats alter_operator amutils cluster collate object_address oidjoins reindex_catalog xml xmlmap sanity_check" "plan batch2 catalog_xml prerequisite"
 check_contains "$PLAN_OUT" "batch numeric_window timeout=420 prerequisites=numeric extended=numeric_big window temp matview compression" "plan batch3 numeric_window prerequisite"
 check_contains "$PLAN_OUT" "batch catalog_ts timeout=420 prerequisites=none extended=stats_import tsearch tsdicts psql_crosstab psql_pipeline" "plan batch3 catalog_ts batch"
+check_contains "$PLAN_OUT" "batch copy_io timeout=420 prerequisites=none extended=copy copyselect copydml copyencoding" "plan batch4 copy_io batch"
+check_contains "$PLAN_OUT" "batch psql timeout=600 prerequisites=create_index create_am extended=psql" "plan batch4 psql prerequisite"
+check_contains "$PLAN_OUT" "batch event_triggers timeout=420 prerequisites=create_index create_am extended=event_trigger event_trigger_login" "plan batch4 event_triggers batch"
 check_not_contains "$PLAN_OUT" "docker run" "plan no docker run"
 check_not_contains "$PLAN_OUT" "apt-get" "plan no apt-get"
 if [ -s "$FAKE_DOCKER_LOG" ]; then
@@ -276,10 +284,27 @@ check_contains "$B3_OUT" "batch queries_cte timeout=420 prerequisites=create_mis
 check_contains "$B3_OUT" "batch parallel timeout=420 prerequisites=create_misc extended=select_parallel write_parallel vacuum_parallel maintain_every" "batch3 plan parallel batch"
 check_not_contains "$B3_OUT" "batch ddl " "batch3 excludes batch1 batches"
 check_not_contains "$B3_OUT" "batch dml " "batch3 excludes batch2 batches"
+expect_rc 0 "plan profile batch4" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile batch4 --plan
+B4_OUT="$LAST_OUT"
+check_contains "$B4_OUT" "profile=batch4" "batch4 profile field"
+check_contains "$B4_OUT" "batches=7" "batch4 plan batch count"
+check_contains "$B4_OUT" "extended_tests=14" "batch4 plan extended count"
+check_contains "$B4_OUT" "prerequisite_tests=4" "batch4 plan prerequisite count"
+check_contains "$B4_OUT" "total_requested_tests=18" "batch4 plan total count"
+check_contains "$B4_OUT" "batch copy_io timeout=420 prerequisites=none extended=copy copyselect copydml copyencoding" "batch4 plan copy_io batch"
+check_contains "$B4_OUT" "batch copy2_lobj timeout=420 prerequisites=none extended=copy2 largeobject" "batch4 plan copy2_lobj batch"
+check_contains "$B4_OUT" "batch plpgsql timeout=600 prerequisites=none extended=plpgsql" "batch4 plan plpgsql batch"
+check_contains "$B4_OUT" "batch psql timeout=600 prerequisites=create_index create_am extended=psql" "batch4 plan psql batch"
+check_contains "$B4_OUT" "batch event_triggers timeout=420 prerequisites=create_index create_am extended=event_trigger event_trigger_login" "batch4 plan event_triggers batch"
+check_contains "$B4_OUT" "batch pubsub timeout=420 prerequisites=none extended=publication subscription" "batch4 plan pubsub batch"
+check_contains "$B4_OUT" "batch numa_tablespace timeout=420 prerequisites=none extended=numa tablespace" "batch4 plan numa_tablespace batch"
+check_not_contains "$B4_OUT" "batch ddl " "batch4 excludes batch1 batches"
+check_not_contains "$B4_OUT" "batch dml " "batch4 excludes batch2 batches"
+check_not_contains "$B4_OUT" "batch numeric_window " "batch4 excludes batch3 batches"
 expect_rc 0 "plan profile all explicit" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile all --plan
 if [ "$LAST_OUT" = "$PLAN_OUT" ]; then pass; else fail "explicit --profile all differs from default"; fi
 expect_rc 2 "bad profile rejected" bash "$SCRIPT" --profile no_such_profile --plan
-check_contains "$LAST_OUT" "must be one of all, batch1, batch2, batch3" "bad profile diagnostic"
+check_contains "$LAST_OUT" "must be one of all, batch1, batch2, batch3, batch4" "bad profile diagnostic"
 expect_rc 1 "only-batch outside profile rejected" bash "$SCRIPT" --profile batch2 --only-batch ddl --plan
 check_contains "$LAST_OUT" "is not a planned batch in profile 'batch2'" "only-batch profile diagnostic"
 if [ -s "$FAKE_DOCKER_LOG" ]; then
@@ -289,13 +314,15 @@ else
 fi
 
 expect_rc 0 "check" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --check
-check_contains "$LAST_OUT" "check OK: profile all: 16 batches, 87 extended tests, 16 baseline prerequisite run(s), 103 total requested" "check summary"
+check_contains "$LAST_OUT" "check OK: profile all: 23 batches, 101 extended tests, 20 baseline prerequisite run(s), 121 total requested; corpus accounting 233/233 (112 baseline + 101 extended-selected + 15 harness-excluded + 5 explicit-excluded" "check summary"
 expect_rc 0 "check profile batch1" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile batch1 --check
 check_contains "$LAST_OUT" "check OK: profile batch1: 5 batches, 35 extended tests, 1 baseline prerequisite run(s), 36 total requested" "check batch1 summary"
 expect_rc 0 "check profile batch2" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile batch2 --check
 check_contains "$LAST_OUT" "check OK: profile batch2: 5 batches, 32 extended tests, 11 baseline prerequisite run(s), 43 total requested" "check batch2 summary"
 expect_rc 0 "check profile batch3" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile batch3 --check
 check_contains "$LAST_OUT" "check OK: profile batch3: 6 batches, 20 extended tests, 4 baseline prerequisite run(s), 24 total requested" "check batch3 summary"
+expect_rc 0 "check profile batch4" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --profile batch4 --check
+check_contains "$LAST_OUT" "check OK: profile batch4: 7 batches, 14 extended tests, 4 baseline prerequisite run(s), 18 total requested" "check batch4 summary"
 if [ -s "$FAKE_DOCKER_LOG" ]; then
     fail "--check invoked the fake docker binary"
 else
@@ -320,7 +347,7 @@ if [ "$BASELINE_COUNT" -eq 112 ]; then pass; else fail "expected 112 baseline te
 EXT_LINE=$(printf '%s\n' "$PLAN_OUT" | sed -n 's/^batch [^ ]* timeout=[^ ]* prerequisites=[^ ]* extended=//p' | tr '\n' ' ')
 PREREQ_LINE=$(printf '%s\n' "$PLAN_OUT" | sed -n 's/^batch [^ ]* timeout=[^ ]* prerequisites=\([^ ]*\) extended=.*/\1/p' | grep -v '^none$' | tr '\n' ' ')
 EXT_COUNT=$(printf '%s' "$EXT_LINE" | wc -w | tr -d '[:space:]')
-if [ "$EXT_COUNT" -ge 15 ] && [ "$EXT_COUNT" -le 100 ]; then pass; else fail "extended count $EXT_COUNT outside 15..100"; fi
+if [ "$EXT_COUNT" -ge 10 ] && [ "$EXT_COUNT" -le 110 ]; then pass; else fail "extended count $EXT_COUNT outside 10..110"; fi
 printf '%s\n' "$BASELINE_LIST" > "$TMP_DIR/baseline-list.txt"
 OVERLAP=""
 for t in $EXT_LINE; do
@@ -332,6 +359,12 @@ if [ -z "$OVERLAP" ]; then pass; else fail "extended selection overlaps 112 base
 check_contains " $PREREQ_LINE " " create_index " "prerequisite is baseline create_index"
 if grep -qx "create_index" "$TMP_DIR/baseline-list.txt"; then pass; else fail "create_index not in parsed baseline"; fi
 ALL_SELECTED=" $EXT_LINE $PREREQ_LINE "
+for excl in collate.icu.utf8 collate.linux.utf8 collate.windows.win1252 opr_sanity select_views; do
+    case "$ALL_SELECTED" in
+        *" $excl "*) fail "explicit excluded test selected: $excl" ;;
+        *) pass ;;
+    esac
+done
 for excl in test_setup alter_generic compression_pglz conversion create_function_c create_type create_view encoding foreign_data indirect_toast lock misc_functions misc triggers type_sanity; do
     case "$ALL_SELECTED" in
         *" $excl "*) fail "built-in excluded test selected: $excl" ;;
@@ -433,14 +466,59 @@ queries_cte|420|create_misc|with insert foreign_key
 security|420||privileges rowsecurity
 alter_table|420|create_index|alter_table
 parallel|420|create_misc|select_parallel write_parallel vacuum_parallel maintain_every
-catalog_ts|420||stats_import tsearch tsdicts psql_crosstab psql_pipeline"""
-new = """ddl|300||sequence identity create_table_like"""
+catalog_ts|420||stats_import tsearch tsdicts psql_crosstab psql_pipeline
+# W225 batch4
+copy_io|420||copy copyselect copydml copyencoding
+copy2_lobj|420||copy2 largeobject
+plpgsql|600||plpgsql
+psql|600|create_index,create_am|psql
+event_triggers|420|create_index,create_am|event_trigger event_trigger_login
+pubsub|420||publication subscription
+numa_tablespace|420||numa tablespace"""
+new = """ddl|300||sequence identity"""
 assert old in s
 s = s.replace(old, new, 1)
 open(p, "w", encoding="utf-8").write(s)
 PY
 expect_rc 1 "under-bound count rejected" bash "$MUT_SCRIPT" --plan
-check_contains "$LAST_OUT" "outside bounded range 15..100" "under-bound diagnostic"
+check_contains "$LAST_OUT" "outside bounded range 10..110" "under-bound diagnostic"
+
+# explicit excluded test overlapping selected extended test is rejected
+cp "$SCRIPT" "$MUT_SCRIPT"
+python3 - "$MUT_SCRIPT" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+s = s.replace("select_views|depends on create_view", "sequence|depends on create_view", 1)
+open(p, "w", encoding="utf-8").write(s)
+PY
+expect_rc 1 "explicit excluded overlap rejected" bash "$MUT_SCRIPT" --plan
+check_contains "$LAST_OUT" "explicit excluded test 'sequence' is also an extended test" "explicit excluded overlap diagnostic"
+
+# duplicate explicit excluded test is rejected
+cp "$SCRIPT" "$MUT_SCRIPT"
+python3 - "$MUT_SCRIPT" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+s = s.replace("select_views|depends on create_view fixture objects (create_view is harness-excluded because it requires C regress.so interpt_pp)",
+              "select_views|depends on create_view fixture objects (create_view is harness-excluded because it requires C regress.so interpt_pp)\nselect_views|duplicate", 1)
+open(p, "w", encoding="utf-8").write(s)
+PY
+expect_rc 1 "duplicate explicit excluded rejected" bash "$MUT_SCRIPT" --plan
+check_contains "$LAST_OUT" "duplicate explicit excluded test 'select_views'" "duplicate explicit excluded diagnostic"
+
+# removing an explicit exclusion breaks full-corpus accounting
+cp "$SCRIPT" "$MUT_SCRIPT"
+python3 - "$MUT_SCRIPT" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+s = s.replace("select_views|depends on create_view fixture objects (create_view is harness-excluded because it requires C regress.so interpt_pp)\n", "", 1)
+open(p, "w", encoding="utf-8").write(s)
+PY
+expect_rc 1 "corpus accounting gap rejected" bash "$MUT_SCRIPT" --plan
+check_contains "$LAST_OUT" "corpus accounting mismatch" "corpus accounting gap diagnostic"
 
 # --- dry-run: no Docker/no files -------------------------------------------
 DRY_BIN="$TMP_DIR/dry-bin"
@@ -470,6 +548,17 @@ check_not_contains "$LAST_OUT" "- ddl: timeout=300" "dry-run batch3 excludes bat
 check_not_contains "$LAST_OUT" "- dml: timeout=300" "dry-run batch3 excludes batch2"
 if [ -s "$FAKE_DOCKER_LOG" ]; then fail "dry-run batch3 invoked docker"; else pass; fi
 if [ -e "$DRY_ART" ]; then fail "dry-run batch3 created artifacts dir"; else pass; fi
+expect_rc 0 "dry-run profile batch4" env DOCKER="$FAKE_DOCKER" bash "$SCRIPT" --dry-run \
+    --profile batch4 --bin-dir "$DRY_BIN" --artifacts-dir "$DRY_ART"
+check_contains "$LAST_OUT" "profile=batch4" "dry-run batch4 profile field"
+check_contains "$LAST_OUT" "batches=7 extended_tests=14 prerequisite_tests=4 total_requested=18" "dry-run batch4 counts"
+check_contains "$LAST_OUT" "- copy_io: timeout=420" "dry-run batch4 prints copy_io batch"
+check_contains "$LAST_OUT" "- psql: timeout=600" "dry-run batch4 prints psql batch"
+check_not_contains "$LAST_OUT" "- ddl: timeout=300" "dry-run batch4 excludes batch1"
+check_not_contains "$LAST_OUT" "- dml: timeout=300" "dry-run batch4 excludes batch2"
+check_not_contains "$LAST_OUT" "- numeric_window: timeout=420" "dry-run batch4 excludes batch3"
+if [ -s "$FAKE_DOCKER_LOG" ]; then fail "dry-run batch4 invoked docker"; else pass; fi
+if [ -e "$DRY_ART" ]; then fail "dry-run batch4 created artifacts dir"; else pass; fi
 
 # --- live mode with fake docker: report parser/JSON generation -------------
 BIN_DIR="$TMP_DIR/bin"
@@ -478,7 +567,7 @@ make_fake_bin "$BIN_DIR"
 
 expect_rc 0 "live synthetic pass" env DOCKER="$FAKE_DOCKER" FAKE_MODE=pass \
     bash "$SCRIPT" --bin-dir "$BIN_DIR" --artifacts-dir "$ART_PASS"
-check_contains "$LAST_OUT" "harness=ok overall=clean extended=87/0/0 prerequisite=16/0/0 total=103/0/0" "live pass summary"
+check_contains "$LAST_OUT" "harness=ok overall=clean extended=101/0/0 prerequisite=20/0/0 total=121/0/0" "live pass summary"
 if python3 - "$ART_PASS" "$BIN_DIR" <<'PY'
 import hashlib, json, os, sys
 art, bin_dir = sys.argv[1], sys.argv[2]
@@ -488,18 +577,18 @@ assert j["gating"] is False
 assert j["policy_baseline_tests"] == 112
 assert j["policy_baseline_unchanged"] is True
 assert j["selection"]["profile"] == "all"
-assert j["selection"]["batches"] == 16
-assert j["selection"]["extended_tests"] == 87
-assert j["selection"]["prerequisite_tests"] == 16
-assert j["selection"]["total_requested_tests"] == 103
+assert j["selection"]["batches"] == 23
+assert j["selection"]["extended_tests"] == 101
+assert j["selection"]["prerequisite_tests"] == 20
+assert j["selection"]["total_requested_tests"] == 121
 assert j["summary"]["harness_status"] == "ok"
 assert j["summary"]["overall"] == "clean"
-assert j["summary"]["extended_passed"] == 87
-assert j["summary"]["prerequisite_passed"] == 16
-assert j["summary"]["total_passed"] == 103
+assert j["summary"]["extended_passed"] == 101
+assert j["summary"]["prerequisite_passed"] == 20
+assert j["summary"]["total_passed"] == 121
 assert j["summary"]["total_failed"] == 0
 assert j["summary"]["total_skipped"] == 0
-assert len(j["batches"]) == 16
+assert len(j["batches"]) == 23
 brin = [b for b in j["batches"] if b["name"] == "brin"][0]
 assert brin["prerequisites"] == ["create_index"]
 assert brin["requested_tests"][0] == "create_index"
@@ -519,13 +608,18 @@ assert numeric_window["prerequisites"] == ["numeric"]
 assert numeric_window["requested_tests"][:5] == ["numeric", "numeric_big", "window", "temp", "matview"]
 assert numeric_window["tests"][0]["kind"] == "prerequisite"
 assert numeric_window["tests"][1]["kind"] == "extended"
-assert [b["name"] for b in j["batches"][10:]] == ["numeric_window", "queries_cte", "security", "alter_table", "parallel", "catalog_ts"]
+assert [b["name"] for b in j["batches"][10:]] == ["numeric_window", "queries_cte", "security", "alter_table", "parallel", "catalog_ts", "copy_io", "copy2_lobj", "plpgsql", "psql", "event_triggers", "pubsub", "numa_tablespace"]
+psql_batch = [b for b in j["batches"] if b["name"] == "psql"][0]
+assert psql_batch["prerequisites"] == ["create_index", "create_am"]
+event_batch = [b for b in j["batches"] if b["name"] == "event_triggers"][0]
+assert event_batch["prerequisites"] == ["create_index", "create_am"]
 expect_pg = hashlib.sha256(open(os.path.join(bin_dir, "postgres"), "rb").read()).hexdigest()
 assert j["environment"]["artifact_sha256"]["postgres"] == expect_pg
 assert j["environment"]["share_manifest_sha256"]
 assert "sql/ddl/pg_regress.log" in j["hashes"]
 assert "reports/ddl.md" in j["hashes"]
 assert "env/plan.txt" in j["hashes"]
+assert "env/excluded-tests.tsv" in j["hashes"]
 md = open(os.path.join(art, "reports", "extended-sql-report.md"), encoding="utf-8").read()
 assert "Overall: **CLEAN**" in md
 assert "Selection profile: `all`" in md
@@ -574,12 +668,32 @@ assert j["summary"]["total_passed"] == 24
 PY3
 then pass; else fail "batch3 pass report JSON assertions"; fi
 
+# live synthetic batch4 profile runs only the W225 batches/tests.
+ART_B4="$TMP_DIR/art-b4"
+expect_rc 0 "live synthetic batch4 pass" env DOCKER="$FAKE_DOCKER" FAKE_MODE=pass \
+    bash "$SCRIPT" --profile batch4 --bin-dir "$BIN_DIR" --artifacts-dir "$ART_B4"
+check_contains "$LAST_OUT" "harness=ok overall=clean extended=14/0/0 prerequisite=4/0/0 total=18/0/0" "batch4 live pass summary"
+if python3 - "$ART_B4" <<'PY4'
+import json, os, sys
+j = json.load(open(os.path.join(sys.argv[1], "reports", "extended-sql-report.json"), encoding="utf-8"))
+assert j["selection"]["profile"] == "batch4"
+assert j["selection"]["batches"] == 7
+assert j["selection"]["extended_tests"] == 14
+assert j["selection"]["prerequisite_tests"] == 4
+assert j["selection"]["total_requested_tests"] == 18
+assert [b["name"] for b in j["batches"]] == ["copy_io", "copy2_lobj", "plpgsql", "psql", "event_triggers", "pubsub", "numa_tablespace"]
+assert j["summary"]["extended_passed"] == 14
+assert j["summary"]["prerequisite_passed"] == 4
+assert j["summary"]["total_passed"] == 18
+PY4
+then pass; else fail "batch4 pass report JSON assertions"; fi
+
 # mixed failures are non-gating by default, fail with --strict.
 ART_FAIL="$TMP_DIR/art-fail"
 expect_rc 0 "live synthetic failures non-gating" env DOCKER="$FAKE_DOCKER" FAKE_MODE=pass \
     FAKE_FAIL_TESTS="sequence create_index brin_bloom" \
     bash "$SCRIPT" --bin-dir "$BIN_DIR" --artifacts-dir "$ART_FAIL"
-check_contains "$LAST_OUT" "harness=ok overall=completed-with-failures extended=85/2/0 prerequisite=13/3/0 total=98/5/0" "failure summary"
+check_contains "$LAST_OUT" "harness=ok overall=completed-with-failures extended=99/2/0 prerequisite=15/5/0 total=114/7/0" "failure summary"
 if python3 - "$ART_FAIL" <<'PY'
 import json, os, sys
 art = sys.argv[1]
@@ -587,10 +701,10 @@ j = json.load(open(os.path.join(art, "reports", "extended-sql-report.json"), enc
 assert j["summary"]["harness_status"] == "ok"
 assert j["summary"]["overall"] == "completed-with-failures"
 assert j["summary"]["extended_failed"] == 2
-assert j["summary"]["prerequisite_failed"] == 3
-assert j["summary"]["total_failed"] == 5
-assert j["summary"]["prerequisite_passed"] == 13
-assert j["summary"]["total_passed"] == 98
+assert j["summary"]["prerequisite_failed"] == 5
+assert j["summary"]["total_failed"] == 7
+assert j["summary"]["prerequisite_passed"] == 15
+assert j["summary"]["total_passed"] == 114
 failed = {}
 for b in j["batches"]:
     for t in b["tests"]:
@@ -617,7 +731,7 @@ check_contains "$LAST_OUT" "--strict requested" "strict diagnostic"
 ART_SKIP="$TMP_DIR/art-skip"
 expect_rc 0 "live synthetic skip" env DOCKER="$FAKE_DOCKER" FAKE_MODE=skip \
     bash "$SCRIPT" --bin-dir "$BIN_DIR" --artifacts-dir "$ART_SKIP"
-check_contains "$LAST_OUT" "harness=ok overall=completed-with-failures extended=86/0/1 prerequisite=16/0/0 total=102/0/1" "skip summary"
+check_contains "$LAST_OUT" "harness=ok overall=completed-with-failures extended=100/0/1 prerequisite=20/0/0 total=120/0/1" "skip summary"
 if python3 - "$ART_SKIP" <<'PY'
 import json, os, sys
 art = sys.argv[1]

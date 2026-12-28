@@ -1,6 +1,6 @@
 # SQL regression divergence policy (W53)
 
-Status: W53 deliverable (2026-12-22), updated by W208, W212, W216 and W221 (2026-12-28).
+Status: W53 deliverable (2026-12-22), updated by W208, W212, W216, W221 and W225 (2026-12-28).
 This is the policy of record for the 13 remaining upstream PostgreSQL 18.6 SQL
 regression failures on the Linux `fast-profile` + `main_main/full` build. It
 formalizes the W41 triage and the W49 Linux result without changing any test
@@ -381,6 +381,32 @@ change. `opr_sanity` stays unselected because it requires the C `regress.so`
 `binary_coercible` helper from `test_setup`. See
 [`sql-regression-extended-results.md`](sql-regression-extended-results.md) for
 selection/triage; **19 of 233** upstream SQL tests remain unselected.
+
+### W225 extended batch4 addendum (112 policy baseline unchanged)
+
+W225 adds the final curated non-gating selection to
+`scripts/regress/run-extended-sql-regression.sh` (`--profile batch4`; default
+`all` now batch1+batch2+batch3+batch4): 7 batches / 14 additional upstream 18.6
+tests disjoint from the 112-test baseline and W212/W216/W221's 87 (101 extended
+total; 20 baseline prerequisite runs, 121 requested; bounds 10..110 extended /
+130 requested; offline tests 208 passing). Static `explicit_excluded_spec`
+records the 5 remaining non-runnable tests with reasons (`collate.icu.utf8`,
+`collate.linux.utf8`, `collate.windows.win1252`, `opr_sanity`, `select_views`);
+`--plan`/`--check` enforce full corpus accounting: 112 baseline + 101 extended
++ 15 built-in harness exclusions + 5 explicit exclusions = 233/233. Live arm64
+Docker profile all: extended 81 PASS / 20 FAIL (W212 29/6 + W216 24/8 + W221
+16/4 + W225 12/2), prerequisite 14 PASS / 6 FAIL (accepted baseline
+`create_index` x5 + `geometry` tie-order), total 95 PASS / 26 FAIL; profile
+batch4 alone: extended 12 PASS / 2 FAIL, prerequisite 2/2, total 14 PASS / 4
+FAIL. New batch4 failures are `copy2` (missing `widget` fixture from
+harness-excluded C `create_type`) and `plpgsql` (1 EXPLAIN-only parallel/Gather
+plan-shape hunk); `psql` passed in both final runs (one timing-sensitive
+rows-before-error hunk observed only in recon with incomplete `create_am`
+prerequisite). No new value/error bug, value/error/unsupported failure,
+allowlist/register change, or expected-output/test-SQL change. See
+[`sql-regression-extended-results.md`](sql-regression-extended-results.md) for
+selection/triage; all 233 upstream SQL files are now accounted for (0
+unselected; 5 explicit non-runnable exclusions + 15 built-in).
 
 ## Non-goals and open items
 

@@ -1,8 +1,8 @@
-# Extended upstream SQL regression results (W212 + W216 batch2 + W221 batch3, non-gating)
+# Extended upstream SQL regression results (W212 + W216 batch2 + W221 batch3 + W225 batch4, non-gating)
 
-Status: W212 deliverable (2026-12-28), updated by W216 batch2 (2026-12-28) and
-W221 batch3 (2026-12-28) on branch `swarm/w221-sql-extended-batch3`, base
-`55d51ed9a3`. This adds a
+Status: W212 deliverable (2026-12-28), updated by W216 batch2 (2026-12-28),
+W221 batch3 (2026-12-28), and W225 batch4 (2026-12-28) on branch
+`swarm/w225-sql-extended-batch4`, base `6199b6a5e6`. This adds a
 deterministic, bounded **non-gating extended coverage lane** beyond the
 112-test SQL regression policy baseline in
 [`regression-divergence-policy.md`](regression-divergence-policy.md). The
@@ -226,6 +226,131 @@ unselected): `collate.icu.utf8`, `collate.linux.utf8`,
 `opr_sanity` (needs C `regress.so` `binary_coercible` helper), `plpgsql`,
 `psql`, `publication`, `select_views`, `subscription`, `tablespace`.
 
+### W225 batch4 update (2026-12-28): final batch, explicit exclusions, full 233-file accounting
+
+W225 adds the final curated batch: **14 additional upstream 18.6 SQL tests**
+in 7 batches, disjoint from the 112-test policy baseline and from
+W212/W216/W221's 87 tests (**101 selected extended tests total**). The
+remaining corpus is now explicit and machine-readable in the script's static
+`explicit_excluded_spec` table (5 entries with reasons), and `--plan`/`--check`
+validate full corpus accounting: **112 baseline + 101 selected extended + 15
+built-in harness exclusions (`test_setup` + 14 C `regress.so` tests) + 5
+explicit exclusions = 233 upstream `sql/*.sql` files** (0 unaccounted).
+`--profile {all,batch1,batch2,batch3,batch4}` is supported (default `all` =
+all 23 batches / 101 extended + 20 baseline prerequisite runs = 121 requested);
+bounds are updated to **10..110 extended / 130 total requested**, per-batch max
+20. Batch4 adds 4 baseline prerequisite runs: `create_index,create_am` before
+`psql` and `create_index,create_am` before `event_trigger`/`event_trigger_login`
+(`create_am` needs `create_index` fixtures `fast_emp4000`/`grect2ind`; both
+batches get fresh clusters, so reuse across batches is allowed).
+
+| Batch | Timeout | Baseline prerequisites | Extended tests (all outside 112 baseline) |
+|---|---:|---|---|
+| `copy_io` | 420s | none | `copy copyselect copydml copyencoding` |
+| `copy2_lobj` | 420s | none | `copy2 largeobject` |
+| `plpgsql` | 600s | none | `plpgsql` |
+| `psql` | 600s | `create_index create_am` | `psql` |
+| `event_triggers` | 420s | `create_index create_am` | `event_trigger event_trigger_login` |
+| `pubsub` | 420s | none | `publication subscription` |
+| `numa_tablespace` | 420s | none | `numa tablespace` |
+
+Explicit exclusions (static in `run-extended-sql-regression.sh`; copied to
+`env/excluded-tests.tsv` in live evidence):
+
+| Excluded test | Reason |
+|---|---|
+| `collate.icu.utf8` | Requires ICU collation provider/locale fixtures (no ICU collations in pgrust or lane container); ICU-provider-specific fixture |
+| `collate.linux.utf8` | Requires Linux/glibc full locale set + OS-specific collation output; non-portable environment-dependent fixture |
+| `collate.windows.win1252` | Windows-only WIN1252/Visual C++/mingw collation fixture (unconditionally skips on Linux) |
+| `opr_sanity` | Requires C `regress.so` `binary_coercible(oid, oid)` helper from `test_setup` (unsupported; 14 missing-function errors, evaluated W221) |
+| `select_views` | Depends on `create_view` fixture objects (`create_view` is harness-excluded because it requires C `regress.so` `interpt_pp`) |
+
+Offline `scripts/regress/test_extended_sql_regression.sh` is **208 passed, 0
+failed** (was 158; adds batch4 plans/checks/dry-run/live filtering, explicit
+exclusion overlap/duplicate/accounting negative tests, updated counts/bounds);
+`bash -n` and shellcheck clean.
+
+**Live result (profile all, Linux aarch64, same W199/W168 `main_main/full`
+artifact): 23 batches, 101 extended + 20 baseline prerequisite runs = 121
+requested → extended 81 PASS / 20 FAIL / 0 SKIP, prerequisite 14 PASS / 6 FAIL
+/ 0 SKIP = total 95 PASS / 26 FAIL / 0 SKIP; harness OK, 0 timeouts, 0 missing
+TAP results, 0 internal errors, 0 skipped.** Existing W212/W216/W221 results
+are unchanged (extended 69 PASS / 18 FAIL; prerequisite 12 PASS / 4 FAIL);
+batch4 adds extended **12 PASS / 2 FAIL** (`copy2`, `plpgsql`) and prerequisite
+**2 PASS / 2 FAIL** (`create_am` x2 pass; `create_index` x2 known accepted
+tie-order). Profile batch4 alone (`profile-batch4/`): 7 batches / 18
+requested → extended **12 PASS / 2 FAIL / 0 SKIP**, prerequisite **2 PASS / 2
+FAIL**, total **14 PASS / 4 FAIL / 0 SKIP**; harness OK.
+
+| Batch | Extended | Prereq | Requested | PASS | FAIL | SKIP | Harness |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `copy_io` | 4 | 0 | 4 | 4 | 0 | 0 | ok |
+| `copy2_lobj` | 2 | 0 | 2 | 1 (`largeobject`) | 1 (`copy2`) | 0 | ok |
+| `plpgsql` | 1 | 0 | 1 | 0 | 1 (`plpgsql`) | 0 | ok |
+| `psql` | 1 | 2 | 3 | 2 (`create_am`, `psql`) | 1 (`create_index` prereq) | 0 | ok |
+| `event_triggers` | 2 | 2 | 4 | 3 (`create_am`, `event_trigger`, `event_trigger_login`) | 1 (`create_index` prereq) | 0 | ok |
+| `pubsub` | 2 | 0 | 2 | 2 (`publication`, `subscription`) | 0 | 0 | ok |
+| `numa_tablespace` | 2 | 0 | 2 | 2 (`numa`, `tablespace`) | 0 | 0 | ok |
+| **Total** | **14** | **4** | **18** | **14** | **4** | **0** | **ok** |
+
+Batch4 extended passing (12): `copy`, `copyselect`, `copydml`, `copyencoding`,
+`largeobject`, `psql`, `event_trigger`, `event_trigger_login`, `publication`,
+`subscription`, `numa`, `tablespace`. `create_am` prerequisite passes (x2);
+`create_index` prerequisite is the same accepted 112-baseline tie-order
+divergence (x2) and still provides `fast_emp4000`/`grect2ind`, so `create_am`
+and both `event_trigger` tests run and pass.
+
+### W225 failure triage
+
+- **`copy2`** (extended, 1 diff hunk / 3 `+ERROR` lines): `CREATE TABLE
+  hard_err(foo widget)` fails with `type "widget" does not exist`, then `COPY
+  hard_err ...` fails `relation "hard_err" does not exist`. `widget` is created
+  by upstream `create_type`, which is a built-in harness exclusion because it
+  requires C `regress.so` functions (`widget_in/widget_out`). This is a
+  missing-C-fixture prerequisite gap (not a `copy2` engine regression); every
+  other COPY/trigger/on_error/default case in `copy2` matches. Kept selected so
+  the gap stays visible; no SQL/expected/allowlist change.
+- **`plpgsql`** (extended, 1 EXPLAIN-only hunk): with `set debug_parallel_query
+  = on`, `EXPLAIN (VERBOSE, COSTS OFF) SELECT error_trap_test()` expects
+  `Gather` (Workers Planned: 1, Single Copy: true) around `Result`; pgrust
+  emits `Result` only. All PL/pgSQL execution/output lines (4778-line SQL,
+  5856-line expected) match; result-neutral plan-shape + parallel/Gather carve
+  (§12), planner follow-up.
+- **`psql`** (extended, passed byte-for-byte in both final profile runs): all
+  psql meta-command/client output matches. A reconnaissance run with an
+  incomplete `create_am` prerequisite (missing `create_index`) showed one
+  hunk at `select 1/(15-unique2) from tenk1 order by unique2 limit 19;`
+  (expected 10 rows then division-by-zero; pgrust returned the error without
+  streaming prior rows). The upstream test itself comments that this case is
+  timing-dependent with parallel query; after the correct prerequisite chain
+  both final runs passed this hunk. Track row-streaming-before-error timing as
+  a psql/portal follow-up, not a value bug.
+- **`create_index` prerequisite (x2)**: known accepted 112-baseline tie-order
+  divergence (infinite-distance `ORDER BY f1 <-> '0,1'`), still creates the
+  needed `fast_emp4000`/`grect2ind` fixtures; not a new divergence.
+
+No new real value/error bug, timeout, unsupported-feature crash, or
+C-extension failure was found in batch4; no Rust fix was applied and no
+expected/SQL/allowlist/register file was changed.
+
+Evidence (outside repo):
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w225-sql-extended-batch4/` —
+root `README.md`, profile-all `env/` (including `excluded-tests.tsv`)/`logs/`/
+`reports/`/`sql/<batch>/`, plus `profile-batch4/` with the separate
+`--profile batch4` run. Preserved report hashes: profile all
+`reports/extended-sql-report.json` SHA-256
+`3881fb537a99b2f5261f33bbaa145c9d73414d8b4dc9f42b0f4d9f3274223cd8`,
+`reports/extended-sql-report.md` SHA-256
+`096adf92d12ea078ff42fbe92343acf90db210dfde08ae0de7b706fcb3af6f63`;
+profile batch4 `profile-batch4/reports/extended-sql-report.json` SHA-256
+`e16d45e63d9c682cecc4baab2f2a8488b96a20d8d73bf84ac37bf7ea1e86d7c8`,
+`profile-batch4/reports/extended-sql-report.md` SHA-256
+`f20fadf984fb2ab7bc6669f5b335205e020dc0f2323527999d18950142c6fa45`.
+Same W199/W168 artifact and artifact/share hashes as W212/W216/W221, same
+digest-pinned `postgres:18` image, Debian 13 aarch64 and
+`postgresql-server-dev-18=18.7-1` + pinned `libpq5/libpq-dev=18.7-1`.
+Exact commands are in each `env/commands.txt`; both ran `--check` first.
+
 ### W216 failure triage
 
 No new value bug, internal error, new `+ERROR:` line, timeout, unsupported
@@ -273,9 +398,12 @@ INSERT (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`, `insert`),
   plan (`--plan`), offline validation (`--check`), no-Docker/no-write
   `--dry-run`, and live mode (`--bin-dir`, `--artifacts-dir`,
   digest-pinned `postgres:18` image, `--only-batch`, `--timeout`, `--strict`).
-  Profiles: `all` (default, batch1+batch2+batch3 = 87 extended tests),
-  `batch1` (W212), `batch2` (W216), `batch3` (W221); bounds 15..100 extended /
-  120 total requested, per-batch max 20.
+  Profiles: `all` (default, batch1+batch2+batch3+batch4 = 101 extended
+  tests), `batch1` (W212), `batch2` (W216), `batch3` (W221), `batch4` (W225);
+  bounds 10..110 extended / 130 total requested, per-batch max 20. Static
+  `explicit_excluded_spec` table records the 5 non-runnable remaining tests
+  with reasons; `--plan`/`--check` validate full 233-file corpus accounting
+  (112 baseline + selected extended + 15 harness-excluded + 5 explicit).
   Live mode invokes the existing `scripts/regress/run-sql-regression.sh` per
   batch in one disposable container; it never modifies SQL/expected files,
   installs host packages, or uses broad Docker kill/prune. Raw results/diffs
@@ -286,8 +414,9 @@ INSERT (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`, `insert`),
   default (exit 0, `completed-with-failures`), or exit 1 with `--strict`.
 - `scripts/regress/test_extended_sql_regression.sh` — offline test suite (no
   Docker daemon/server/network; fake `DOCKER` stub writes synthetic raw batch
-  artifacts): **158 passed, 0 failed** (W221 update; was 130). Covers profiles
-  (`all`/`batch1`/`batch2`/`batch3`), help/usage refusals (unknown
+  artifacts): **208 passed, 0 failed** (W225 update; was 158). Covers profiles
+  (`all`/`batch1`/`batch2`/`batch3`/`batch4`), explicit-exclusion
+  overlap/duplicate/accounting negatives, help/usage refusals (unknown
   option, conflicting modes, bad timeout/platform/unpinned image/artifacts
   inside repo), `--plan`/`--check` no-Docker/no-apt and determinism, 112-name
   baseline parse/overlap/exclusion/prerequisite/bound checks, unknown-test and
@@ -412,16 +541,19 @@ baseline remains 99 PASS / 13 FAIL / 0 unexpected (W175/W208), and the
   ties) produce legal plan-dependent differences; future extended-lane
   semantic normalization could track these separately instead of raw byte
   comparison, but must not edit upstream SQL/expected files.
-- **Coverage gap:** 233 upstream `sql/*.sql` files total; after W212 71
-  remained unselected, after W216 39, and W221 batch3 adds 20 more extended
-  tests, leaving **19 unselected**: ICU/Linux/Windows collation
-  (`collate.icu.utf8`, `collate.linux.utf8`, `collate.windows.win1252`), heavy
-  COPY (`copy`, `copy2`, `copydml`, `copyencoding`, `copyselect`),
-  `event_trigger`, `event_trigger_login`, `largeobject`, `numa`, `opr_sanity`
-  (needs C `regress.so` `binary_coercible` helper), `plpgsql`, `psql`,
-  `publication`, `select_views` (depends on excluded `create_view`),
-  `subscription`, `tablespace`. This lane is intentionally bounded, not
-  full-corpus.
+- **Coverage accounting:** 233 upstream `sql/*.sql` files are fully accounted
+  for after W225: 112 policy baseline + 101 selected extended + 15 built-in
+  harness exclusions (`test_setup` + 14 C `regress.so` tests) + 5 explicit
+  static exclusions (`collate.icu.utf8`, `collate.linux.utf8`,
+  `collate.windows.win1252`, `opr_sanity`, `select_views`) = 233, remaining
+  unselected 0. Explicit exclusions are non-runnable fixtures/dependencies, not
+  passing tests; `copy2` remains selected but has one diff hunk because its
+  `widget` type fixture lives in harness-excluded `create_type`.
+- **New W225 follow-ups:** `copy2` C-fixture gap (`create_type`/`widget`);
+  `plpgsql` parallel/Gather plan-shape hunk; `psql` timing-sensitive
+  rows-before-error streaming case (passed in final runs, observed once in
+  reconnaissance); `create_am` prerequisite requires `create_index` fixtures
+  (now encoded).
 - **Automation:** the extended lane is not wired into `verify-all.sh` or
   workflows (out of W212 scope; 112-test policy gate unchanged). Hosted
   Actions remain disabled on the fork; this evidence is local arm64 Docker

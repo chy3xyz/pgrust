@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016,SC2329
 # run-extended-sql-regression.sh — deterministic, non-gating extended upstream
-# SQL regression coverage lane (W212 + W216 batch2).
+# SQL regression coverage lane (W212 + W216 batch2 + W221 batch3 + W225 batch4).
 #
 # Purpose:
 #   Run a curated set of additional upstream PostgreSQL 18.6 SQL regression
@@ -11,10 +11,10 @@
 #   This lane is evidence/coverage only and never edits SQL or expected files.
 #
 # Design:
-#   - Selection is a deterministic, bounded (15-100 extended tests) plan of
+#   - Selection is a deterministic, bounded (10-110 extended tests) plan of
 #     batches across profiles: `batch1` (W212, 35 tests), `batch2` (W216, 32
-#     tests), `batch3` (W221, 21 tests), or the default `all` (all three, 88
-#     tests). Each batch lists extended
+#     tests), `batch3` (W221, 20 tests), `batch4` (W225, 14 tests), or the
+#     default `all` (all four, 101 tests). Each batch lists extended
 #     tests plus optional prerequisite tests from the 112-test baseline (for
 #     server state such as create_index) and runs them in order in a fresh
 #     disposable pgrust cluster. A baseline prerequisite may be reused by
@@ -94,6 +94,14 @@ security|420||privileges rowsecurity
 alter_table|420|create_index|alter_table
 parallel|420|create_misc|select_parallel write_parallel vacuum_parallel maintain_every
 catalog_ts|420||stats_import tsearch tsdicts psql_crosstab psql_pipeline
+# W225 batch4
+copy_io|420||copy copyselect copydml copyencoding
+copy2_lobj|420||copy2 largeobject
+plpgsql|600||plpgsql
+psql|600|create_index,create_am|psql
+event_triggers|420|create_index,create_am|event_trigger event_trigger_login
+pubsub|420||publication subscription
+numa_tablespace|420||numa tablespace
 EOF
 }
 
@@ -116,8 +124,30 @@ batch_in_profile() {
                 numeric_window|queries_cte|security|alter_table|parallel|catalog_ts) return 0 ;;
             esac
             ;;
+        batch4)
+            case "$bname" in
+                copy_io|copy2_lobj|plpgsql|psql|event_triggers|pubsub|numa_tablespace) return 0 ;;
+            esac
+            ;;
     esac
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# Static exclusion table for the remaining upstream corpus tests that cannot
+# be selected in this lane. Fields: test_name|reason. These are disjoint from
+# the 112-test baseline, the selected extended tests, and the 15 built-in
+# harness exclusions in scripts/regress/run-sql-regression.sh. Together they
+# account for all 233 upstream sql/*.sql files.
+# ---------------------------------------------------------------------------
+explicit_excluded_spec() {
+    cat <<'EOF'
+collate.icu.utf8|requires ICU collation provider/locale fixtures (no ICU collations in pgrust or the lane container); test is ICU-provider-specific
+collate.linux.utf8|requires Linux/glibc full locale set and OS-specific collation output; non-portable environment-dependent fixture
+collate.windows.win1252|Windows-only WIN1252/Visual C++/mingw collation fixture (unconditionally skips on Linux)
+opr_sanity|requires C regress.so binary_coercible(oid, oid) helper from test_setup (unsupported; 14 missing-function errors, evaluated W221)
+select_views|depends on create_view fixture objects (create_view is harness-excluded because it requires C regress.so interpt_pp)
+EOF
 }
 
 usage() {
@@ -125,9 +155,11 @@ usage() {
 Usage: run-extended-sql-regression.sh [options]
 
 Run the curated extended upstream SQL regression coverage lane (W212 batch1
-35 tests + W216 batch2 32 tests + W221 batch3 20 tests = 87 additional
-upstream 18.6 tests outside the 112-test policy baseline) using the existing
-scripts/regress/run-sql-regression.sh harness.
+35 tests + W216 batch2 32 tests + W221 batch3 20 tests + W225 batch4 14 tests
+= 101 additional upstream 18.6 tests outside the 112-test policy baseline)
+using the existing scripts/regress/run-sql-regression.sh harness. Corpus
+accounting: 112 baseline + 101 selected extended + 15 built-in harness
+exclusions + 5 explicit static exclusions = 233 upstream sql/*.sql files.
 
 Modes:
   --plan                  Validate the curated selection and print the
@@ -136,7 +168,9 @@ Modes:
   --check                 Offline self-check: corpus files exist, 112-test
                           baseline parsed, extended selection disjoint from
                           baseline, prerequisites from baseline, no excluded
-                          C regress.so/test_setup tests, bounded counts.
+                          C regress.so/test_setup tests, explicit exclusions
+                          valid/disjoint, bounded counts, and full 233-file
+                          corpus accounting (112+selected+15+explicit).
   --dry-run               Validate paths/options and print the planned Docker
                           command and per-batch plan without starting Docker
                           or writing files.
@@ -163,9 +197,9 @@ Live options:
                           Per-batch pg_regress timeouts are fixed by the plan.
   --only-batch NAME       Run only one named planned batch (live/dry-run).
   --profile NAME          Curated selection profile: all (default: batch1 +
-                          batch2 + batch3, 87 extended tests), batch1 (W212,
-                          35 tests), batch2 (W216, 32 tests), or batch3
-                          (W221, 20 tests).
+                          batch2 + batch3 + batch4, 101 extended tests),
+                          batch1 (W212, 35 tests), batch2 (W216, 32 tests),
+                          batch3 (W221, 20 tests), or batch4 (W225, 14 tests).
   --strict                Exit 1 when any extended/prerequisite test fails
                           (default: non-gating; test failures are reported but
                           only harness errors/timeouts fail closed).
@@ -336,18 +370,23 @@ done
 # Selection validation (offline; no Docker, no writes)
 # ---------------------------------------------------------------------------
 case "$PROFILE" in
-    all|batch1|batch2|batch3) ;;
-    *) usage_error "--profile must be one of all, batch1, batch2, batch3 (got '$PROFILE')" ;;
+    all|batch1|batch2|batch3|batch4) ;;
+    *) usage_error "--profile must be one of all, batch1, batch2, batch3, batch4 (got '$PROFILE')" ;;
 esac
 BASELINE_SPACE=""
 BASELINE_COUNT=0
 VALIDATION_FAILED=0
 VALIDATION_ERRORS=""
 EXTENDED_COUNT=0
+ALL_EXTENDED_COUNT=0
 PREREQ_COUNT=0
 TOTAL_REQUESTED=0
 BATCH_COUNT=0
 PLAN_LINES=""
+EXCLUDED_COUNT=0
+CORPUS_COUNT=0
+ACCOUNTED_COUNT=0
+BUILTIN_EXCLUDED_COUNT=15
 
 validation_error() {
     VALIDATION_FAILED=1
@@ -404,13 +443,15 @@ validate_selection() {
         validation_error "vendored regression corpus not found at $REGRESS_DIR"
     fi
 
-    local seen_ext=" " seen_batches=" " selected_batches=" "
+    local seen_ext=" " seen_batches=" " selected_batches=" " seen_excluded=" "
     local line bname btimeout bprereq bextrest
     local ext_list prereq_list t name_count prereq_runs
     local seen_batch_prereq
     BATCH_COUNT=0
     EXTENDED_COUNT=0
+    ALL_EXTENDED_COUNT=0
     PREREQ_COUNT=0
+    EXCLUDED_COUNT=0
     PLAN_LINES=""
 
     while IFS= read -r line; do
@@ -468,6 +509,7 @@ validate_selection() {
         name_count=0
         for t in $ext_list; do
             name_count=$((name_count + 1))
+            ALL_EXTENDED_COUNT=$((ALL_EXTENDED_COUNT + 1))
             if is_builtin_excluded "$t"; then
                 validation_error "batch $bname extended test '$t' is excluded by the harness (C regress.so/test_setup)"
             fi
@@ -500,15 +542,60 @@ validate_selection() {
 $(extended_batches_spec)
 EOF
 
+    # Validate the explicit exclusion table and corpus accounting.
+    local exline exname exreason
+    while IFS= read -r exline; do
+        case "$exline" in
+            ''|'#'*) continue ;;
+        esac
+        exname=${exline%%|*}
+        exreason=${exline#*|}
+        if [ "$exname" = "$exline" ] || [ -z "$exname" ] || [ -z "$exreason" ]; then
+            validation_error "malformed explicit exclusion line (expected name|reason): $exline"
+            continue
+        fi
+        if in_space_list "$exname" "$seen_excluded"; then
+            validation_error "duplicate explicit excluded test '$exname'"
+        fi
+        seen_excluded="$seen_excluded$exname "
+        if is_builtin_excluded "$exname"; then
+            validation_error "explicit excluded test '$exname' overlaps built-in harness exclusions"
+        fi
+        if in_space_list "$exname" "$BASELINE_SPACE"; then
+            validation_error "explicit excluded test '$exname' overlaps the 112-test baseline"
+        fi
+        if in_space_list "$exname" "$seen_ext"; then
+            validation_error "explicit excluded test '$exname' is also an extended test"
+        fi
+        if [ ! -f "$REGRESS_DIR/sql/$exname.sql" ] || [ ! -f "$REGRESS_DIR/expected/$exname.out" ]; then
+            validation_error "unknown explicit excluded test '$exname' (missing sql/expected files)"
+        fi
+        EXCLUDED_COUNT=$((EXCLUDED_COUNT + 1))
+    done <<EOF
+$(explicit_excluded_spec)
+EOF
+
+    CORPUS_COUNT=0
+    if [ -d "$REGRESS_DIR/sql" ]; then
+        CORPUS_COUNT=$(find "$REGRESS_DIR/sql" -maxdepth 1 -type f -name '*.sql' | wc -l | tr -d '[:space:]')
+    fi
+    ACCOUNTED_COUNT=$((BASELINE_COUNT + ALL_EXTENDED_COUNT + BUILTIN_EXCLUDED_COUNT + EXCLUDED_COUNT))
+    if [ "$CORPUS_COUNT" -ne 233 ]; then
+        validation_error "expected 233 upstream sql/*.sql corpus files, found $CORPUS_COUNT"
+    fi
+    if [ "$ACCOUNTED_COUNT" -ne "$CORPUS_COUNT" ]; then
+        validation_error "corpus accounting mismatch: baseline $BASELINE_COUNT + extended $ALL_EXTENDED_COUNT + builtin-excluded $BUILTIN_EXCLUDED_COUNT + explicit-excluded $EXCLUDED_COUNT = $ACCOUNTED_COUNT, expected $CORPUS_COUNT"
+    fi
+
     TOTAL_REQUESTED=$((EXTENDED_COUNT + PREREQ_COUNT))
     if [ "$BATCH_COUNT" -lt 1 ]; then
         validation_error "profile '$PROFILE' selected no batches"
     fi
-    if [ "$EXTENDED_COUNT" -lt 15 ] || [ "$EXTENDED_COUNT" -gt 100 ]; then
-        validation_error "extended test count $EXTENDED_COUNT outside bounded range 15..100"
+    if [ "$EXTENDED_COUNT" -lt 10 ] || [ "$EXTENDED_COUNT" -gt 110 ]; then
+        validation_error "extended test count $EXTENDED_COUNT outside bounded range 10..110"
     fi
-    if [ "$TOTAL_REQUESTED" -gt 120 ]; then
-        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 120"
+    if [ "$TOTAL_REQUESTED" -gt 130 ]; then
+        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 130"
     fi
     if [ -n "$ONLY_BATCH" ] && ! in_space_list "$ONLY_BATCH" "$selected_batches"; then
         validation_error "--only-batch '$ONLY_BATCH' is not a planned batch in profile '$PROFILE'"
@@ -523,7 +610,11 @@ print_plan() {
     printf 'extended_tests=%s\n' "$EXTENDED_COUNT"
     printf 'prerequisite_tests=%s\n' "$PREREQ_COUNT"
     printf 'total_requested_tests=%s\n' "$TOTAL_REQUESTED"
-    printf 'extended_count_bounds=15..100\n'
+    printf 'extended_count_bounds=10..110\n'
+    printf 'corpus_tests=%s\n' "$CORPUS_COUNT"
+    printf 'harness_excluded_tests=%s\n' "$BUILTIN_EXCLUDED_COUNT"
+    printf 'explicit_excluded_tests=%s\n' "$EXCLUDED_COUNT"
+    printf 'accounted_corpus_tests=%s\n' "$ACCOUNTED_COUNT"
     printf 'corpus=%s\n' "$REGRESS_DIR"
     if [ -n "$ONLY_BATCH" ]; then
         printf 'selected_batch=%s\n' "$ONLY_BATCH"
@@ -563,8 +654,8 @@ if [ "$MODE" = "check" ]; then
     if [ "$VALIDATION_FAILED" -ne 0 ]; then
         exit 1
     fi
-    printf '%s: check OK: profile %s: %s batches, %s extended tests, %s baseline prerequisite run(s), %s total requested (112-test policy baseline unchanged)\n' \
-        "$SCRIPT_NAME" "$PROFILE" "$BATCH_COUNT" "$EXTENDED_COUNT" "$PREREQ_COUNT" "$TOTAL_REQUESTED"
+    printf '%s: check OK: profile %s: %s batches, %s extended tests, %s baseline prerequisite run(s), %s total requested; corpus accounting %s/%s (%s baseline + %s extended-selected + %s harness-excluded + %s explicit-excluded; 112-test policy baseline unchanged)\n' \
+        "$SCRIPT_NAME" "$PROFILE" "$BATCH_COUNT" "$EXTENDED_COUNT" "$PREREQ_COUNT" "$TOTAL_REQUESTED" "$ACCOUNTED_COUNT" "$CORPUS_COUNT" "$BASELINE_COUNT" "$ALL_EXTENDED_COUNT" "$BUILTIN_EXCLUDED_COUNT" "$EXCLUDED_COUNT"
     exit 0
 fi
 
@@ -792,6 +883,8 @@ chmod 0777 "$ARTIFACTS_DIR/sql" "$ARTIFACTS_DIR/reports" "$ARTIFACTS_DIR/env" 2>
 
 selected_batches_spec > "$ARTIFACTS_DIR/env/batches.tsv"
 chmod 0644 "$ARTIFACTS_DIR/env/batches.tsv"
+explicit_excluded_spec > "$ARTIFACTS_DIR/env/excluded-tests.tsv"
+chmod 0644 "$ARTIFACTS_DIR/env/excluded-tests.tsv"
 print_plan > "$ARTIFACTS_DIR/env/plan.txt"
 
 {
@@ -813,6 +906,10 @@ print_plan > "$ARTIFACTS_DIR/env/plan.txt"
     printf 'extended_tests=%s\n' "$EXTENDED_COUNT"
     printf 'prerequisite_tests=%s\n' "$PREREQ_COUNT"
     printf 'total_requested_tests=%s\n' "$TOTAL_REQUESTED"
+    printf 'corpus_tests=%s\n' "$CORPUS_COUNT"
+    printf 'harness_excluded_tests=%s\n' "$BUILTIN_EXCLUDED_COUNT"
+    printf 'explicit_excluded_tests=%s\n' "$EXCLUDED_COUNT"
+    printf 'accounted_corpus_tests=%s\n' "$ACCOUNTED_COUNT"
     printf 'strict=%s\n' "$STRICT"
     printf 'only_batch=%s\n' "${ONLY_BATCH:-<all>}"
 } > "$ARTIFACTS_DIR/env/env.txt"
@@ -1289,7 +1386,7 @@ md.append("")
 md.append("- Overall: **%s**" % overall.upper())
 md.append("- Harness status: **%s**" % report["summary"]["harness_status"].upper())
 md.append("- Generated (UTC): %s" % generated_at)
-md.append("- Lane: `extended-sql-regression` (non-gating, W212/W216); 112-test policy baseline/repository register unchanged")
+md.append("- Lane: `extended-sql-regression` (non-gating, W212/W216/W221/W225); 112-test policy baseline/repository register unchanged")
 md.append("- Selection profile: `%s`" % env.get("profile", "all"))
 md.append("- Image: `%s` (pgrust artifact: `%s`)" % (env.get("postgres_image", "?"), env.get("bin_dir", "?")))
 md.append("- Selection: %s batches, %s extended tests + %s baseline prerequisite tests = %s requested" % (
