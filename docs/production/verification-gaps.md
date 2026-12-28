@@ -4210,3 +4210,34 @@ hosted CI remain open.
   run; W219 used trust socket). No external PKI/CRL/mTLS/cert rotation, no
   AEAD/KMS/rotation, local 0444 offsite not cloud WORM/remote transport, timer
   not fired.
+
+## W231 Hearth memory observability + W229 metrics: live validation (2026-12-28)
+
+Closed (live small single-host): fresh Linux arm64 fast-profile pgrust
+artifact from current main `adece599da` (`postgres` SHA-256 `d92fb1bb...`,
+built in `w168-arm64-builder:rust1.96`) live-validated in disposable
+`postgres:18 --network none --user postgres`: superuser-applied
+`scripts/memory-broker-views.sql`; `pgrust: memctx` preserved existing lines
+and emitted four bounded `memctx: pool ...` lines (hearth pool on,
+claimed/warm/in-use/resident/idle-tail coherent; non-superuser rejected);
+`pgrust_memory_pool` 50 rows/6 kinds and `pgrust_memory_settings` 163 rows
+including `pool_idle_tail`/`pool_peak_release`; function EXECUTE/view SELECT
+grant semantics verified; pool stats moved coherently under workload/concurrent
+sessions; five W229 queries from `deploy/monitoring/metrics_queries.sql`
+returned expected shapes as superuser and least-privilege role; real cached
+`postgres_exporter` 0.21.1 emitted `pg_up 1`, load-error 0, all 26
+`pgrust_memory_pool_*` names / 48 series plus existing alert SQL metrics;
+mimalloc leg confirmed pool-off zeros/off and NULL resident query 0 rows.
+716/716 checks PASS; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`.
+Remaining gaps: one local arm64 Docker host, non-root fast-profile single
+server; no live Prometheus scrape/Grafana datasource/render/browser run,
+Alertmanager or node_exporter in W231; no x86_64/clean-host/multi-host/hosted
+CI; optional view still requires superuser apply; pool gauges diagnostic only
+(no alert rule); mimalloc Hearth fields zero/off by design; exporter default
+`wal` collector `pg_ls_waldir` permission denial under least privilege and
+promtool naming-style lints (`_total` gauges, `_ns`/`_ms` abbreviations)
+remain open (pre-existing/unrelated to custom SQL); observability only —
+≤1 MB/conn target still unmet (~1.08–1.26 MB/conn W123/W128), no
+per-connection live/stack reduction; `memctx` stack high-water and broker
+`thread_stacks`/`allocator_retained` gaps remain.

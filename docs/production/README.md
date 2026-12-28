@@ -1794,3 +1794,25 @@ pgrust-source TLS encrypted backup/PITR not separately run; no multi-host/
 DNS/service switch, production cutover certification, large scale, x86_64,
 hosted CI, external PKI/CRL/mTLS/rotation; passphrase-only AES-CBC/PBKDF2 and
 local 0444 offsite (no AEAD/KMS/rotation/cloud WORM); timer not fired.
+
+## W231 Hearth memory observability + W229 metrics: live validation (2026-12-28)
+
+Fresh Linux arm64 fast-profile pgrust artifact built from main `adece599da`
+(`postgres` SHA-256 `d92fb1bb...`) live-validated in disposable
+`postgres:18 --network none --user postgres`: `scripts/memory-broker-views.sql`
+applies cleanly; `pgrust: memctx` existing lines plus four bounded
+`memctx: pool ...` lines; non-superuser rejected; `pgrust_memory_pool` 50 rows
+(6 kinds) and `pgrust_memory_settings` 163 rows with `pool_idle_tail`/
+`pool_peak_release`; view/function grants verified; coherent pool movement
+under small workload/concurrent sessions; all five W229 SQL queries (superuser
+and least-privilege role) plus real cached `postgres_exporter` 0.21.1 scrape
+(26 `pgrust_memory_pool_*` names / 48 series, `pg_up 1`, load-error 0);
+mimalloc leg shows pool off/zeros and NULL resident -> 0 rows. 716/716
+validation checks PASS; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`.
+Remaining: single local arm64/fast-profile host, no live Prometheus/Grafana
+render, no x86_64/clean-host/multi-host/hosted CI; view needs superuser apply;
+diagnostic gauges only (no alert rule); mimalloc Hearth fields zero/off;
+exporter default `wal` collector `pg_ls_waldir` denial and promtool style lints
+open; observability only — ≤1 MB/conn still unmet (W123/W128 ~1.08–1.26
+MB/conn), no per-connection live/stack reduction.
