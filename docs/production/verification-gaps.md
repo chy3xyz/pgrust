@@ -3639,6 +3639,64 @@ GitHub Actions (currently disabled, HTTP 422); container digest/SBOM is not
 auto-attached to the draft release/MANIFEST, no combined multi-arch index,
 and AGPL/source-offer + base-image policy reviews remain open.
 
+## W225 update (2026-12-28): extended SQL batch4 (non-gating)
+
+- Extended `scripts/regress/run-extended-sql-regression.sh` with
+  `--profile batch4` (default `all` = batch1+batch2+batch3+batch4, 23 batches /
+  **101 selected extended tests** + 20 baseline prerequisite runs = 121
+  requested; bounds 10..110 extended / 130 total, per-batch max 20) and a final
+  7-batch / **14-test** selection disjoint from the 112-test baseline and
+  W212/W216/W221's 87: `copy_io` (`copy copyselect copydml copyencoding`),
+  `copy2_lobj` (`copy2 largeobject`), `plpgsql`, `psql` (prereq
+  `create_index,create_am`), `event_triggers` (prereq `create_index,create_am`:
+  `event_trigger event_trigger_login`), `pubsub` (`publication subscription`),
+  and `numa_tablespace` (`numa tablespace`). `create_am` needs `create_index`
+  fixtures (`fast_emp4000`/`grect2ind`); its x2 prerequisites pass, while
+  `create_index` x2 remains the known accepted baseline tie-order divergence.
+- Added static `explicit_excluded_spec` table with reasons for the 5 remaining
+  non-runnable upstream tests: `collate.icu.utf8` (ICU provider/locales),
+  `collate.linux.utf8` (Linux/glibc locale output), `collate.windows.win1252`
+  (Windows-only), `opr_sanity` (C `regress.so` `binary_coercible` helper),
+  `select_views` (depends on harness-excluded `create_view` C-lib fixture).
+  `--plan`/`--check` now enforce full corpus accounting: **112 baseline + 101
+  selected extended + 15 built-in harness exclusions (`test_setup` + 14 C
+  `regress.so`) + 5 explicit exclusions = 233/233**, remaining 0; live
+  evidence also records `env/excluded-tests.tsv`.
+- Offline `scripts/regress/test_extended_sql_regression.sh` **208 passed, 0
+  failed** (was 158; batch4 plans/checks/dry-run/live filtering, explicit
+  exclusion overlap/duplicate/corpus-accounting negatives, updated counts);
+  `bash -n`/shellcheck clean.
+- Live Linux aarch64 disposable `postgres:18` (same digest, Debian 13,
+  `postgresql-server-dev-18=18.7-1.pgdg13+5`, pinned libpq 18.7; same
+  W199/W168 `main_main/full` artifact, hashes recorded) profile all: harness
+  OK, 0 timeouts/missing TAP/internal errors/skips; extended **81 PASS / 20
+  FAIL / 0 SKIP** (W212 29/6 + W216 24/8 + W221 16/4 + W225 12/2),
+  prerequisites **14 PASS / 6 FAIL** (accepted baseline `create_index` x5 +
+  `geometry` tie-order), total **95 PASS / 26 FAIL / 0 SKIP**. Profile batch4
+  alone: extended **12 PASS / 2 FAIL / 0 SKIP**, prerequisite **2 PASS / 2
+  FAIL**, total **14 PASS / 4 FAIL / 0 SKIP**.
+- Batch4 failures: `copy2` (1 diff hunk; `CREATE TABLE hard_err(foo widget)`
+  fails because `widget` comes from harness-excluded C `create_type`; not a
+  copy2 engine bug) and `plpgsql` (1 EXPLAIN-only `Gather` vs `Result` hunk
+  under `debug_parallel_query=on`; all PL/pgSQL execution output matches).
+  `psql` passed byte-for-byte in both final runs; a reconnaissance run with
+  incomplete `create_am` prerequisite observed one timing-sensitive
+  rows-before-error hunk at `select 1/(15-unique2) ... limit 19` (upstream
+  comment notes timing-dependence). No new value/error bug, timeout, or
+  unsupported-feature crash; no Rust fix or SQL/expected/allowlist/register
+  change. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w225-sql-extended-batch4/`
+  (root profile all + `profile-batch4/`); profile all report JSON SHA-256
+  `3881fb537a99b2f5261f33bbaa145c9d73414d8b4dc9f42b0f4d9f3274223cd8`, batch4
+  JSON `e16d45e63d9c682cecc4baab2f2a8488b96a20d8d73bf84ac37bf7ea1e86d7c8`.
+  Docs updated (`sql-regression-extended-results.md`, GOALS/README/
+  `docs/production/README.md`/this doc/`regression-divergence-policy.md`).
+- Remaining gaps: extended lane still non-gating and not wired into
+  `verify-all.sh`/workflows; local arm64 Docker only (no x86_64 live run/
+  hosted Actions); planner/parallel/ordering-fixture follow-ups, `copy2`
+  C-fixture `widget` gap, `psql` timing-sensitive rows-before-error streaming,
+  and existing baseline `create_index`/`geometry` tie-order divergences.
+
 ## W221 update (2026-12-28): extended SQL batch3 (non-gating)
 
 - Extended `scripts/regress/run-extended-sql-regression.sh` with

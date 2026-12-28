@@ -3856,6 +3856,48 @@ TLS client options.
   (owner registry credentials/secrets/approval + GitHub Actions disabled on
   fork); no hosted run or published image claim.
 
+### Item 6 follow-up W225 (2026-12-28)
+
+- **W225 extended SQL batch4 (final):** added `--profile batch4`, 7 batches /
+  **14 additional upstream 18.6 tests** (`copy_io`: `copy copyselect copydml
+  copyencoding`; `copy2_lobj`: `copy2 largeobject`; `plpgsql`; `psql` with
+  `create_index,create_am`; `event_triggers`: `event_trigger
+  event_trigger_login` with `create_index,create_am`; `pubsub`: `publication
+  subscription`; `numa_tablespace`: `numa tablespace`), 4 baseline prerequisite
+  runs / 18 requested, disjoint from the 112-test baseline and W212/W216/W221's
+  87 (101 selected extended total). Added static `explicit_excluded_spec`
+  table for the 5 remaining non-runnable tests with reasons
+  (`collate.icu.utf8`, `collate.linux.utf8`, `collate.windows.win1252`,
+  `opr_sanity`, `select_views`) and `--plan`/`--check` corpus accounting:
+  **112 baseline + 101 extended + 15 built-in harness exclusions + 5 explicit
+  exclusions = 233/233** (0 unaccounted). Bounds updated to 10..110 extended /
+  130 total requested; offline `scripts/regress/test_extended_sql_regression.sh`
+  **208 passed, 0 failed** (was 158; batch4 plans/checks/dry-run/live filtering,
+  explicit-exclusion overlap/duplicate/accounting negatives, updated counts);
+  bash -n/shellcheck clean. Live Linux aarch64 Docker `postgres:18` (same
+  W199/W168 full artifact, pinned PG18.7 tools/libpq): profile all harness OK,
+  23 batches, extended **81 PASS / 20 FAIL / 0 SKIP** (W212 29/6 + W216 24/8 +
+  W221 16/4 + W225 12/2), prerequisites **14 PASS / 6 FAIL** (known baseline
+  `create_index` x5 + `geometry` tie-order), total **95 PASS / 26 FAIL / 0
+  SKIP**; profile batch4 alone: extended **12 PASS / 2 FAIL / 0 SKIP**,
+  prerequisite **2 PASS / 2 FAIL** (`create_am` x2 pass; `create_index` x2
+  known tie-order), total **14 PASS / 4 FAIL / 0 SKIP**. Batch4 failures:
+  `copy2` (1 hunk; `widget` type fixture lives in C-`regress.so`
+  harness-excluded `create_type`, prerequisite fixture gap) and `plpgsql`
+  (1 EXPLAIN-only `Gather` vs `Result` plan-shape hunk); `psql` passed both
+  final runs (a recon run with incomplete `create_am` prerequisite observed
+  one timing-sensitive rows-before-error hunk). No new value/error bug, no
+  Rust fix or SQL/expected/allowlist/register changes. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w225-sql-extended-batch4/`
+  (profile all root + `profile-batch4/`; profile all JSON SHA-256
+  `3881fb537a99b2f5261f33bbaa145c9d73414d8b4dc9f42b0f4d9f3274223cd8`). Docs
+  updated (extended-results, verification-gaps, divergence policy, README,
+  production README). Remaining gaps: non-gating/not wired into
+  `verify-all.sh`/workflows, local arm64 Docker only, planner/parallel/
+  ordering-fixture follow-ups, `copy2` C-fixture gap, `psql` timing-sensitive
+  streaming case, and existing baseline `create_index`/`geometry` tie-order
+  divergences.
+
 ### Item 6 follow-up W221 (2026-12-28)
 
 - **W221 extended SQL batch3:** added `--profile batch3` and 6 batches / **20

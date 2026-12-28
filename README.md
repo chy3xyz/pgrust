@@ -447,7 +447,24 @@ tie-order); new failures are plan/EXPLAIN shape, parallel/Gather carve,
 hash-batching stats, or unspecified-order MERGE/rowtypes output with no new
 value/error/unsupported bug (see
 `docs/production/sql-regression-extended-results.md`). 39 of 233 upstream SQL
-tests remain unselected.
+tests remain unselected at W216.
+
+W221/W225 completed the non-gating extended lane through batch4: W221 added
+20 tests (`--profile batch3`) and W225 added the final 14-test batch
+(`--profile batch4`; `copy copyselect copydml copyencoding`, `copy2
+largeobject`, `plpgsql`, `psql`, `event_trigger event_trigger_login`,
+`publication subscription`, `numa tablespace`), for **101 selected extended
+tests** total (112 baseline + 101 selected + 15 built-in harness exclusions + 5
+explicit non-runnable exclusions = 233/233 upstream files, 0 unaccounted;
+explicit exclusions are `collate.icu.utf8`, `collate.linux.utf8`,
+`collate.windows.win1252`, `opr_sanity`, `select_views`). Offline tests now
+**208 passed**. Live arm64 Docker profile all: extended **81 PASS / 20 FAIL**
+plus prerequisite 14 PASS / 6 FAIL (accepted baseline `create_index`/`geometry`
+tie-order); profile batch4: extended **12 PASS / 2 FAIL** (copy2 C-fixture gap
+and plpgsql plan-shape) plus prerequisite 2/2 (`create_am` pass, `create_index`
+tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
+`docs/production/sql-regression-extended-results.md` and evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w225-sql-extended-batch4/`.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
