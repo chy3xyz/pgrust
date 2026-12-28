@@ -22,6 +22,7 @@ NETNS_DRILL="$SCRIPT_DIR/network_partition_drill.sh"
 HA_MULTICONTAINER="$SCRIPT_DIR/ha_multicontainer_drill.sh"
 NODE_HELPER="$SCRIPT_DIR/ha_multicontainer_node.sh"
 NETNS_REPORT_TEST="$SCRIPT_DIR/test_netns_partition_report.py"
+HMC_REPORT_PY="$SCRIPT_DIR/../ci/experimental_report.py"
 WITNESS="$SCRIPT_DIR/quorum_witness.pl"
 PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
 
@@ -102,9 +103,11 @@ unset ARTIFACT_DIR ART WALGEN_WORK_DIR WALGEN_EVIDENCE_DIR WALGEN_PRIMARY_PORT
 unset WALGEN_STANDBY_PORT WALGEN_ITERATIONS WALGEN_TIMEOUT
 unset HAQ_WORK_DIR HAQ_REPORT_FILE HAQ_TIMEOUT HAQ_PRIMARY_PORT
 unset HAQ_STANDBY_PORT HAQ_PROXY_PORT HAQ_WITNESS1_PORT HAQ_WITNESS2_PORT HAQ_WITNESS3_PORT
+unset HAQ_FENCING_COMMAND HAQ_FENCING_TIMEOUT_S HAQ_SLA_RTO_MS HAQ_SLA_RPO_ROWS ENFORCE_SLA
 unset HAAF_WORK_DIR HAAF_REPORT_FILE HAAF_TIMEOUT HAAF_LEASE_MS HAAF_RENEW_MS
 unset HAAF_FAILURE_TIMEOUT_MS HAAF_PRIMARY_PORT HAAF_STANDBY_PORT HAAF_PROXY_PORT
 unset HAAF_WITNESS1_PORT HAAF_WITNESS2_PORT HAAF_WITNESS3_PORT
+unset HAAF_FENCING_COMMAND HAAF_FENCING_TIMEOUT_S HAAF_SLA_RTO_MS HAAF_SLA_RPO_ROWS
 unset NETNS_WORK_DIR NETNS_REPORT_FILE NETNS_TIMEOUT NETNS_PRIMARY_PORT NETNS_STANDBY_PORT
 unset NETNS_DELAY_MS NETNS_COMMITS NETNS_BLOCK_HOLD_MS NETNS_PRIMARY_IP NETNS_STANDBY_IP
 unset NETNS_TOOLS_DIR NETNS_PG_USER
@@ -859,6 +862,107 @@ else
     not_ok "ha_quorum_drill --timeout validation"
 fi
 
+if run_expect 0 "ha_quorum help w220 fencing slas" bash "$HAQUORUM" --help \
+    && grep -q -- '--fencing-command CMD' "$OUT" \
+    && grep -q -- '--fencing-timeout S' "$OUT" \
+    && grep -q 'PGRUST_FENCE_NODE' "$OUT" \
+    && grep -q 'PGRUST_FENCE_EPOCH' "$OUT" \
+    && grep -q 'PGRUST_FENCE_TARGET' "$OUT" \
+    && grep -q 'FENCE_UNCONFIRMED' "$OUT" \
+    && grep -q -- '--sla-rto-ms N' "$OUT" \
+    && grep -q -- '--sla-rpo-rows N' "$OUT" \
+    && grep -q -- '--enforce-sla' "$OUT" \
+    && grep -q 'not a production SLA' "$OUT" \
+    && grep -q 'Not STONITH proof' "$OUT"; then
+    ok "ha_quorum_drill --help documents external fencing hook contract and SLA options"
+else
+    not_ok "ha_quorum_drill --help w220 fencing/SLA" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_quorum --check w220 defaults" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" \
+    && grep -q 'fence: policy=manual-sigstop before_promotion=1 automatic_fencing=0 provider=manual_sigstop command_configured=false timeout_s=10' "$OUT" \
+    && grep -q 'failure_detector: bounded_probe=true manual_fence=true sla_report_only_by_default=true' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=0 rto_ms=unset rpo_rows=unset production_sla_claim=false' "$OUT" \
+    && grep -q 'negative-fence-unconfirmed-refusal' "$OUT"; then
+    ok "ha_quorum_drill --check reports W220 manual fence defaults, report-only SLA defaults and negative fence scenario"
+else
+    not_ok "ha_quorum_drill --check w220 defaults" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_quorum --check external fence redacted" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command "echo SUPER_SECRET_TOKEN=abc123" --fencing-timeout 7 \
+    --sla-rto-ms 9000 --sla-rpo-rows 0 --enforce-sla --work-dir "$WORK" \
+    && grep -q 'fence: policy=external-command before_promotion=1 automatic_fencing=0 provider=external_command command_configured=true timeout_s=7 scope=operator_supplied_external_command' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=1 rto_ms=9000 rpo_rows=0 production_sla_claim=false' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$ERR"; then
+    ok "ha_quorum_drill --check external fencing hook records provider/timeout without echoing raw command or secret"
+else
+    not_ok "ha_quorum_drill --check external fence redacted" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_quorum fencing timeout low" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 0 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_quorum fencing timeout high" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 121 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_quorum empty fencing command" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command '   ' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must not be empty or whitespace' "$ERR" \
+    && run_expect 2 "ha_quorum multiline fencing command" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command $'echo one\necho two' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must be a single-line command' "$ERR"; then
+    ok "ha_quorum_drill validates --fencing-timeout bounds and rejects empty/multiline --fencing-command"
+else
+    not_ok "ha_quorum_drill fencing option validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_quorum sla rto low" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rto-ms 0 --work-dir "$WORK" \
+    && grep -q -- '--sla-rto-ms must be between 1 and 600000' "$ERR" \
+    && run_expect 2 "ha_quorum sla rpo negative" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rpo-rows -1 --work-dir "$WORK" \
+    && grep -q -- '--sla-rpo-rows must be a non-negative integer' "$ERR" \
+    && run_expect 2 "ha_quorum enforce sla without limits" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --enforce-sla --work-dir "$WORK" \
+    && grep -q -- '--enforce-sla requires --sla-rto-ms and/or --sla-rpo-rows' "$ERR"; then
+    ok "ha_quorum_drill validates SLA bounds and requires a threshold with --enforce-sla"
+else
+    not_ok "ha_quorum_drill SLA option validation" "$(cat "$ERR")"
+fi
+
+if grep -q 'fencing_provider' "$HAQUORUM" \
+    && grep -q 'fencing_command_configured' "$HAQUORUM" \
+    && grep -q 'PGRUST_FENCE_NODE=' "$HAQUORUM" \
+    && grep -q 'PGRUST_FENCE_EPOCH=' "$HAQUORUM" \
+    && grep -q 'PGRUST_FENCE_TARGET=' "$HAQUORUM" \
+    && grep -q 'redact_and_bound_fence_output' "$HAQUORUM" \
+    && grep -q 'FENCE_UNCONFIRMED' "$HAQUORUM" \
+    && grep -q 'run_external_fence_command' "$HAQUORUM" \
+    && grep -q 'negative_fence_unconfirmed_refusal' "$HAQUORUM" \
+    && grep -q 'rto_ms' "$HAQUORUM" \
+    && grep -q 'rpo_rows_lost' "$HAQUORUM" \
+    && grep -q 'fencing_command_configured' "$HMC_REPORT_PY" \
+    && grep -q 'HA quorum' "$HMC_REPORT_PY" \
+    && grep -q 'rpo_rows_lost' "$HMC_REPORT_PY"; then
+    ok "ha_quorum_drill and validator implement W220 external fencing hook, redaction, negative refusal, RTO/RPO and SLA markers"
+else
+    not_ok "ha_quorum_drill w220 fencing/SLA implementation markers"
+fi
+
+if run_expect 3 "ha_quorum w220 gated external fence default gate" bash "$HAQUORUM" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command 'true' --sla-rto-ms 1000 --work-dir "$WORK" \
+    && grep -q 'GATED' "$ERR"; then
+    ok "ha_quorum_drill with external fencing/SLA options still exits 3 gated without --experimental-ha-quorum"
+else
+    not_ok "ha_quorum_drill w220 gated default" "$(cat "$ERR")"
+fi
+
 # --- ha_auto_failover_drill.sh ---------------------------------------------
 
 if run_expect 0 "ha_auto_failover --help" bash "$HA_AUTO_FAILOVER" --help \
@@ -983,6 +1087,105 @@ if run_expect 2 "ha_auto_failover missing pgrust binary rejected" bash "$HA_AUTO
     ok "ha_auto_failover_drill refuses missing pgrust artifact binaries"
 else
     not_ok "ha_auto_failover_drill missing pgrust binary validation"
+fi
+
+if run_expect 0 "ha_auto_failover help w220 fencing slas" bash "$HA_AUTO_FAILOVER" --help \
+    && grep -q -- '--fencing-command CMD' "$OUT" \
+    && grep -q -- '--fencing-timeout S' "$OUT" \
+    && grep -q 'PGRUST_FENCE_NODE' "$OUT" \
+    && grep -q 'PGRUST_FENCE_EPOCH' "$OUT" \
+    && grep -q 'PGRUST_FENCE_TARGET' "$OUT" \
+    && grep -q 'FENCE_UNCONFIRMED' "$OUT" \
+    && grep -q -- '--sla-rto-ms N' "$OUT" \
+    && grep -q -- '--sla-rpo-rows N' "$OUT" \
+    && grep -q -- '--enforce-sla' "$OUT" \
+    && grep -q 'not a production SLA' "$OUT" \
+    && grep -q 'Not STONITH proof' "$OUT"; then
+    ok "ha_auto_failover_drill --help documents external fencing hook contract and SLA options"
+else
+    not_ok "ha_auto_failover_drill --help w220 fencing/SLA" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_auto_failover --check w220 defaults" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" \
+    && grep -q 'fence: policy=automatic-local-process-stop kind=local_process_stop before_promotion=1 stonith=0 production_fencing=0 provider=local_process_stop command_configured=false timeout_s=10' "$OUT" \
+    && grep -q 'failure_detector: bounded_probe=true failure_timeout_ms=1000 sla_report_only_by_default=true' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=0 rto_ms=unset rpo_rows=unset production_sla_claim=false' "$OUT"; then
+    ok "ha_auto_failover_drill --check reports W220 local process-stop provider defaults and report-only SLA defaults"
+else
+    not_ok "ha_auto_failover_drill --check w220 defaults" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_auto_failover --check external fence redacted" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command "echo SUPER_SECRET_TOKEN=abc123" --fencing-timeout 7 \
+    --sla-rto-ms 9000 --sla-rpo-rows 0 --enforce-sla --work-dir "$WORK" \
+    && grep -q 'fence: policy=automatic-external-command kind=external_command provider=external_command command_configured=true timeout_s=7 scope=operator_supplied_external_command before_promotion=1 stonith=0 production_fencing=0' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=1 rto_ms=9000 rpo_rows=0 production_sla_claim=false' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$ERR"; then
+    ok "ha_auto_failover_drill --check external fencing hook records provider/timeout without echoing raw command or secret"
+else
+    not_ok "ha_auto_failover_drill --check external fence redacted" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_auto_failover fencing timeout low" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 0 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_auto_failover fencing timeout high" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 121 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_auto_failover empty fencing command" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command '   ' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must not be empty or whitespace' "$ERR" \
+    && run_expect 2 "ha_auto_failover multiline fencing command" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command $'echo one\necho two' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must be a single-line command' "$ERR"; then
+    ok "ha_auto_failover_drill validates --fencing-timeout bounds and rejects empty/multiline --fencing-command"
+else
+    not_ok "ha_auto_failover_drill fencing option validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_auto_failover sla rto low" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rto-ms 0 --work-dir "$WORK" \
+    && grep -q -- '--sla-rto-ms must be between 1 and 600000' "$ERR" \
+    && run_expect 2 "ha_auto_failover sla rpo negative" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rpo-rows -1 --work-dir "$WORK" \
+    && grep -q -- '--sla-rpo-rows must be a non-negative integer' "$ERR" \
+    && run_expect 2 "ha_auto_failover enforce sla without limits" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --enforce-sla --work-dir "$WORK" \
+    && grep -q -- '--enforce-sla requires --sla-rto-ms and/or --sla-rpo-rows' "$ERR"; then
+    ok "ha_auto_failover_drill validates SLA bounds and requires a threshold with --enforce-sla"
+else
+    not_ok "ha_auto_failover_drill SLA option validation" "$(cat "$ERR")"
+fi
+
+if grep -q 'fencing_provider' "$HA_AUTO_FAILOVER" \
+    && grep -q 'fencing_command_configured' "$HA_AUTO_FAILOVER" \
+    && grep -q 'PGRUST_FENCE_NODE=' "$HA_AUTO_FAILOVER" \
+    && grep -q 'PGRUST_FENCE_EPOCH=' "$HA_AUTO_FAILOVER" \
+    && grep -q 'PGRUST_FENCE_TARGET=' "$HA_AUTO_FAILOVER" \
+    && grep -q 'redact_and_bound_fence_output' "$HA_AUTO_FAILOVER" \
+    && grep -q 'FENCE_UNCONFIRMED' "$HA_AUTO_FAILOVER" \
+    && grep -q 'run_external_fence_command' "$HA_AUTO_FAILOVER" \
+    && grep -q 'rto_ms' "$HA_AUTO_FAILOVER" \
+    && grep -q 'rpo_rows_lost' "$HA_AUTO_FAILOVER" \
+    && grep -q 'fencing_command_configured' "$HMC_REPORT_PY" \
+    && grep -q 'HA auto-failover' "$HMC_REPORT_PY" \
+    && grep -q 'rpo_rows_lost' "$HMC_REPORT_PY"; then
+    ok "ha_auto_failover_drill and validator implement W220 external fencing hook, redaction, RTO/RPO and SLA markers"
+else
+    not_ok "ha_auto_failover_drill w220 fencing/SLA implementation markers"
+fi
+
+if run_expect 3 "ha_auto_failover w220 gated external fence default gate" bash "$HA_AUTO_FAILOVER" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command 'true' --sla-rto-ms 1000 --work-dir "$WORK" \
+    && grep -q 'GATED' "$ERR"; then
+    ok "ha_auto_failover_drill with external fencing/SLA options still exits 3 gated without --experimental-ha-auto-failover"
+else
+    not_ok "ha_auto_failover_drill w220 gated default" "$(cat "$ERR")"
 fi
 
 # --- ha_splitbrain_drill.sh -------------------------------------------------
@@ -1552,7 +1755,6 @@ else
     not_ok "ha_multicontainer_drill no-silent-ack/resume contract markers"
 fi
 
-HMC_REPORT_PY="$SCRIPT_DIR/../ci/experimental_report.py"
 if grep -q '"syncrep_timeout": {' "$HA_MULTICONTAINER" \
     && grep -q 'c_contract_verified' "$HA_MULTICONTAINER" \
     && grep -q 'duration_max_ms' "$HA_MULTICONTAINER" \

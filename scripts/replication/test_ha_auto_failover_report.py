@@ -313,6 +313,149 @@ def valid_report():
     }
 
 
+
+def add_w220_fields(report):
+    """Attach W220 fencing-provider/RTO/RPO/SLA fields (default local sim)."""
+    report["fencing_provider"] = "local_process_stop"
+    report["fencing_command_configured"] = False
+    report["fencing_scope"] = "local_process_tree"
+    report["config"]["fencing_timeout_seconds"] = 10
+    report["failure_detection"]["positive"].update({
+        "failure_injected_at_ms": 1000,
+        "detected_at_ms": 1100,
+    })
+    report["negative_fence_failure"].update({
+        "fence_provider": "local_process_stop",
+        "fence_command_configured": False,
+        "fence_timeout_seconds": 10,
+        "fence_exit_code": "1",
+        "fence_result": "unconfirmed_simulated_failure",
+        "fence_timed_out": False,
+        "fence_evidence_captured": False,
+        "fence_output_excerpt": "",
+    })
+    report["fence"].update({
+        "provider": "local_process_stop",
+        "scope": "local_process_tree",
+        "command_configured": False,
+        "timeout_seconds": 10,
+        "result": "confirmed",
+        "timed_out": False,
+        "evidence_captured": False,
+        "durations_ms": 80,
+        "output_excerpt": "",
+        "exit_code": "0",
+    })
+    report["rto_rpo"].update({
+        "fence_started_at_ms": 1200,
+        "promotion_started_at_ms": 2400,
+        "client_success_at_ms": 2700,
+        "rto_ms": 1600,
+        "rto_definition": ("failure_detected_at_ms to first successful client "
+                           "write/read on promoted primary (row 904)"),
+        "acked_rows_committed": 2,
+        "local_only_rows_committed": 1,
+        "unacked_rows_committed": 0,
+        "rpo_rows_lost": 0,
+        "rpo": {
+            "acked_rows_committed": 2,
+            "acked_rows_lost": 0,
+            "local_only_rows_excluded": 1,
+            "unacked_rows_committed": 0,
+            "rpo_rows_lost": 0,
+            "acked_rows_preserved": True,
+            "local_only_rows_excluded_on_promoted": True,
+        },
+    })
+    report["sla"] = {
+        "scope": "operator-specified lab threshold evaluation only; report-only unless --enforce-sla; not production SLA",
+        "rto_ms_limit": 2000,
+        "rpo_rows_limit": 0,
+        "observed_rto_ms": 1600,
+        "observed_rpo_rows": 0,
+        "rto_check": "PASS",
+        "rpo_check": "PASS",
+        "overall": "PASS",
+        "enforce": False,
+        "report_only": True,
+        "rto_definition": "failure detected to first successful client write/read on promoted primary",
+        "rpo_definition": "acked committed rows lost on promoted primary after injected local-only/unacked gap",
+    }
+    return report
+
+
+def external_fence_report():
+    report = add_w220_fields(valid_report())
+    report["fencing_provider"] = "external_command"
+    report["fencing_kind"] = "external_command"
+    report["fencing_command_configured"] = True
+    report["fencing_scope"] = "operator_supplied_external_command"
+    report["config"]["fencing_timeout_seconds"] = 10
+    report["failure_detection"]["positive"]["failure_injected_at_ms"] = 1000
+    report["failure_detection"]["positive"]["detected_at_ms"] = 1100
+    report["topology"] = ("single-host disposable localhost TCP witness simulation + "
+                          "operator-supplied external fencing command hook only "
+                          "(not local process-stop; raw command redacted); not "
+                          "multi-host/Byzantine/consensus/STONITH/production HA; "
+                          "no production failure-detector or SLA claim")
+    for entry in report["state_machine"]["transitions"]:
+        if entry.get("scenario") == "positive_auto_failover":
+            if entry.get("to") == "FENCING":
+                entry["reason"] = ("quorum_majority=true epoch=2 grants=3/3; "
+                                   "kind=external_command scope=operator_supplied_external_command; "
+                                   "invoking external fencing command hook on old primary "
+                                   "(command redacted, timeout_s=10)")
+            elif entry.get("from") == "FENCING" and entry.get("to") == "PROMOTING":
+                entry["reason"] = ("fence_confirmed=true kind=external_command provider=external_command "
+                                   "exit_code=0 timed_out=false timeout_s=10 write_probe=timeout; quorum_majority=true")
+        elif entry.get("scenario") == "negative_fence_failure":
+            if entry.get("to") == "FENCING":
+                entry["reason"] = ("quorum_majority=true epoch=2 grants=3/3; "
+                                   "kind=external_command; invoking external fencing command hook "
+                                   "with injected failure (nonexistent target, command redacted)")
+            elif entry.get("to") == "REFUSED":
+                entry["reason"] = ("refusal=FENCE_UNCONFIRMED: injected external_command fence command failed rc=1 "
+                                   "timed_out=false; fence_confirmed=false; promotion_attempted=false; "
+                                   "old_primary_alive=true; timeline_unchanged=true")
+    report["fence"].update({
+        "kind": "external_command",
+        "provider": "external_command",
+        "scope": "operator_supplied_external_command",
+        "policy": "automatic-external-command",
+        "action": ("external fence command (operator-supplied, raw command redacted): "
+                   "PGRUST_FENCE_NODE=primary PGRUST_FENCE_EPOCH=2 "
+                   "PGRUST_FENCE_TARGET=old_primary:55502"),
+        "command_configured": True,
+        "timeout_seconds": 10,
+        "result": "confirmed",
+        "timed_out": False,
+        "evidence_captured": True,
+        "durations_ms": 120,
+        "output_excerpt": "fenced old_primary password=[REDACTED] connection ok",
+        "exit_code": "0",
+        "confirmation_method": "external fencing command exit 0 within timeout + bounded write probe rejected",
+        "process_count_before": 4,
+        "process_count_after": 4,
+    })
+    report["promotion"]["allowed_reason"] = (
+        "quorum majority epoch 2 granted (3/3 witnesses) and external_command fence "
+        "confirmed before promote (provider exit 0 within timeout, write probe rejected)")
+    report["negative_fence_failure"].update({
+        "scenario": "ambiguous_fence_confirmation_missing_injected_external_fence_command_failure",
+        "fence_provider": "external_command",
+        "fence_command_configured": True,
+        "fence_timeout_seconds": 10,
+        "fence_action": ("external_command (injected failure: redacted operator command rc=1 "
+                         "timeout_s=10 timed_out=false; real target old_primary:55502 not passed/stopped)"),
+        "fence_error": "token=[REDACTED] target nonexistent",
+        "fence_exit_code": "1",
+        "fence_result": "unconfirmed_exit_rc_1",
+        "fence_timed_out": False,
+        "fence_evidence_captured": True,
+        "fence_output_excerpt": "token=[REDACTED] target nonexistent",
+    })
+    return report
+
 def render_ok(report):
     out = io.StringIO()
     err = io.StringIO()
@@ -709,6 +852,204 @@ class HaAutoFailoverReportTests(unittest.TestCase):
         report = valid_report()
         report["steps"][0]["status"] = "FAIL"
         self.assertTrue(render_fails(report))
+
+
+    def test_accepts_w220_fencing_rto_rpo_sla_fields(self):
+        report = add_w220_fields(valid_report())
+        text = render_ok(report)
+        self.assertIn("fencing_provider=local_process_stop", text)
+        self.assertIn("rto_ms=1600", text)
+        self.assertIn("not production sla", text.lower())
+        # explicit NOT_CONFIGURED when no operator thresholds are configured
+        report = add_w220_fields(valid_report())
+        report["sla"].update({
+            "rto_ms_limit": None,
+            "rpo_rows_limit": None,
+            "rto_check": "NOT_CONFIGURED",
+            "rpo_check": "NOT_CONFIGURED",
+            "overall": "NOT_CONFIGURED",
+        })
+        self.assertTrue(render_ok(report))
+
+    def test_accepts_external_fencing_provider_report(self):
+        report = external_fence_report()
+        text = render_ok(report)
+        self.assertIn("external_command", text)
+        self.assertIn("command_configured=True", text)
+        self.assertIn("rto_ms=1600", text)
+        # timeout negative variant accepted when exit=124/result/timeout consistent
+        report = external_fence_report()
+        report["negative_fence_failure"].update({
+            "fence_exit_code": "124",
+            "fence_result": "unconfirmed_timeout",
+            "fence_timed_out": True,
+            "fence_error": "token=[REDACTED] simulating hung provider",
+            "fence_output_excerpt": "token=[REDACTED] simulating hung provider",
+        })
+        self.assertTrue(render_ok(report))
+
+    def test_rejects_w220_fencing_provider_tampering(self):
+        for field, value in (("fencing_provider", "ipmi"),
+                             ("fencing_provider", "external_command"),
+                             ("fencing_kind", "external_command"),
+                             ("fencing_scope", "local_docker_daemon"),
+                             ("fencing_command_configured", True),
+                             ("fencing_command_configured", "false")):
+            report = add_w220_fields(valid_report())
+            report[field] = value
+            self.assertTrue(render_fails(report), (field, value))
+        for field, value in (("fencing_timeout_seconds", 0),
+                             ("fencing_timeout_seconds", 121),
+                             ("fencing_timeout_seconds", True)):
+            report = add_w220_fields(valid_report())
+            report["config"][field] = value
+            self.assertTrue(render_fails(report), (field, value))
+        for field, value in (("provider", "external_command"),
+                             ("scope", "operator_supplied_external_command"),
+                             ("command_configured", True),
+                             ("timeout_seconds", 5),
+                             ("result", "unconfirmed"),
+                             ("timed_out", True),
+                             ("evidence_captured", "false"),
+                             ("durations_ms", -1),
+                             ("output_excerpt", "x" * 1300),
+                             ("exit_code", "1"),
+                             ("action", "kill"),
+                             ("confirmation_method", "assumed")):
+            report = add_w220_fields(valid_report())
+            report["fence"][field] = value
+            self.assertTrue(render_fails(report), (field, value))
+        for field, value in (("fence_provider", "external_command"),
+                             ("fence_command_configured", True),
+                             ("fence_timeout_seconds", 0),
+                             ("fence_exit_code", "0"),
+                             ("fence_result", "confirmed"),
+                             ("fence_timed_out", True),
+                             ("fence_evidence_captured", True),
+                             ("fence_output_excerpt", "x" * 1300)):
+            report = add_w220_fields(valid_report())
+            report["negative_fence_failure"][field] = value
+            self.assertTrue(render_fails(report), (field, value))
+
+    def test_rejects_external_fencing_provider_tampering(self):
+        for field, value in (("fencing_provider", "ipmi"),
+                             ("fencing_provider", "local_process_stop"),
+                             ("fencing_kind", "local_process_stop"),
+                             ("fencing_scope", "local_process_tree"),
+                             ("fencing_command_configured", False)):
+            report = external_fence_report()
+            report[field] = value
+            self.assertTrue(render_fails(report), (field, value))
+        for field, value in (("provider", "local_process_stop"),
+                             ("kind", "local_process_stop"),
+                             ("scope", "local_process_tree"),
+                             ("policy", "automatic-local-process-stop"),
+                             ("command_configured", False),
+                             ("timeout_seconds", 5),
+                             ("result", "unconfirmed"),
+                             ("timed_out", True),
+                             ("evidence_captured", False),
+                             ("durations_ms", -1),
+                             ("output_excerpt", "x" * 1300),
+                             ("exit_code", "1"),
+                             ("confirmation_method", "process-table empty + bounded write probe rejected"),
+                             ("action", "SIGCONT+SIGKILL old-primary process tree"),
+                             ("process_count_after", -1)):
+            report = external_fence_report()
+            report["fence"][field] = value
+            self.assertTrue(render_fails(report), (field, value))
+        report = external_fence_report()
+        del report["fencing_command_configured"]
+        self.assertTrue(render_fails(report))
+        report = external_fence_report()
+        del report["config"]["fencing_timeout_seconds"]
+        self.assertTrue(render_fails(report))
+        report = external_fence_report()
+        report["topology"] = "single-host simulation"
+        self.assertTrue(render_fails(report))
+        for field, value in (("fence_provider", "local_process_stop"),
+                             ("fence_command_configured", False),
+                             ("fence_exit_code", "0"),
+                             ("fence_result", "confirmed"),
+                             ("fence_timed_out", True),
+                             ("fence_evidence_captured", False),
+                             ("fence_output_excerpt", "x" * 1300),
+                             ("fence_timeout_seconds", 0)):
+            report = external_fence_report()
+            report["negative_fence_failure"][field] = value
+            self.assertTrue(render_fails(report), (field, value))
+
+    def test_rejects_w220_rto_rpo_sla_tampering(self):
+        for key, value in (("failure_injected_at_ms", 0),
+                           ("failure_detected_at_ms", 900),
+                           ("fence_started_at_ms", 2301),
+                           ("promotion_started_at_ms", 0),
+                           ("client_success_at_ms", 2699),
+                           ("rto_ms", 1599),
+                           ("rto_ms", 0),
+                           ("rto_definition", ""),
+                           ("rto_definition", "production SLA"),
+                           ("failover_rto_ms", 999),
+                           ("acked_rows_committed", 9)):
+            report = add_w220_fields(valid_report())
+            report["rto_rpo"][key] = value
+            self.assertTrue(render_fails(report), (key, value))
+        for key, value in (("acked_rows_lost", 1),
+                           ("rpo_rows_lost", 1),
+                           ("unacked_rows_committed", 1),
+                           ("acked_rows_preserved", False),
+                           ("local_only_rows_excluded_on_promoted", False),
+                           ("local_only_rows_excluded", 0),
+                           ("acked_rows_committed", 9)):
+            report = add_w220_fields(valid_report())
+            report["rto_rpo"]["rpo"][key] = value
+            self.assertTrue(render_fails(report), (key, value))
+        report = add_w220_fields(valid_report())
+        del report["rto_rpo"]["rpo"]
+        self.assertTrue(render_fails(report))
+        report = add_w220_fields(valid_report())
+        report["failure_detection"]["positive"]["detected_at_ms"] = 1099
+        self.assertTrue(render_fails(report))
+        for key, value in (("scope", "production SLA"),
+                           ("rto_ms_limit", 0),
+                           ("rto_ms_limit", 600001),
+                           ("rpo_rows_limit", -1),
+                           ("rpo_rows_limit", 1000001),
+                           ("observed_rto_ms", 1601),
+                           ("observed_rpo_rows", 1),
+                           ("rto_check", "FAIL"),
+                           ("rpo_check", "FAIL"),
+                           ("overall", "FAIL"),
+                           ("enforce", True),
+                           ("report_only", False),
+                           ("enforce", "false")):
+            report = add_w220_fields(valid_report())
+            report["sla"][key] = value
+            self.assertTrue(render_fails(report), (key, value))
+        report = add_w220_fields(valid_report())
+        report["sla"]["rto_ms_limit"] = 1000
+        report["sla"]["rto_check"] = "FAIL"
+        report["sla"]["overall"] = "FAIL"
+        self.assertTrue(render_ok(report))  # report-only FAIL still PASS report
+        report["sla"]["enforce"] = True
+        report["sla"]["report_only"] = False
+        self.assertTrue(render_fails(report))  # enforced FAIL cannot be PASS
+        report = add_w220_fields(valid_report())
+        report["sla"]["rpo_rows_limit"] = None
+        report["sla"]["rpo_check"] = "NOT_CONFIGURED"
+        self.assertTrue(render_ok(report))
+        report["sla"]["rpo_check"] = "PASS"
+        self.assertTrue(render_fails(report))
+
+    def test_legacy_report_without_w220_fields_still_valid(self):
+        report = valid_report()
+        for key in ("fencing_provider", "fencing_command_configured",
+                    "fencing_scope", "sla"):
+            self.assertNotIn(key, report)
+        self.assertNotIn("fencing_timeout_seconds", report["config"])
+        self.assertNotIn("rto_ms", report["rto_rpo"])
+        self.assertNotIn("rpo", report["rto_rpo"])
+        self.assertTrue(render_ok(report))
 
     def test_cli_uses_fail_closed_exit_codes(self):
         with contextlib.redirect_stdout(io.StringIO()):

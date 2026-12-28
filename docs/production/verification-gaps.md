@@ -3446,6 +3446,62 @@ certification).
   or production multi-host RTO/RPO SLA. Evidence
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w206-ha-fencing-sla/`.
 
+### W220 update (2026-12-28): external fencing hook + failure-detector/RTO/RPO/SLA parity for experimental auto-failover/quorum drills
+
+- **Code seam:** `scripts/replication/ha_auto_failover_drill.sh` and
+  `ha_quorum_drill.sh` gain optional `--fencing-command CMD` +
+  `--fencing-timeout S` (1..120, default 10) replacing built-in local
+  process-stop / manual SIGSTOP in positive fence and negative
+  injection/refusal phases. Contract matches W206: `bash -c CMD` with
+  validated safe env `PGRUST_FENCE_NODE`, `PGRUST_FENCE_EPOCH`,
+  `PGRUST_FENCE_TARGET`, `PGRUST_FENCE_TARGET_IP`, `PGRUST_FENCE_ROLE`,
+  `PGRUST_FENCE_REASON`; exit 0 within timeout = confirmed fence (still
+  followed by bounded write-probe rejection), nonzero/timeout/missing =>
+  fail-closed `FENCE_UNCONFIRMED` with no promotion; raw command never
+  logged/in report; stdout/stderr captured in own process group, bounded
+  (<=1024 B) and redacted. Default preserves local process-stop
+  (`fencing_provider=local_process_stop`) / manual SIGSTOP
+  (`fencing_provider=manual_sigstop`, `automatic_failover=false`,
+  `automatic_fencing=false`); quorum adds explicit negative
+  fence-unconfirmed refusal (`negative_fence_failure` +
+  `negative_fence_unconfirmed_refusal` step). Reports add provider/scope/
+  command_configured, fence `timeout_seconds/result/timed_out/evidence_captured/
+  durations_ms/output_excerpt/exit_code` + negative equivalents,
+  `failure_detection` timing, `rto_rpo.rto_ms` (failure detected -> first
+  successful client write/read on promoted primary row 904), phase
+  timestamps, `rpo` (acked 2/lost 0/local-only 902 excluded/unacked 0), and
+  `sla` from `--sla-rto-ms N` (1..600000) / `--sla-rpo-rows N` (0..1000000)
+  PASS/FAIL/NOT_CONFIGURED checks: report-only default, `--enforce-sla`
+  requires a threshold and aborts fail-closed (exit 1, status FAIL).
+- **Validator/tests:** `experimental_report.py ha-auto-failover` and
+  `ha-quorum` validate W220 optional fields fail-closed (external provider,
+  redacted bounded evidence, negative fence refusal, timing/ordering/rpo,
+  SLA checks/enforce/reject enforced-FAIL PASS) while keeping legacy reports
+  valid. Python report tests quorum 20 (+7), auto 23 (+6), multicontainer 24
+  unchanged; `test_replication_drills.sh` 136 passed/0 failed (+14);
+  bash -n/shellcheck clean; no workflow/verify-all/Rust edit.
+- **Live validation:** macOS arm64 OrbStack Docker 29.8.2 + official
+  `postgres:18 --network none` + W186-fixed arm64 artifact
+  `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`: 8/8
+  drill runs (external hook exit-1 negative + enforce SLA PASS; external hook
+  timeout negative `--fencing-timeout 2` rc=124 `unconfirmed_timeout` PASS;
+  default local process-stop / manual SIGSTOP regression with report-only SLA
+  FAIL accepted (`rto_ms=1851` auto / `4423` quorum); `--enforce-sla` rto 1ms
+  fail-closed exit 1 status FAIL + validator exit 1 for both); fake secrets
+  `SUPERSECRET`/`abc123` absent from reports/logs with `[REDACTED]` excerpts;
+  all reports validated (PASS cases) and cleanup left no containers/work
+  dirs. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w220-ha-fencing-parity/`.
+- **Remaining open:** still single-host experimental witness/process-stop
+  simulation (`production_supported=false`, `stonith_proof=false`,
+  `production_fencing=false`, `consensus_simulation=true`; quorum
+  `automatic_failover=false`, `automatic_fencing=false`), not multi-host/
+  STONITH/out-of-band/storage fencing or production failure detector/
+  consensus/HA manager; external hook is operator-supplied integration seam
+  only (no built-in IPMI/cloud/power provider); RTO/RPO/SLA are disposable lab
+  observations/operator lab checks, not production SLA; x86_64/release/
+  hosted CI remain open.
+
 ## W204 update (2026-12-28): CI matrix, sanitizer wrapper, live-drill matrix
 
 - Added `scripts/ci/workspace-tests-full.sh` (deterministic offline `cargo

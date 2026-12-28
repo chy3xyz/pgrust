@@ -521,6 +521,181 @@ def render_split_brain(report, path):
           % (rpo_rto.get("rows_lost_observed"), rpo_rto.get("lag_bytes_at_promote"),
              rpo_rto.get("rto_promote_call_ms"), rpo_rto.get("rto_write_probe_ms")))
 
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_fence_evidence(fence, label, external, timeout_cfg=None):
+    """Validate optional W206/W220 external fencing evidence fields."""
+    excerpt = fence.get("output_excerpt")
+    check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+          "%s output_excerpt must be bounded string: %r" % (label, excerpt))
+    durations = fence.get("durations_ms")
+    check(_is_int(durations) and durations >= 0,
+          "%s durations_ms invalid: %r" % (label, durations))
+    if external:
+        check(fence.get("command_configured") is True,
+              "%s external fence must record command_configured=true" % label)
+        check(fence.get("result") == "confirmed" and fence.get("timed_out") is False,
+              "%s external fence must record result=confirmed timed_out=false: %r"
+              % (label, fence))
+        check(fence.get("exit_code") == "0",
+              "%s external fence exit_code must be 0, got %r" % (label, fence.get("exit_code")))
+        check(fence.get("evidence_captured") is True,
+              "%s external fence must record evidence_captured=true" % label)
+        to_val = fence.get("timeout_seconds")
+        check(_is_int(to_val) and 1 <= to_val <= 120,
+              "%s external fence timeout_seconds invalid: %r" % (label, to_val))
+        if timeout_cfg is not None:
+            check(to_val == timeout_cfg,
+                  "%s external fence timeout_seconds must match config: %r != %r"
+                  % (label, to_val, timeout_cfg))
+    else:
+        if "timeout_seconds" in fence:
+            to_val = fence.get("timeout_seconds")
+            check(_is_int(to_val) and 1 <= to_val <= 120,
+                  "%s fence timeout_seconds invalid: %r" % (label, to_val))
+            if timeout_cfg is not None:
+                check(to_val == timeout_cfg,
+                      "%s fence timeout_seconds must match config: %r != %r"
+                      % (label, to_val, timeout_cfg))
+        if "result" in fence:
+            check(fence.get("result") == "confirmed",
+                  "%s fence result must be confirmed: %r" % (label, fence.get("result")))
+        if "timed_out" in fence:
+            check(fence.get("timed_out") is False,
+                  "%s fence timed_out must be false: %r" % (label, fence.get("timed_out")))
+        if "command_configured" in fence:
+            check(fence.get("command_configured") is False,
+                  "%s default fence command_configured must be false" % label)
+        if "evidence_captured" in fence:
+            check(isinstance(fence.get("evidence_captured"), bool),
+                  "%s fence evidence_captured must be bool" % label)
+        if "exit_code" in fence:
+            check(fence.get("exit_code") == "0",
+                  "%s default fence exit_code must be 0, got %r"
+                  % (label, fence.get("exit_code")))
+
+
+def _validate_rto_rpo_extended(report, label):
+    rto = report.get("rto_rpo")
+    check(isinstance(rto, dict), "%s rto_rpo block must be an object" % label)
+    scope = str(rto.get("scope", "")).lower()
+    check("single-host" in scope and "not production" in scope,
+          "%s rto_rpo scope must be single-host/not-production: %r"
+          % (label, rto.get("scope")))
+    for key in ("failure_injected_at_ms", "failure_detected_at_ms",
+                "fence_started_at_ms", "fence_completed_at_ms",
+                "promotion_started_at_ms", "promotion_completed_at_ms",
+                "client_success_at_ms", "rto_ms", "failover_rto_ms"):
+        val = rto.get(key)
+        check(_is_int(val) and val > 0,
+              "%s rto_rpo.%s must be a positive integer, got %r" % (label, key, val))
+    check(rto.get("failure_injected_at_ms") <= rto.get("failure_detected_at_ms")
+          <= rto.get("fence_started_at_ms") <= rto.get("fence_completed_at_ms")
+          <= rto.get("promotion_started_at_ms") <= rto.get("promotion_completed_at_ms")
+          <= rto.get("client_success_at_ms"),
+          "%s rto_rpo timestamps out of order: %r" % (label, rto))
+    definition = str(rto.get("rto_definition", "")).lower()
+    check("failure_detected" in definition and "client" in definition,
+          "%s rto_ms must document failure_detected->client definition: %r"
+          % (label, rto.get("rto_definition")))
+    check(rto.get("rto_ms") ==
+          rto.get("client_success_at_ms") - rto.get("failure_detected_at_ms"),
+          "%s rto_ms must equal client_success_at_ms - failure_detected_at_ms" % label)
+    check(rto.get("failover_rto_ms") ==
+          rto.get("promotion_completed_at_ms") - rto.get("failure_injected_at_ms"),
+          "%s failover_rto_ms must equal promotion_completed - failure_injected" % label)
+    rpo = rto.get("rpo")
+    check(isinstance(rpo, dict),
+          "%s rto_rpo.rpo must be an object when rto_ms is present" % label)
+    for key in ("acked_rows_committed", "local_only_rows_excluded",
+                "unacked_rows_committed", "rpo_rows_lost"):
+        val = rpo.get(key)
+        check(_is_int(val) and val >= 0,
+              "%s rto_rpo.rpo.%s must be non-negative int, got %r" % (label, key, val))
+    check(rpo.get("acked_rows_lost") == 0 and rpo.get("rpo_rows_lost") == 0
+          and rpo.get("unacked_rows_committed") == 0
+          and rpo.get("acked_rows_preserved") is True
+          and rpo.get("local_only_rows_excluded_on_promoted") is True
+          and rpo.get("acked_rows_committed") == rto.get("acked_rows_committed")
+          and rpo.get("local_only_rows_excluded") == rto.get("local_only_rows_committed")
+          and rpo.get("rpo_rows_lost") == rto.get("rpo_rows_lost"),
+          "%s rto_rpo.rpo inconsistent: %r vs %r" % (label, rpo, rto))
+    for key in ("acked_rows_committed", "local_only_rows_committed",
+                "unacked_rows_committed", "rpo_rows_lost"):
+        check(_is_int(rto.get(key)) and rto.get(key) >= 0,
+              "%s rto_rpo.%s must be non-negative int, got %r"
+              % (label, key, rto.get(key)))
+    check(rto.get("acked_rpo_rows_lost") == 0
+          and rto.get("acked_rows_preserved") is True
+          and rto.get("local_only_rows_excluded_on_promoted") is True,
+          "%s must record acked RPO=0/lost=0 + local-only excluded: %r" % (label, rto))
+    fd = report.get("failure_detection", {})
+    if isinstance(fd, dict):
+        fdp = fd.get("positive")
+        if isinstance(fdp, dict) and "failure_injected_at_ms" in fdp:
+            check(fdp.get("failure_injected_at_ms") == rto.get("failure_injected_at_ms")
+                  and fdp.get("detected_at_ms") == rto.get("failure_detected_at_ms"),
+                  "%s failure_detection positive timestamps must match rto_rpo" % label)
+
+
+def _validate_sla_block(report, label):
+    sla = report.get("sla")
+    check(isinstance(sla, dict), "%s sla block must be an object" % label)
+    sla_scope = str(sla.get("scope", "")).lower()
+    check("not production" in sla_scope and "report-only" in sla_scope,
+          "%s sla.scope must be lab/report-only/not-production: %r"
+          % (label, sla.get("scope")))
+    rto = report.get("rto_rpo")
+    check(isinstance(rto, dict), "%s sla requires rto_rpo block" % label)
+    rto_lim = sla.get("rto_ms_limit")
+    rpo_lim = sla.get("rpo_rows_limit")
+    if rto_lim is not None:
+        check(_is_int(rto_lim) and 1 <= rto_lim <= 600000,
+              "%s sla.rto_ms_limit invalid: %r" % (label, rto_lim))
+    if rpo_lim is not None:
+        check(_is_int(rpo_lim) and 0 <= rpo_lim <= 1000000,
+              "%s sla.rpo_rows_limit invalid: %r" % (label, rpo_lim))
+    check(rto_lim is not None or rpo_lim is not None
+          or (sla.get("rto_check") == "NOT_CONFIGURED"
+              and sla.get("rpo_check") == "NOT_CONFIGURED"),
+          "%s sla must configure a threshold or record NOT_CONFIGURED checks" % label)
+    check(sla.get("observed_rto_ms") == rto.get("rto_ms"),
+          "%s sla.observed_rto_ms must match rto_rpo.rto_ms" % label)
+    check(sla.get("observed_rpo_rows") == rto.get("rpo_rows_lost"),
+          "%s sla.observed_rpo_rows must match rto_rpo.rpo_rows_lost" % label)
+    if rto_lim is None:
+        check(sla.get("rto_check") == "NOT_CONFIGURED",
+              "%s sla.rto_check must be NOT_CONFIGURED without limit" % label)
+    else:
+        expected_rto = ("PASS" if sla.get("observed_rto_ms") <= rto_lim else "FAIL")
+        check(sla.get("rto_check") == expected_rto,
+              "%s sla.rto_check %r != %r" % (label, sla.get("rto_check"), expected_rto))
+    if rpo_lim is None:
+        check(sla.get("rpo_check") == "NOT_CONFIGURED",
+              "%s sla.rpo_check must be NOT_CONFIGURED without limit" % label)
+    else:
+        expected_rpo = ("PASS" if sla.get("observed_rpo_rows") <= rpo_lim else "FAIL")
+        check(sla.get("rpo_check") == expected_rpo,
+              "%s sla.rpo_check %r != %r" % (label, sla.get("rpo_check"), expected_rpo))
+    configured = rto_lim is not None or rpo_lim is not None
+    expected_overall = ("NOT_CONFIGURED" if not configured else
+                        ("FAIL" if "FAIL" in (sla.get("rto_check"), sla.get("rpo_check"))
+                         else "PASS"))
+    check(sla.get("overall") == expected_overall,
+          "%s sla.overall %r != %r" % (label, sla.get("overall"), expected_overall))
+    enforce_val = sla.get("enforce")
+    report_only_val = sla.get("report_only")
+    check(isinstance(enforce_val, bool) and isinstance(report_only_val, bool)
+          and report_only_val is (not enforce_val),
+          "%s sla.enforce/report_only invalid: %r/%r"
+          % (label, enforce_val, report_only_val))
+    check(not (enforce_val and sla.get("overall") == "FAIL"),
+          "%s enforced failing SLA must not produce PASS report" % label)
+
+
 def render_ha_quorum(report, path):
     # Fail-closed validation of the W163 experimental quorum+fencing
     # coordinator drill. This is a single-host disposable safety-property
@@ -557,6 +732,54 @@ def render_ha_quorum(report, path):
           "HA quorum gate must report live_flag_enabled=true")
     check(gate.get("manual_gated_promotion") is True,
           "HA quorum gate must report manual_gated_promotion=true")
+    fence_provider = report.get("fencing_provider", "manual_sigstop")
+    check(fence_provider in ("manual_sigstop", "external_command"),
+          "HA quorum fencing_provider must be manual_sigstop or external_command, got %r"
+          % fence_provider)
+    expected_fence_scope = ("operator_supplied_external_command"
+                            if fence_provider == "external_command"
+                            else "local_process_tree")
+    if "fencing_kind" in report:
+        check(report.get("fencing_kind") == fence_provider,
+              "HA quorum fencing_kind must be %r for provider %r, got %r"
+              % (fence_provider, fence_provider, report.get("fencing_kind")))
+    if "fencing_scope" in report:
+        check(report.get("fencing_scope") == expected_fence_scope,
+              "HA quorum fencing_scope must be %r for provider %r, got %r"
+              % (expected_fence_scope, fence_provider, report.get("fencing_scope")))
+    elif fence_provider == "external_command":
+        fail("HA quorum external_command report must record fencing_scope")
+    if "fencing_command_configured" in report:
+        cmd_cfg = report.get("fencing_command_configured")
+        check(isinstance(cmd_cfg, bool),
+              "HA quorum fencing_command_configured must be bool, got %r" % cmd_cfg)
+        check(cmd_cfg is (fence_provider == "external_command"),
+              "HA quorum fencing_command_configured=%r inconsistent with provider %r"
+              % (cmd_cfg, fence_provider))
+    elif fence_provider == "external_command":
+        fail("HA quorum external_command report must record fencing_command_configured")
+    cfg = report.get("config")
+    if cfg is not None:
+        check(isinstance(cfg, dict), "HA quorum config block must be an object")
+        if "timeout_seconds" in cfg:
+            val = cfg.get("timeout_seconds")
+            check(_is_int(val) and 1 <= val <= 600,
+                  "HA quorum config.timeout_seconds invalid: %r" % val)
+        if "fencing_timeout_seconds" in cfg:
+            val = cfg.get("fencing_timeout_seconds")
+            check(_is_int(val) and 1 <= val <= 120,
+                  "HA quorum config.fencing_timeout_seconds invalid: %r" % val)
+        if "bounded" in cfg:
+            check(cfg.get("bounded") is True, "HA quorum config must record bounded=true")
+        if "rto_scope" in cfg:
+            scope_s = str(cfg.get("rto_scope", "")).lower()
+            check("single-host" in scope_s and "not production" in scope_s,
+                  "HA quorum config.rto_scope lost single-host/not-production marker: %r"
+                  % cfg.get("rto_scope"))
+        if fence_provider == "external_command" and "fencing_timeout_seconds" not in cfg:
+            fail("HA quorum external_command report must record config.fencing_timeout_seconds")
+    elif fence_provider == "external_command":
+        fail("HA quorum external_command report must record config.fencing_timeout_seconds")
     quorum = report.get("quorum", {})
     check(isinstance(quorum, dict), "HA quorum quorum block must be an object")
     check(quorum.get("voters") == 3 and quorum.get("majority") == 2,
@@ -679,13 +902,96 @@ def render_ha_quorum(report, path):
     fence = report.get("fence", {})
     check(isinstance(fence, dict), "HA quorum fence block must be an object")
     check(fence.get("performed") is True, "HA quorum fence must be performed")
-    check(fence.get("action") == "SIGSTOP process tree",
-          "HA quorum fence action must be manual SIGSTOP process tree, got %r" % fence.get("action"))
-    check(fence.get("policy") == "manual-sigstop",
-          "HA quorum fence policy must be manual-sigstop, got %r" % fence.get("policy"))
+    if fence_provider == "external_command":
+        check(fence.get("kind") == "external_command"
+              and fence.get("provider") == "external_command",
+              "HA quorum external fence kind/provider must be external_command: %r" % fence)
+        check(fence.get("scope") == "operator_supplied_external_command",
+              "HA quorum external fence scope must be operator_supplied_external_command: %r"
+              % fence.get("scope"))
+        check(fence.get("policy") == "external-command",
+              "HA quorum external fence policy must be external-command, got %r"
+              % fence.get("policy"))
+        action = str(fence.get("action", ""))
+        check("external" in action.lower() and "redacted" in action.lower()
+              and "PGRUST_FENCE_NODE" in action and "PGRUST_FENCE_TARGET" in action,
+              "HA quorum external fence action must document redacted env contract: %r"
+              % action)
+        check(fence.get("result") == "confirmed" and fence.get("timed_out") is False
+              and fence.get("exit_code") == "0",
+              "HA quorum external fence must record result=confirmed/timed_out=false/exit=0: %r"
+              % fence)
+        check(fence.get("evidence_captured") is True,
+              "HA quorum external fence must record evidence_captured=true")
+        to_val = fence.get("timeout_seconds")
+        check(_is_int(to_val) and 1 <= to_val <= 120,
+              "HA quorum external fence timeout_seconds invalid: %r" % to_val)
+        if isinstance(cfg, dict) and "fencing_timeout_seconds" in cfg:
+            check(to_val == cfg.get("fencing_timeout_seconds"),
+                  "HA quorum external fence timeout_seconds must match config: %r"
+                  % to_val)
+        if isinstance(cfg, dict):
+            _validate_fence_evidence(fence, "HA quorum", True,
+                                     cfg.get("fencing_timeout_seconds"))
+    else:
+        check(fence.get("action") == "SIGSTOP process tree",
+              "HA quorum fence action must be manual SIGSTOP process tree, got %r"
+              % fence.get("action"))
+        check(fence.get("policy") == "manual-sigstop",
+              "HA quorum fence policy must be manual-sigstop, got %r" % fence.get("policy"))
+        if any(k in fence for k in ("kind", "provider", "scope", "command_configured",
+                                    "timeout_seconds", "result", "timed_out",
+                                    "evidence_captured", "durations_ms",
+                                    "output_excerpt", "exit_code")):
+            if "kind" in fence:
+                check(fence.get("kind") == "manual_sigstop",
+                      "HA quorum default fence kind must be manual_sigstop: %r"
+                      % fence.get("kind"))
+            if "provider" in fence:
+                check(fence.get("provider") == "manual_sigstop",
+                      "HA quorum default fence provider must be manual_sigstop: %r"
+                      % fence.get("provider"))
+            if "scope" in fence:
+                check(fence.get("scope") == "local_process_tree",
+                      "HA quorum default fence scope must be local_process_tree: %r"
+                      % fence.get("scope"))
+            if "command_configured" in fence:
+                check(fence.get("command_configured") is False,
+                      "HA quorum default fence command_configured must be false")
+            if "result" in fence:
+                check(fence.get("result") == "confirmed",
+                      "HA quorum default fence result must be confirmed: %r"
+                      % fence.get("result"))
+            if "timed_out" in fence:
+                check(fence.get("timed_out") is False,
+                      "HA quorum default fence timed_out must be false")
+            if "evidence_captured" in fence:
+                check(isinstance(fence.get("evidence_captured"), bool),
+                      "HA quorum default fence evidence_captured must be bool")
+            if "output_excerpt" in fence:
+                excerpt = fence.get("output_excerpt")
+                check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+                      "HA quorum default fence output_excerpt must be bounded string")
+            if "durations_ms" in fence:
+                check(_is_int(fence.get("durations_ms")) and fence.get("durations_ms") >= 0,
+                      "HA quorum default fence durations_ms invalid")
+            if "timeout_seconds" in fence:
+                to_val = fence.get("timeout_seconds")
+                check(_is_int(to_val) and 1 <= to_val <= 120,
+                      "HA quorum default fence timeout_seconds invalid: %r" % to_val)
+                if isinstance(cfg, dict) and "fencing_timeout_seconds" in cfg:
+                    check(to_val == cfg.get("fencing_timeout_seconds"),
+                          "HA quorum default fence timeout_seconds must match config")
+            if "exit_code" in fence:
+                check(fence.get("exit_code") == "0",
+                      "HA quorum default fence exit_code must be 0: %r"
+                      % fence.get("exit_code"))
     check(fence.get("before_promotion") is True
           and fence.get("old_primary_stopped_before_promotion") is True,
           "HA quorum fence must happen before promotion")
+    if "fence_confirmed_before_promotion" in fence:
+        check(fence.get("fence_confirmed_before_promotion") is True,
+              "HA quorum fence_confirmed_before_promotion must be true")
     check(fence.get("old_primary_stopped_after_fence") is True,
           "HA quorum must record old primary stopped after fence")
     check(bool(fence.get("post_fence_write_probe")),
@@ -722,6 +1028,126 @@ def render_ha_quorum(report, path):
           "HA quorum promoted node must inherit and clear copied synchronous_standby_names")
     check(bool(promo.get("post_promote_rows")),
           "HA quorum must record post-promotion rows")
+    if "refused_fence_unconfirmed" in promo:
+        check(promo.get("refused_fence_unconfirmed") is True
+              and promo.get("refused_fence_unconfirmed_reason") == "FENCE_UNCONFIRMED",
+              "HA quorum promotion must record fence-unconfirmed refusal: %r" % promo)
+    if "negative_fence_failure" in report:
+        nf = report.get("negative_fence_failure")
+        check(isinstance(nf, dict), "HA quorum negative_fence_failure must be an object")
+        if not isinstance(nf, dict):
+            nf = {}
+        check(nf.get("injected") is True and bool(nf.get("scenario")),
+              "HA quorum negative_fence_failure must record injected scenario")
+        signal_s = str(nf.get("failure_signal", "")).lower()
+        check("fence" in signal_s and "confirmation" in signal_s,
+              "HA quorum negative_fence_failure signal invalid: %r"
+              % nf.get("failure_signal"))
+        check(nf.get("quorum_granted") is True and nf.get("quorum_epoch") == 2
+              and (nf.get("quorum_grants") or 0) >= 2,
+              "HA quorum negative_fence_failure must record majority epoch 2 quorum")
+        check(nf.get("fence_provider", "manual_sigstop") == fence_provider,
+              "HA quorum negative_fence_failure fence_provider mismatch: %r"
+              % nf.get("fence_provider"))
+        check(nf.get("fence_attempted") is True and nf.get("fence_confirmed") is False
+              and bool(nf.get("fence_error")),
+              "HA quorum negative_fence_failure must record attempted+unconfirmed+error")
+        if fence_provider == "external_command":
+            action = str(nf.get("fence_action", ""))
+            check("external" in action.lower() and "redacted" in action.lower(),
+                  "HA quorum external negative fence_action must note redacted command: %r"
+                  % action)
+            check(nf.get("fence_command_configured") is True,
+                  "HA quorum external negative fence must record command_configured=true")
+            exit_s = str(nf.get("fence_exit_code", ""))
+            check(exit_s.isdigit() and int(exit_s) != 0,
+                  "HA quorum external negative fence exit_code must be nonzero: %r" % exit_s)
+            if exit_s == "124":
+                check(nf.get("fence_timed_out") is True
+                      and nf.get("fence_result") == "unconfirmed_timeout",
+                      "HA quorum external negative timeout fields inconsistent: %r" % nf)
+            else:
+                check(nf.get("fence_timed_out") is False
+                      and nf.get("fence_result") == "unconfirmed_exit_rc_%s" % exit_s,
+                      "HA quorum external negative exit-rc fields inconsistent: %r" % nf)
+            check(nf.get("fence_evidence_captured") is True,
+                  "HA quorum external negative fence must capture evidence")
+            excerpt = nf.get("fence_output_excerpt")
+            check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+                  "HA quorum external negative fence output_excerpt invalid: %r" % excerpt)
+            to_val = nf.get("fence_timeout_seconds")
+            check(_is_int(to_val) and 1 <= to_val <= 120,
+                  "HA quorum external negative fence timeout_seconds invalid: %r" % to_val)
+        else:
+            check("simulated" in str(nf.get("fence_action", "")).lower(),
+                  "HA quorum negative_fence_failure must record simulated fence refusal: %r"
+                  % nf.get("fence_action"))
+            if "fence_result" in nf:
+                check(str(nf.get("fence_result")).startswith("unconfirmed"),
+                      "HA quorum negative fence_result must be unconfirmed*: %r"
+                      % nf.get("fence_result"))
+            if "fence_provider" in nf:
+                check(nf.get("fence_provider") == "manual_sigstop",
+                      "HA quorum default negative fence_provider must be manual_sigstop")
+            if "fence_command_configured" in nf:
+                check(nf.get("fence_command_configured") is False,
+                      "HA quorum default negative fence_command_configured must be false")
+            if "fence_timeout_seconds" in nf:
+                val = nf.get("fence_timeout_seconds")
+                check(_is_int(val) and 1 <= val <= 120,
+                      "HA quorum default negative fence_timeout_seconds invalid: %r" % val)
+            if "fence_exit_code" in nf:
+                exit_s = str(nf.get("fence_exit_code", ""))
+                check(exit_s.isdigit() and int(exit_s) != 0,
+                      "HA quorum default negative fence_exit_code must be nonzero: %r" % exit_s)
+            if "fence_timed_out" in nf:
+                check(nf.get("fence_timed_out") is False,
+                      "HA quorum default negative fence_timed_out must be false")
+            if "fence_evidence_captured" in nf:
+                check(nf.get("fence_evidence_captured") is False,
+                      "HA quorum default negative fence_evidence_captured must be false")
+            if "fence_output_excerpt" in nf:
+                excerpt = nf.get("fence_output_excerpt")
+                check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+                      "HA quorum default negative fence_output_excerpt invalid")
+        check(nf.get("refused") is True and nf.get("refusal_code") == "FENCE_UNCONFIRMED"
+              and "FENCE_UNCONFIRMED" in str(nf.get("refusal_reason", ""))
+              and bool(nf.get("refusal_reason")),
+              "HA quorum negative_fence_failure must refuse FENCE_UNCONFIRMED")
+        check(nf.get("promotion_attempted") is False
+              and nf.get("promotion_not_attempted") is True
+              and nf.get("promotion_performed") is False
+              and nf.get("standby_in_recovery") is True
+              and nf.get("timeline_unchanged") is True
+              and nf.get("old_primary_alive") is True
+              and nf.get("no_dual_writable") is True,
+              "HA quorum fence-unconfirmed refusal must not promote and keep old primary alive: %r"
+              % nf)
+        check(promo.get("refused_fence_unconfirmed") is True,
+              "HA quorum negative_fence_failure requires promotion.refused_fence_unconfirmed=true")
+    if "failure_detection" in report:
+        fd = report.get("failure_detection")
+        check(isinstance(fd, dict), "HA quorum failure_detection must be an object")
+        model_s = str(fd.get("model", "")).lower()
+        check("bounded" in model_s and "disposable" in model_s,
+              "HA quorum failure_detection.model must be bounded/disposable: %r"
+              % fd.get("model"))
+        probes = fd.get("probes")
+        check(isinstance(probes, list) and bool(probes),
+              "HA quorum failure_detection.probes must be non-empty list")
+        fdp = fd.get("positive")
+        check(isinstance(fdp, dict) and fdp.get("detected") is True,
+              "HA quorum failure_detection.positive must record detected=true")
+        for key in ("failure_injected_at_ms", "detected_at_ms"):
+            val = fdp.get(key)
+            check(_is_int(val) and val > 0,
+                  "HA quorum failure_detection.positive.%s invalid: %r" % (key, val))
+        check(fdp.get("detected_at_ms") >= fdp.get("failure_injected_at_ms"),
+              "HA quorum failure detection must follow injection")
+    if "rto_rpo" in report:
+        _validate_rto_rpo_extended(report, "HA quorum")
+    if "sla" in report:
+        _validate_sla_block(report, "HA quorum")
     check(report.get("old_timeline") == 1 and report.get("new_timeline") == 2
           and report.get("timeline_bumped") is True,
           "HA quorum timeline must bump 1 -> 2, got old=%r new=%r"
@@ -772,8 +1198,24 @@ def render_ha_quorum(report, path):
                  "quorum_drill_complete"):
         check(step_status.get(name) == "PASS",
               "HA quorum step %s must be PASS, got %r" % (name, step_status.get(name)))
+    if "negative_fence_failure" in report:
+        check(step_status.get("negative_fence_unconfirmed_refusal") == "PASS",
+              "HA quorum negative fence report must record negative_fence_unconfirmed_refusal PASS, got %r"
+              % step_status.get("negative_fence_unconfirmed_refusal"))
     summary_header("Experimental quorum+fencing coordinator characterization (single-host simulation)", path)
     print("- Result: **PASS** (exit_code=0); `experimental_ha_quorum=true`, `production_supported=false`, `automatic_failover=false`, `automatic_fencing=false`; single-host 3-voter localhost witness simulation, **not** consensus/production HA/fencing/STONITH evidence.")
+    _rto_sum = report.get("rto_rpo", {})
+    _sla_sum = report.get("sla", {})
+    if not isinstance(_rto_sum, dict):
+        _rto_sum = {}
+    if not isinstance(_sla_sum, dict):
+        _sla_sum = {}
+    print("- Fencing/SLA: fencing_provider=%s fencing_command_configured=%s; observed rto_ms=%s rpo_rows_lost=%s rpo_acked_lost=%s sla=%s rto_check=%s rpo_check=%s enforce=%s (single-host lab only, not production SLA)."
+          % (fence_provider, report.get("fencing_command_configured", False),
+             _rto_sum.get("rto_ms"), _rto_sum.get("rpo_rows_lost"),
+             _rto_sum.get("acked_rpo_rows_lost"), _sla_sum.get("overall"),
+             _sla_sum.get("rto_check"), _sla_sum.get("rpo_check"),
+             _sla_sum.get("enforce")))
     print("- Lease/quorum: voters=%s majority=%s; initial lease epoch %s grants=%s; primary minority renewal grants=%s (%s); minority epoch %s promotion grants=%s (%s); stale epoch %s grants=%s (%s); majority epoch %s promotion grants=%s."
           % (quorum.get("voters"), quorum.get("majority"),
              initial.get("epoch"), initial.get("grants"),
@@ -845,10 +1287,34 @@ def render_ha_auto_failover(report, path):
     check(report.get("automatic_failover") is True,
           "HA auto-failover must report automatic_failover=true (positive path exercised)")
     check(report.get("automatic_fencing") is True,
-          "HA auto-failover must report automatic_fencing=true for the local process-stop drill")
-    check(report.get("fencing_kind") == "local_process_stop",
-          "HA auto-failover fencing_kind must be local_process_stop, got %r"
-          % report.get("fencing_kind"))
+          "HA auto-failover must report automatic_fencing=true for the exercised fencing path")
+    fence_provider = report.get("fencing_provider")
+    if fence_provider is None:
+        fence_provider = report.get("fencing_kind", "local_process_stop")
+    check(fence_provider in ("local_process_stop", "external_command"),
+          "HA auto-failover fencing_provider must be local_process_stop or external_command, got %r"
+          % fence_provider)
+    check(report.get("fencing_kind") == fence_provider,
+          "HA auto-failover fencing_kind must be %r, got %r"
+          % (fence_provider, report.get("fencing_kind")))
+    expected_fence_scope = ("operator_supplied_external_command"
+                            if fence_provider == "external_command"
+                            else "local_process_tree")
+    if "fencing_scope" in report:
+        check(report.get("fencing_scope") == expected_fence_scope,
+              "HA auto-failover fencing_scope must be %r, got %r"
+              % (expected_fence_scope, report.get("fencing_scope")))
+    elif fence_provider == "external_command":
+        fail("HA auto-failover external_command report must record fencing_scope")
+    if "fencing_command_configured" in report:
+        cmd_cfg = report.get("fencing_command_configured")
+        check(isinstance(cmd_cfg, bool),
+              "HA auto-failover fencing_command_configured must be bool, got %r" % cmd_cfg)
+        check(cmd_cfg is (fence_provider == "external_command"),
+              "HA auto-failover fencing_command_configured=%r inconsistent with provider %r"
+              % (cmd_cfg, fence_provider))
+    elif fence_provider == "external_command":
+        fail("HA auto-failover external_command report must record fencing_command_configured")
     check(report.get("consensus_simulation") is True,
           "HA auto-failover must report consensus_simulation=true")
     check(report.get("stonith_proof") is False,
@@ -856,8 +1322,12 @@ def render_ha_auto_failover(report, path):
     check(report.get("production_fencing") is False,
           "HA auto-failover must report production_fencing=false")
     topology = str(report.get("topology", "")).lower()
-    for needle in ("single-host", "simulation", "local process-stop", "not",
-                   "consensus", "stonith", "production ha"):
+    needles = ["single-host", "simulation", "not", "consensus", "stonith", "production ha"]
+    if fence_provider == "external_command":
+        needles.extend(["external", "redacted"])
+    else:
+        needles.append("local process-stop")
+    for needle in needles:
         check(needle in topology,
               "HA auto-failover topology lost scope marker %r: %r"
               % (needle, report.get("topology")))
@@ -886,6 +1356,12 @@ def render_ha_auto_failover(report, path):
     check(cfg.get("renew_ms") <= cfg.get("lease_ms"),
           "HA auto-failover renew_ms must be <= lease_ms")
     check(cfg.get("bounded") is True, "HA auto-failover config must record bounded=true")
+    if "fencing_timeout_seconds" in cfg:
+        to_val = cfg.get("fencing_timeout_seconds")
+        check(_is_int(to_val) and 1 <= to_val <= 120,
+              "HA auto-failover config.fencing_timeout_seconds invalid: %r" % to_val)
+    elif fence_provider == "external_command":
+        fail("HA auto-failover external_command report must record config.fencing_timeout_seconds")
     scope = str(cfg.get("rt0_scope", "")).lower()
     check("single-host" in scope and "not production" in scope,
           "HA auto-failover config.rt0_scope lost single-host/not-production marker: %r"
@@ -928,10 +1404,15 @@ def render_ha_auto_failover(report, path):
           "HA auto-failover positive SUSPECT reason must cite SQL probe + lease expiry: %r"
           % pos_suspect.get("reason"))
     pos_fence = [t for t in pos if t.get("from") == "SUSPECT" and t.get("to") == "FENCING"][0]
-    check("quorum_majority=true" in str(pos_fence.get("reason", ""))
-          and "local_process_stop" in str(pos_fence.get("reason", "")),
-          "HA auto-failover positive FENCING transition must cite quorum majority + local process stop: %r"
-          % pos_fence.get("reason"))
+    pos_fence_reason = str(pos_fence.get("reason", ""))
+    check("quorum_majority=true" in pos_fence_reason
+          and fence_provider in pos_fence_reason,
+          "HA auto-failover positive FENCING transition must cite quorum majority + %s: %r"
+          % (fence_provider, pos_fence.get("reason")))
+    if fence_provider == "external_command":
+        check("command redacted" in pos_fence_reason.lower(),
+              "HA auto-failover external FENCING transition must note redacted command: %r"
+              % pos_fence.get("reason"))
     pos_promote = [t for t in pos if t.get("from") == "FENCING" and t.get("to") == "PROMOTING"][0]
     check("fence_confirmed=true" in str(pos_promote.get("reason", "")),
           "HA auto-failover promotion gate must require fence_confirmed=true: %r"
@@ -958,6 +1439,12 @@ def render_ha_auto_failover(report, path):
     check("FENCE_UNCONFIRMED" in str(negf_ref.get("reason", "")),
           "HA auto-failover negative fence refusal must cite FENCE_UNCONFIRMED: %r"
           % negf_ref.get("reason"))
+    if fence_provider == "external_command":
+        negf_fence = [t for t in negf if t.get("to") == "FENCING"][0]
+        check("external_command" in str(negf_fence.get("reason", ""))
+              and "redacted" in str(negf_fence.get("reason", "")).lower(),
+              "HA auto-failover external negative FENCING transition must note redacted external hook: %r"
+              % negf_fence.get("reason"))
     fd = report.get("failure_detection", {})
     check(isinstance(fd, dict), "HA auto-failover failure_detection block must be an object")
     check("bounded" in str(fd.get("model", "")).lower()
@@ -991,6 +1478,13 @@ def render_ha_auto_failover(report, path):
           and "lease" in str(fdp.get("signal", "")).lower(),
           "HA auto-failover positive failure signal must cite SQL probe + lease expiry: %r"
           % fdp.get("signal"))
+    if "failure_injected_at_ms" in fdp or "detected_at_ms" in fdp:
+        for key in ("failure_injected_at_ms", "detected_at_ms"):
+            val = fdp.get(key)
+            check(_is_int(val) and val > 0,
+                  "HA auto-failover failure_detection.positive.%s invalid: %r" % (key, val))
+        check(fdp.get("detected_at_ms") >= fdp.get("failure_injected_at_ms"),
+              "HA auto-failover positive detection must follow injection")
     fdf = fd.get("fence_failure", {})
     check(isinstance(fdf, dict) and fdf.get("detected") is True
           and fdf.get("lease_expired") is True and fdf.get("primary_sql_alive") is True,
@@ -1131,9 +1625,69 @@ def render_ha_auto_failover(report, path):
           and (nf.get("quorum_grants") or 0) >= 2,
           "HA auto-failover negative_fence_failure must record majority epoch 2 quorum")
     check(nf.get("fence_attempted") is True and nf.get("fence_confirmed") is False
-          and "simulated" in str(nf.get("fence_action", "")).lower()
           and bool(nf.get("fence_error")),
-          "HA auto-failover negative_fence_failure must record unconfirmed simulated fence")
+          "HA auto-failover negative_fence_failure must record attempted+unconfirmed+error")
+    if fence_provider == "external_command":
+        check(nf.get("fence_provider", "local_process_stop") == "external_command",
+              "HA auto-failover external negative fence must record fence_provider=external_command: %r"
+              % nf.get("fence_provider"))
+        check(nf.get("fence_command_configured") is True,
+              "HA auto-failover external negative fence must record command_configured=true")
+        action = str(nf.get("fence_action", ""))
+        check("external" in action.lower() and "redacted" in action.lower()
+              and "injected" in action.lower(),
+              "HA auto-failover external negative fence_action invalid: %r" % action)
+        exit_s = str(nf.get("fence_exit_code", ""))
+        check(exit_s.isdigit() and int(exit_s) != 0,
+              "HA auto-failover external negative fence exit_code must be nonzero: %r" % exit_s)
+        if exit_s == "124":
+            check(nf.get("fence_timed_out") is True
+                  and nf.get("fence_result") == "unconfirmed_timeout",
+                  "HA auto-failover external negative timeout fields inconsistent: %r" % nf)
+        else:
+            check(nf.get("fence_timed_out") is False
+                  and nf.get("fence_result") == "unconfirmed_exit_rc_%s" % exit_s,
+                  "HA auto-failover external negative exit-rc fields inconsistent: %r" % nf)
+        check(nf.get("fence_evidence_captured") is True,
+              "HA auto-failover external negative fence must capture evidence")
+        excerpt = nf.get("fence_output_excerpt")
+        check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+              "HA auto-failover external negative fence output_excerpt invalid: %r" % excerpt)
+        to_val = nf.get("fence_timeout_seconds")
+        check(_is_int(to_val) and 1 <= to_val <= 120,
+              "HA auto-failover external negative fence timeout_seconds invalid: %r" % to_val)
+    else:
+        check("simulated" in str(nf.get("fence_action", "")).lower(),
+              "HA auto-failover negative_fence_failure must record unconfirmed simulated fence: %r"
+              % nf.get("fence_action"))
+        if "fence_result" in nf:
+            check(str(nf.get("fence_result")).startswith("unconfirmed"),
+                  "HA auto-failover negative simulated fence_result must be unconfirmed*: %r"
+                  % nf.get("fence_result"))
+        if "fence_provider" in nf:
+            check(nf.get("fence_provider") == "local_process_stop",
+                  "HA auto-failover default negative fence_provider must be local_process_stop")
+        if "fence_command_configured" in nf:
+            check(nf.get("fence_command_configured") is False,
+                  "HA auto-failover default negative fence_command_configured must be false")
+        if "fence_timeout_seconds" in nf:
+            val = nf.get("fence_timeout_seconds")
+            check(_is_int(val) and 1 <= val <= 120,
+                  "HA auto-failover default negative fence_timeout_seconds invalid: %r" % val)
+        if "fence_exit_code" in nf:
+            exit_s = str(nf.get("fence_exit_code", ""))
+            check(exit_s.isdigit() and int(exit_s) != 0,
+                  "HA auto-failover default negative fence_exit_code must be nonzero: %r" % exit_s)
+        if "fence_timed_out" in nf:
+            check(nf.get("fence_timed_out") is False,
+                  "HA auto-failover default negative fence_timed_out must be false")
+        if "fence_evidence_captured" in nf:
+            check(nf.get("fence_evidence_captured") is False,
+                  "HA auto-failover default negative fence_evidence_captured must be false")
+        if "fence_output_excerpt" in nf:
+            excerpt = nf.get("fence_output_excerpt")
+            check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+                  "HA auto-failover default negative fence_output_excerpt invalid")
     check(nf.get("refused") is True and nf.get("refusal_code") == "FENCE_UNCONFIRMED"
           and "FENCE_UNCONFIRMED" in str(nf.get("refusal_reason", ""))
           and bool(nf.get("refusal_reason")),
@@ -1148,28 +1702,100 @@ def render_ha_auto_failover(report, path):
           "HA auto-failover negative_fence_failure must record old primary alive + no dual-write")
     fence = report.get("fence", {})
     check(isinstance(fence, dict), "HA auto-failover fence block must be an object")
-    check(fence.get("kind") == "local_process_stop",
-          "HA auto-failover fence.kind must be local_process_stop, got %r" % fence.get("kind"))
+    check(fence.get("kind") == fence_provider,
+          "HA auto-failover fence.kind must be %r, got %r"
+          % (fence_provider, fence.get("kind")))
     check(fence.get("production_fencing") is False and fence.get("stonith_proof") is False,
           "HA auto-failover fence must record production_fencing=false stonith_proof=false")
-    check(fence.get("policy") == "automatic-local-process-stop",
-          "HA auto-failover fence policy must be automatic-local-process-stop, got %r"
-          % fence.get("policy"))
-    action = str(fence.get("action", ""))
-    check("SIGKILL" in action and "SIGCONT" in action,
-          "HA auto-failover fence action must be SIGCONT+SIGKILL local process stop: %r" % action)
+    if fence_provider == "external_command":
+        check(fence.get("provider") == "external_command",
+              "HA auto-failover external fence.provider must be external_command")
+        check(fence.get("scope") == "operator_supplied_external_command",
+              "HA auto-failover external fence.scope must be operator_supplied_external_command: %r"
+              % fence.get("scope"))
+        check(fence.get("policy") == "automatic-external-command",
+              "HA auto-failover external fence policy must be automatic-external-command: %r"
+              % fence.get("policy"))
+        action = str(fence.get("action", ""))
+        check("external" in action.lower() and "redacted" in action.lower()
+              and "PGRUST_FENCE_NODE" in action and "PGRUST_FENCE_TARGET" in action,
+              "HA auto-failover external fence action must document redacted env contract: %r"
+              % action)
+        check(fence.get("confirmation_method") ==
+              "external fencing command exit 0 within timeout + bounded write probe rejected",
+              "HA auto-failover external fence confirmation_method invalid: %r"
+              % fence.get("confirmation_method"))
+        _validate_fence_evidence(fence, "HA auto-failover", True,
+                                 cfg.get("fencing_timeout_seconds"))
+    else:
+        check(fence.get("policy") == "automatic-local-process-stop",
+              "HA auto-failover fence policy must be automatic-local-process-stop, got %r"
+              % fence.get("policy"))
+        action = str(fence.get("action", ""))
+        check("SIGKILL" in action and "SIGCONT" in action,
+              "HA auto-failover fence action must be SIGCONT+SIGKILL local process stop: %r" % action)
+        cm = str(fence.get("confirmation_method", "")).lower()
+        check("process-table" in cm and "write probe" in cm,
+              "HA auto-failover fence confirmation_method invalid: %r"
+              % fence.get("confirmation_method"))
+        if any(k in fence for k in ("provider", "scope", "command_configured",
+                                    "timeout_seconds", "result", "timed_out",
+                                    "evidence_captured", "durations_ms",
+                                    "output_excerpt", "exit_code")):
+            if "provider" in fence:
+                check(fence.get("provider") == "local_process_stop",
+                      "HA auto-failover default fence.provider must be local_process_stop: %r"
+                      % fence.get("provider"))
+            if "scope" in fence:
+                check(fence.get("scope") == "local_process_tree",
+                      "HA auto-failover default fence.scope must be local_process_tree: %r"
+                      % fence.get("scope"))
+            if "command_configured" in fence:
+                check(fence.get("command_configured") is False,
+                      "HA auto-failover default fence command_configured must be false")
+            if "result" in fence:
+                check(fence.get("result") == "confirmed",
+                      "HA auto-failover default fence result must be confirmed: %r"
+                      % fence.get("result"))
+            if "timed_out" in fence:
+                check(fence.get("timed_out") is False,
+                      "HA auto-failover default fence timed_out must be false")
+            if "evidence_captured" in fence:
+                check(isinstance(fence.get("evidence_captured"), bool),
+                      "HA auto-failover default fence evidence_captured must be bool")
+            if "output_excerpt" in fence:
+                excerpt = fence.get("output_excerpt")
+                check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+                      "HA auto-failover default fence output_excerpt invalid")
+            if "durations_ms" in fence:
+                check(_is_int(fence.get("durations_ms")) and fence.get("durations_ms") >= 0,
+                      "HA auto-failover default fence durations_ms invalid")
+            if "timeout_seconds" in fence:
+                to_val = fence.get("timeout_seconds")
+                check(_is_int(to_val) and 1 <= to_val <= 120,
+                      "HA auto-failover default fence timeout_seconds invalid: %r" % to_val)
+                if "fencing_timeout_seconds" in cfg:
+                    check(to_val == cfg.get("fencing_timeout_seconds"),
+                          "HA auto-failover default fence timeout_seconds must match config")
+            if "exit_code" in fence:
+                check(fence.get("exit_code") == "0",
+                      "HA auto-failover default fence exit_code must be 0")
     check(fence.get("attempted") is True and fence.get("performed") is True
           and fence.get("confirmed") is True,
           "HA auto-failover fence must record attempted+performed+confirmed")
-    cm = str(fence.get("confirmation_method", "")).lower()
-    check("process-table" in cm and "write probe" in cm,
-          "HA auto-failover fence confirmation_method invalid: %r"
-          % fence.get("confirmation_method"))
     check(isinstance(fence.get("process_count_before"), int)
-          and fence.get("process_count_before") >= 1
-          and fence.get("process_count_after") == 0,
-          "HA auto-failover fence process counts invalid: %r -> %r"
-          % (fence.get("process_count_before"), fence.get("process_count_after")))
+          and not isinstance(fence.get("process_count_before"), bool)
+          and fence.get("process_count_before") >= 1,
+          "HA auto-failover fence process_count_before invalid: %r"
+          % fence.get("process_count_before"))
+    if fence_provider == "external_command":
+        check(_is_int(fence.get("process_count_after")) and fence.get("process_count_after") >= 0,
+              "HA auto-failover external fence process_count_after invalid: %r"
+              % fence.get("process_count_after"))
+    else:
+        check(fence.get("process_count_after") == 0,
+              "HA auto-failover fence process counts invalid: %r -> %r"
+              % (fence.get("process_count_before"), fence.get("process_count_after")))
     check(fence.get("before_promotion") is True
           and fence.get("old_primary_stopped_before_promotion") is True
           and fence.get("fence_confirmed_before_promotion") is True,
@@ -1185,10 +1811,17 @@ def render_ha_auto_failover(report, path):
     check(promo.get("allowed") is True and promo.get("performed") is True,
           "HA auto-failover promotion must record allowed+performed")
     allowed_reason = str(promo.get("allowed_reason", "")).lower()
-    check("majority" in allowed_reason and "fenc" in allowed_reason
-          and "local process-stop" in allowed_reason,
-          "HA auto-failover promotion.allowed_reason must cite majority+local fence: %r"
+    check("majority" in allowed_reason and "fenc" in allowed_reason,
+          "HA auto-failover promotion.allowed_reason must cite majority+fence: %r"
           % promo.get("allowed_reason"))
+    if fence_provider == "external_command":
+        check("external_command" in allowed_reason and "confirmed" in allowed_reason,
+              "HA auto-failover external promotion.allowed_reason must cite external_command confirmation: %r"
+              % promo.get("allowed_reason"))
+    else:
+        check("local process-stop" in allowed_reason,
+              "HA auto-failover promotion.allowed_reason must cite local fence: %r"
+              % promo.get("allowed_reason"))
     check(promo.get("pg_promote_result") == "t",
           "HA auto-failover pg_promote_result must be t, got %r"
           % promo.get("pg_promote_result"))
@@ -1275,6 +1908,10 @@ def render_ha_auto_failover(report, path):
           and rto.get("acked_rows_preserved") is True
           and rto.get("local_only_rows_excluded_on_promoted") is True,
           "HA auto-failover must record acked RPO=0/lost=0 + local-only excluded: %r" % rto)
+    if "rto_ms" in rto:
+        _validate_rto_rpo_extended(report, "HA auto-failover")
+    if "sla" in report:
+        _validate_sla_block(report, "HA auto-failover")
     steps = report.get("steps", [])
     check(isinstance(steps, list) and steps, "HA auto-failover report must record steps")
     step_status = {}
@@ -1288,7 +1925,8 @@ def render_ha_auto_failover(report, path):
               "HA auto-failover step %s must be PASS, got %r"
               % (name, step_status.get(name)))
     summary_header("Experimental automatic failover state machine characterization (single-host local process-stop fencing only)", path)
-    print("- Result: **PASS** (exit_code=0); `experimental_ha_auto_failover=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=local_process_stop`, `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; localhost witness simulation, **not** production HA/failure-detector/consensus/STONITH evidence.")
+    print("- Result: **PASS** (exit_code=0); `experimental_ha_auto_failover=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=%s` (`fencing_provider=%s`, `fencing_command_configured=%s`; external hook is an integration seam, not built-in STONITH), `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; localhost witness simulation, **not** production HA/failure-detector/consensus/STONITH evidence."
+          % (fence_provider, fence_provider, report.get("fencing_command_configured", False)))
     print("- State machine: states=%s; transitions=%s across positive/negative scenarios; bounded failure_timeout_ms=%s lease_ms=%s renew_ms=%s."
           % ("->".join(sm.get("states")), len(transitions),
              cfg.get("failure_timeout_ms"), cfg.get("lease_ms"), cfg.get("renew_ms")))
@@ -1316,6 +1954,14 @@ def render_ha_auto_failover(report, path):
              report.get("local_only_rows"), report.get("local_only_absent_on_promoted"),
              report.get("no_dual_writable_rows"), promo.get("copied_sync_names"),
              promo.get("copied_sync_names_cleared")))
+    _sla_sum = report.get("sla", {})
+    if not isinstance(_sla_sum, dict):
+        _sla_sum = {}
+    print("- Fencing/SLA: fencing_provider=%s fencing_command_configured=%s; observed rto_ms=%s rpo_rows_lost=%s rpo_acked_lost=%s sla=%s rto_check=%s rpo_check=%s enforce=%s (single-host lab only, not production SLA)."
+          % (fence_provider, report.get("fencing_command_configured", False),
+             rto.get("rto_ms"), rto.get("rpo_rows_lost"), rto.get("acked_rpo_rows_lost"),
+             _sla_sum.get("overall"), _sla_sum.get("rto_check"),
+             _sla_sum.get("rpo_check"), _sla_sum.get("enforce")))
     print("- Rejoin/RTO-RPO (single-host lab only, not SLA): basebackup=%s verifybackup=%s tli=%s async=%s sync=%s checksum=`%s` final_checksum=`%s`; failover_rto_ms=%s acked_rpo_rows_lost=%s."
           % (rejoin.get("rebuilt_via_pg_basebackup"), rejoin.get("pg_verifybackup"),
              rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
