@@ -911,3 +911,128 @@ through the W217 monitoring contract:
   remain limited (Hearth fields zero/off under mimalloc); non-pool memory views
   (budget/broker/ladder/settings) are still not dashboarded; multi-host/
   clean-host/x86_64/hosted CI remain open.
+
+## W231 Hearth memory observability + W229 metrics: live validation (2026-12-28)
+
+Status: **live validation PASS on a fresh Linux aarch64 artifact built from
+current main `adece599da`**. This closes the W223/W229 "no live Linux server /
+SQL view / `postgres_exporter`" gap. No Rust, SQL, monitoring query, or
+dashboard defect was found, so no code fix was needed; W231 changes docs and
+evidence only. pgrust remains `v0.4-beta`, and this is observability closure,
+not a per-connection memory reduction or production certification.
+
+- **Fresh artifact:** built in existing builder image
+  `w168-arm64-builder:rust1.96` (`rustc/cargo 1.96.0`) from worktree
+  `swarm/w231-live-memory-observability` (base/commit `adece599da`) with
+  `cargo build --locked --offline --profile fast-profile --target
+  aarch64-unknown-linux-gnu -p main_main -p initdb -p psql` using isolated
+  APFS-cloned `CARGO_HOME`/`CARGO_TARGET_DIR` caches (no host `~/.cargo`;
+  build `113 s`). Version `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` on
+  `aarch64-unknown-linux-gnu`. `postgres` SHA-256
+  `d92fb1bb9ff3869a0e694bd753373b1659d3fc2dd453ac2c55e14881cce2dda3`,
+  `initdb` `1cbe01cba9e42a92bb9e6d0a93c6bada5f51b3f8ca650a65dbc2f1e0d2f18767`,
+  `psql` `a1863d7e1e922007144f3cd194e927324c72b7816c06d853301b1eb05b978059`,
+  share manifest `a496a972a158be5bb0e90622c89c4a50795bd16e3b5d97c59405daa8e667158b`
+  (same as W215); binary `strings` contains `memctx: pool` and
+  `pgrust_memory_pool`.
+- **Primary live leg:** disposable `postgres:18`
+  (`sha256:5bf055c7...`, `--network none`, `--user postgres`), fresh `initdb`,
+  pgrust started with `shared_buffers=16MB io_method=sync
+  max_stack_depth=60000 listen_addresses=''` on a Unix socket; superuser
+  applied `scripts/memory-broker-views.sql` (all 13 functions/views created,
+  no errors). Default Hearth allocator with Linux idle-tail default on:
+  - **`pgrust: memctx`:** superuser rc 0; existing context forest, relcache,
+    catcache, plancache, l2cache, process-wide context blocks, stack, and
+    allocator lines are preserved, followed by four bounded
+    `memctx: pool ...` NOTICE lines. Line 1 reported `allocator=hearth
+    allocator_env=unset allocator_env_unknown=none hearth_default=1
+    pool_allocates=1 pool_on=1` plus non-zero `claimed`, `warm_free`,
+    `lazy_committed`, `in_use_total`, `resident`, `resident_age_ms`; the warm
+    line's `zero+dirty+central+shelved+dead` equaled `warm_free`; all 16
+    `in_use` tags summed to `in_use_total`; idle-tail line had all 12 fields
+    plus 16 histogram entries (`default=1 switch=1 active=1`, zero counters);
+    no negative or absurd values. Non-superuser role rejected with `ERROR:
+    pgrust: memctx requires superuser` (rc 1).
+  - **Views/functions:** `SELECT * FROM pgrust_memory_pool` returned 50
+    distinct rows across six kinds (`allocator` 5, `pool` 8, `warm` 8,
+    `resident` 2, `in_use` 16, `idle_tail` 11), values text, resident
+    bytes/age non-NULL from the latest present sweep, no SQL errors.
+    `pgrust_memory_settings` returned 163 rows including new
+    `pool_idle_tail` (`PGRUST_POOL_IDLE_TAIL`: value 1, default 1, source
+    default) and `pool_peak_release` (`PGRUST_POOL_PEAK_RELEASE`: 0, 0,
+    default) rows plus allocator/tenant switches. The `LANGUAGE internal`
+    aliases resolve through the reserved builtin OIDs (9081/9082 in
+    `view.rs`/`seams_init`), while their `pg_proc` catalog rows get dynamic
+    OIDs in a fresh cluster (observed 16441/16447) — expected, not a defect.
+  - **Grant/execute semantics:** view SELECT denied before grant; direct
+    function EXECUTE allowed by the default PUBLIC function grant, denied
+    after `REVOKE EXECUTE ON FUNCTION pgrust_memory_pool() FROM PUBLIC`, and
+    allowed after `GRANT EXECUTE ... TO w231_ro`; view SELECT allowed after
+    `GRANT SELECT ON pgrust_memory_pool TO w231_ro`. The least-privilege role
+    (`pg_read_all_stats` + those grants) also ran all five W229 queries.
+  - **Workload movement:** a small table/sort/join/analyze workload plus three
+    concurrent sleeping sessions moved pool accounting coherently
+    (`claimed` 191,107,072 → 298,061,824, `in_use_total` 112,106,496 →
+    180,477,952, `in_use.mcx` 131,072 → 327,680); after sessions closed and
+    3 s idle `claimed` was 235,409,408, `warm_free` 59,688,448, resident
+    210,391,040. Every snapshot held the warm/in-use sum invariants and
+    non-negative bounds; the second `memctx` reflected moved values; server
+    log had only the expected permission ERRORs plus shutdown admin FATAL, no
+    panic/assert/crash.
+  - **W229 SQL queries:** all five queries extracted from
+    `deploy/monitoring/metrics_queries.sql` (`pgrust_memory_pool`,
+    `_resident`, `_warm`, `_in_use`, `_allocator`) ran in psql as superuser
+    and as the least-privilege role: base 21 columns/1 row with Hearth/pool/
+    idle-tail flags 1 and numeric gauges; resident 1 non-NULL row; warm
+    exactly 8 `part` rows; in-use exactly 16 `tag` rows; allocator `hearth|1`.
+    Full `metrics_queries.sql` also ran with rc 0 and no SQL errors.
+  - **Pool-off leg (`PGRUST_ALLOCATOR=mimalloc`, same artifact/network
+    none):** `memctx` reported `allocator=mimalloc allocator_env=mimalloc
+    allocator_env_unknown=none hearth_default=1 pool_allocates=0 pool_on=0
+    claimed=0 warm_free=0 lazy_committed=0 in_use_total=0 resident=na
+    resident_age_ms=na`, all warm/in-use zero, idle-tail `default=1 switch=0
+    active=0`; view had 50 rows with both resident values SQL NULL; W229
+    resident query returned 0 rows via `HAVING COUNT(*) > 0`; base flags were
+    pool off/zeros, warm 8 zeros, in-use 16 zeros, allocator `mimalloc|1`;
+    `pgrust_memory_settings` reported allocator=mimalloc source environment,
+    `pool_idle_tail` value 0/default 1, `pool_peak_release` 0/0.
+- **Real `postgres_exporter` 0.21.1:** cached digest-pinned
+  `prometheuscommunity/postgres-exporter@sha256:3b8e05a8...` against a second
+  disposable pgrust container on a private Docker bridge, fresh view plus
+  least-privilege `pgrust_monitor` role: `pg_up 1`,
+  `pg_exporter_user_queries_load_error 0`, all 26 W229
+  `pgrust_memory_pool_*` metric names present as 48 series (21 scalars + 2
+  resident + 8 `part` warm + 16 `tag` in-use + 1 `allocator="hearth"`), plus
+  the 8 present existing alert SQL names (10-name contract; lag/wal-receiver
+  absent as primary/empty). All pool values finite non-negative with
+  `server="w231-exp-pgrust:5432"`. Exporter's unrelated default `wal`
+  collector logged a pre-existing `pg_ls_waldir` permission denial under
+  `pg_read_all_stats`; custom query load error stayed 0 and no custom query
+  logged an error. Cached digest-pinned `promtool check metrics` on the
+  exporter `pgrust_*` families parsed all 34 families with no syntax/type/
+  duplicate errors, exiting 3 only for W229 naming-style lints (`_total` on
+  cumulative gauges per W229's documented gauge semantics and abbreviated
+  `_ns`/`_ms` units in three names); no rules/thresholds changed.
+- **Validation/evidence:** end-to-end Python validation **716 passed, 0
+  failed** (`live/live-validation.json`); evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`
+  (`README.md`, `env.txt`, `logs/linux-build.log`,
+  `env-artifact-sha256.txt`, `live/main/`, `live/mimalloc/`,
+  `live/exporter/`, `live/w229_queries.json`, `live/validate_live.py`,
+  `logs/live-validation.log`, `cleanup.log`). Build caches were deleted after
+  evidencing; all containers/networks were removed; offline repo gates
+  (memory-views, dashboard validator/unittest, offline drill, doc-paths,
+  script-lint, security-ratchet) pass (see `logs/gate-*.log`).
+- **Honest limits after W231:** single local arm64 Docker host, non-root
+  `postgres`, fast-profile build (`main_main/full` dist not rebuilt here), one
+  server instance; no live Prometheus scrape/query, Grafana
+  datasource/render/browser run, Alertmanager, or node_exporter in W231; no
+  x86_64, clean-host, multi-host, or hosted CI; optional views still require a
+  superuser to apply `scripts/memory-broker-views.sql` first; pool metrics
+  remain diagnostic (no alert rule); mimalloc's Hearth pool fields are
+  zero/off by design; observability only — **≤1 MB/conn target still unmet**
+  (~1.08–1.26 MB/conn in W123/W128), no per-connection live/stack reduction,
+  `memctx` stack high-water / broker `thread_stacks`/`allocator_retained`
+  gaps remain; exporter default `wal` collector permission denial and
+  promtool style lints on W229 gauge names remain open (unrelated/pre-existing
+  style, no functional SQL error).

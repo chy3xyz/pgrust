@@ -413,7 +413,8 @@ or Grafana dashboard panel (the optional view is queried from `queries.sql`
 ## W229 follow-up: Hearth pool metrics + dashboard (2026-12-28)
 
 W229 surfaces the W223 `pgrust_memory_pool` accounting as production
-observability without changing behavior or memory use:
+observability without changing behavior or memory use (W231 later
+live-validated this surface on a fresh main artifact):
 `deploy/monitoring/postgres_exporter.yml` and `metrics_queries.sql` now export
 26 diagnostic
 `pgrust_memory_pool_*` gauges (claimed/warm_free/lazy_committed/in_use_total/
@@ -439,6 +440,31 @@ observability only: the ≤1 MB/conn target is still unmet (~1.08–1.26 MB/conn
 in W123/W128), no per-connection live/stack reduction was done, mimalloc
 fields remain mimalloc-specific (Hearth fields read zero/off under mimalloc),
 and multi-host/clean-host/x86_64/hosted validation remains open.
+
+## W231 follow-up: Hearth pool observability live validation (2026-12-28)
+
+W231 closed the W223/W229 live-validation gap by building a fresh Linux
+aarch64 fast-profile artifact from current main `adece599da` (builder
+`w168-arm64-builder:rust1.96`, isolated cloned caches; `postgres` SHA-256
+`d92fb1bb...`) and running it in disposable `postgres:18 --network none` as
+non-root `postgres`: superuser-applied `scripts/memory-broker-views.sql`,
+`pgrust: memctx` bounded pool lines (existing lines preserved), non-superuser
+rejection, `pgrust_memory_pool`/`pgrust_memory_settings` rows (50 pool rows,
+`pool_idle_tail`/`pool_peak_release` rows), grant/execute/view SELECT
+semantics, coherent pool-stat movement under a small workload plus concurrent
+sessions, all five W229 SQL queries as superuser and least-privilege role,
+and a real cached `postgres_exporter` 0.21.1 scrape emitting all 26
+`pgrust_memory_pool_*` names (48 series, `pg_up 1`, query-load-error 0). A
+`PGRUST_ALLOCATOR=mimalloc` leg confirmed pool-off zeros/off and SQL NULL
+resident rows (W229 resident query returns 0 rows). **Observability is now
+live-validated; per-connection memory behavior is unchanged and the ≤1 MB/conn
+target is still unmet** (~1.08–1.26 MB/conn in W123/W128): no live/stack
+reduction was done, mimalloc-specific fields remain limited, and the evidence
+is one local arm64 Docker host/fast-profile instance with no live
+Prometheus/Grafana render (and no x86_64/clean-host/multi-host/hosted CI).
+Details are in
+[`observability-live-results.md`](observability-live-results.md) W231 and
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`.
 
 ## Conclusions
 
@@ -532,7 +558,8 @@ and multi-host/clean-host/x86_64/hosted validation remains open.
    was added in W223 (the pool view is an optional SQL surface for
    `queries.sql` §11); W229 now exports the pool rows as diagnostic
    `postgres_exporter` gauges and adds the Grafana Hearth memory-pool row
-   (static validation only, no new alert rule, no live scrape in W229).
+   (W229 static; **W231 live-validated** the views, `memctx` lines and real
+   `postgres_exporter` scrape on a fresh main artifact, no new alert rule).
    mimalloc fields remain mimalloc-specific. The ≤1 MB/conn target is still
    unmet and no per-connection live/stack reduction is claimed here.
 5. **Retain the W45/D4 gates:** fixed 34.5 KiB/max_connections cost, startup

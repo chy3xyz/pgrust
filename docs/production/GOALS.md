@@ -4380,3 +4380,31 @@ hosted CI remain open.
   promoted-target `--wal-dir` checksum binding; existing
   `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` unchanged; no pgrust
   Rust change.
+
+## W231 Hearth memory observability + W229 metrics: live validation (2026-12-28)
+
+Closed the W223/W229 live-validation gap with a fresh Linux arm64 fast-profile
+artifact built from current main `adece599da` in `w168-arm64-builder:rust1.96`
+(`postgres` SHA-256 `d92fb1bb...`; isolated cloned caches, no host `~/.cargo`;
+build 113 s). Disposable `postgres:18 --network none --user postgres` live run:
+superuser-applied `scripts/memory-broker-views.sql`; `pgrust: memctx` preserves
+existing lines and adds four bounded `memctx: pool ...` lines (hearth, pool on,
+coherent claimed/warm/in-use/resident/idle-tail; non-superuser rejected);
+`pgrust_memory_pool` view/function returns 50 rows across 6 kinds and
+`pgrust_memory_settings` 163 rows including `pool_idle_tail`/`pool_peak_release`;
+view/function grant-execute semantics verified; pool stats moved coherently
+under small workload plus concurrent sessions; all five W229 queries from
+`deploy/monitoring/metrics_queries.sql` ran with expected shapes as superuser
+and least-privilege role; real cached `postgres_exporter` 0.21.1 scraped
+`pg_up 1`, load-error 0 and all 26 `pgrust_memory_pool_*` names / 48 series
+(plus existing SQL alert metrics); `PGRUST_ALLOCATOR=mimalloc` leg confirmed
+zeros/off and SQL NULL resident -> 0 rows. Validation 716/716 checks PASS.
+Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`.
+**Remaining gaps:** single local arm64 Docker host/fast-profile instance, no
+live Prometheus/Grafana render in W231, no x86_64/clean-host/multi-host/hosted
+CI; optional view requires superuser apply; pool metrics diagnostic (no alert
+rule); mimalloc Hearth fields zero/off; exporter default `wal` collector
+`pg_ls_waldir` permission denial and promtool naming-style lints remain
+(pre-existing/unrelated); observability only — **≤1 MB/conn still unmet**
+(W123/W128 ~1.08–1.26 MB/conn), no per-connection live/stack reduction.
