@@ -50,26 +50,54 @@ name: Release
 #     `gh attestation verify` (fail closed), then creates a DRAFT GitHub
 #     Release with tarballs, sidecars, BUILD_INFO.json, the source SBOM,
 #     aggregate SHA256SUMS, and MANIFEST.txt
+#   - container release path (W213; owner-gated, disabled by default):
+#     `container-release-plan` evaluates `vars.ENABLE_CONTAINER_RELEASE ==
+#     'true'` plus explicit registry/sign-mode vars, registry/cosign secrets,
+#     and runner tools (fail closed when enabled but misconfigured). When
+#     disabled it records a skip notice and builds nothing. When enabled,
+#     `container-build` (Linux x86_64 + aarch64 matrix) packages the already
+#     built/validated release tarballs with
+#     `scripts/release/build_container_image.sh` (digest-pinned
+#     `postgres@sha256:5bf055c7...` base, reproducible OCI archive), generates
+#     and validates a CycloneDX container SBOM with
+#     `scripts/release/generate_container_sbom.sh` (digest-pinned syft
+#     1.58.0), and uploads per-arch `container-image-<platform>` artifacts.
+#     `container-release` (only enabled by the owner gate) installs
+#     checksum-verified cosign 2.4.1, logs in with `--password-stdin`,
+#     refuses to overwrite existing destination tags (immutable tags),
+#     pushes per-arch `v<version>-amd64` / `v<version>-arm64` images (never
+#     `latest`; no combined multi-arch index), resolves the immutable
+#     `registry/repo@sha256:...` digest, signs + imports the CycloneDX SBOM
+#     attestation with `scripts/release/sign_container_image.sh` (keyless
+#     GitHub OIDC or base64 key secrets; key material only written to a
+#     0600 temp file and never echoed), verifies with
+#     `scripts/release/verify_container_image_signature.sh`, and uploads
+#     `container-release-evidence` (report JSON, SBOMs, image metadata,
+#     sign/verify logs, step summary). Hosted execution requires owner
+#     registry credentials/approval; no hosted container push/sign/verify has
+#     been claimed or executed yet.
 #
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
 #   - hosted tag-run validation of this workflow (including the SBOM +
-#     attestation jobs and macOS Developer ID signing/notarization): configs/
-#     scripts are locally validated only; a real draft hosted run must pass and
-#     be recorded before GA
+#     attestation jobs, the owner-gated container release jobs, and macOS
+#     Developer ID signing/notarization): configs/scripts are locally
+#     validated only; a real draft hosted run must pass and be recorded before
+#     GA
 #   - macOS Developer ID signing + notarization execution: the signing/
 #     notarization automation is wired via scripts/release/sign_macos.sh and
 #     notarize_macos.sh (locally tested with offline shims + ad-hoc codesign;
 #     no Apple credentials exercised). Requires Apple secrets; when absent,
 #     prerelease artifacts remain ad-hoc signed with a warning and
 #     non-prerelease tags fail closed (see README Gatekeeper note)
-#   - pinned syft container SBOM (must scan the immutable published image
-#     digest once Docker publish/digest recording exists; source SBOM is the
-#     shipped Cargo workspace graph only)
-#   - existing workflow Actions remain pinned by major tags, not commit SHAs
-#     (the new attestation action is pinned by full commit SHA); enable
-#     Dependabot and pin the rest before GA
-#   - Docker image build/publish + digest recording (requires registry
-#     credentials and multi-arch buildx infrastructure)
+#   - container release execution against a real owner-approved registry:
+#     the workflow path, gate, SBOM/signing/verification commands, and
+#     artifact/report wiring are locally validated offline only. Registry
+#     credentials, keyless Fulcio/Rekor or cosign key secrets, owner
+#     approval, and GitHub Actions being enabled on the repo are still
+#     owner/credential blockers; no hosted push/signature/attestation has
+#     been produced. The release job does not attach container digests to
+#     the draft release automatically; operators record the uploaded
+#     container-release evidence per docs/release/process.md §8.
 #   - tuned/PGO artifacts (linux-x86_64-znver3, linux-aarch64-neoverse-v2) and
 #     macOS x86_64/universal: README lists them for v0.4-beta, but the PGO
 #     builder scripts referenced by benchmarks/pgo/README.md are not present
@@ -1069,6 +1097,537 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  container-release-plan:
+    name: container release gate (owner-gated, fail closed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: preflight
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+      registry: ${{ steps.gate.outputs.registry }}
+      repository: ${{ steps.gate.outputs.repository }}
+      sign_mode: ${{ steps.gate.outputs.sign_mode }}
+    steps:
+      - name: Evaluate container release switches, secrets, and tools
+        id: gate
+        env:
+          ENABLE_CONTAINER_RELEASE: ${{ vars.ENABLE_CONTAINER_RELEASE }}
+          CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
+          CONTAINER_REPOSITORY: ${{ vars.CONTAINER_REPOSITORY }}
+          CONTAINER_SIGN_MODE: ${{ vars.CONTAINER_SIGN_MODE }}
+          CONTAINER_REGISTRY_USERNAME: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.CONTAINER_REGISTRY_TOKEN }}
+          CONTAINER_COSIGN_PRIVATE_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 }}
+          CONTAINER_COSIGN_PUBLIC_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          enabled="${ENABLE_CONTAINER_RELEASE:-}"
+          case "$enabled" in
+            true|false) ;;
+            '')
+              enabled=false
+              ;;
+            *)
+              echo "::error title=Invalid container release switch::vars.ENABLE_CONTAINER_RELEASE must be 'true' or 'false' (or unset for disabled), got '$enabled'." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$enabled" != "true" ]; then
+            {
+              echo "enabled=false"
+              echo "registry="
+              echo "repository="
+              echo "sign_mode="
+            } >> "$GITHUB_OUTPUT"
+            echo "::notice title=Container release skipped::vars.ENABLE_CONTAINER_RELEASE is not 'true'; no container image was built, pushed, signed, or verified. Set vars.ENABLE_CONTAINER_RELEASE=true, vars.CONTAINER_REGISTRY, vars.CONTAINER_REPOSITORY, vars.CONTAINER_SIGN_MODE, and the registry/cosign secrets to enable."
+            {
+              echo "### Container release: skipped (owner gate)"
+              echo ""
+              echo "- \`vars.ENABLE_CONTAINER_RELEASE\` is \`${enabled}\` (must be \`true\`); no container jobs ran."
+              echo "- No container image build, registry push, SBOM attestation, or cosign signing/verification was performed."
+              echo "- Required when enabling: \`vars.CONTAINER_REGISTRY\`, \`vars.CONTAINER_REPOSITORY\`, \`vars.CONTAINER_SIGN_MODE\` (\`keyless\` or \`key\`), \`secrets.CONTAINER_REGISTRY_USERNAME\`, \`secrets.CONTAINER_REGISTRY_TOKEN\`, and for key mode \`secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64\` + \`secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          fail() {
+            echo "::error title=Container release misconfigured::$*" >&2
+            exit 1
+          }
+          [ -n "${CONTAINER_REGISTRY:-}" ] || fail "vars.CONTAINER_REGISTRY is required when vars.ENABLE_CONTAINER_RELEASE=true (owner-approved registry host, e.g. ghcr.io)."
+          case "${CONTAINER_REGISTRY}" in
+            ''|*[!A-Za-z0-9.:-]*)
+              fail "vars.CONTAINER_REGISTRY must be a registry host[:port] with no scheme or path."
+              ;;
+          esac
+          [ -n "${CONTAINER_REPOSITORY:-}" ] || fail "vars.CONTAINER_REPOSITORY is required when vars.ENABLE_CONTAINER_RELEASE=true (e.g. owner/pgrust)."
+          if ! grep -Eq '^[a-z0-9][a-z0-9._/-]{0,127}$' <<< "${CONTAINER_REPOSITORY}"; then
+            fail "vars.CONTAINER_REPOSITORY must be a lowercase repository path without tags/digests (e.g. owner/pgrust)."
+          fi
+          case "${CONTAINER_SIGN_MODE:-}" in
+            keyless|key) ;;
+            *)
+              fail "vars.CONTAINER_SIGN_MODE must be 'keyless' or 'key' when vars.ENABLE_CONTAINER_RELEASE=true."
+              ;;
+          esac
+          [ -n "${CONTAINER_REGISTRY_USERNAME:-}" ] || fail "secrets.CONTAINER_REGISTRY_USERNAME is required when vars.ENABLE_CONTAINER_RELEASE=true."
+          [ -n "${CONTAINER_REGISTRY_TOKEN:-}" ] || fail "secrets.CONTAINER_REGISTRY_TOKEN is required when vars.ENABLE_CONTAINER_RELEASE=true."
+          if [ "${CONTAINER_SIGN_MODE}" = "key" ]; then
+            [ -n "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 is required for vars.CONTAINER_SIGN_MODE=key."
+            [ -n "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 is required for vars.CONTAINER_SIGN_MODE=key."
+            for secret_name in CONTAINER_COSIGN_PRIVATE_KEY_BASE64 CONTAINER_COSIGN_PUBLIC_KEY_BASE64; do
+              if ! printf '%s' "${!secret_name}" | base64 --decode >/dev/null 2>&1; then
+                fail "secrets.${secret_name} is not valid base64 (value not shown)."
+              fi
+            done
+          fi
+          for tool in docker python3 base64 curl sha256sum; do
+            command -v "$tool" >/dev/null 2>&1 || fail "required tool '$tool' not found on runner."
+          done
+          docker buildx version >/dev/null 2>&1 || fail "docker buildx is required on the runner."
+          docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable on the runner."
+          {
+            echo "enabled=true"
+            echo "registry=${CONTAINER_REGISTRY}"
+            echo "repository=${CONTAINER_REPOSITORY}"
+            echo "sign_mode=${CONTAINER_SIGN_MODE}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Container release: enabled (owner-gated)"
+            echo ""
+            echo "- registry: \`${CONTAINER_REGISTRY}\`"
+            echo "- repository: \`${CONTAINER_REPOSITORY}\`"
+            echo "- cosign mode: \`${CONTAINER_SIGN_MODE}\`"
+            echo "- required variables/secrets present (values are never printed)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  container-build:
+    name: container image + SBOM (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    needs: [preflight, supply-chain, build-linux, container-release-plan]
+    if: >-
+      vars.ENABLE_CONTAINER_RELEASE == 'true' &&
+      needs.container-release-plan.outputs.enabled == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            arch: amd64
+            build_arch: x86_64
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            arch: arm64
+            build_arch: arm64
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PLATFORM: ${{ matrix.platform }}
+      CONTAINER_ARCH: ${{ matrix.arch }}
+      CONTAINER_BUILD_ARCH: ${{ matrix.build_arch }}
+      # Digest-pinned runtime base (PostgreSQL 18.7 / Debian 13.8, W168) and
+      # digest-pinned syft 1.58.0 image; never replace with mutable tags.
+      CONTAINER_BASE_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+      CONTAINER_SYFT_IMAGE: anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download validated Linux release tarball (${{ matrix.platform }})
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/release
+      - name: Download validated source SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: source-sbom
+          path: dist/sbom
+      - name: Validate Linux release tarball inputs (fail closed)
+        run: |
+          set -euo pipefail
+          tarball="dist/release/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          sidecar="${tarball}.sha256"
+          build_info="dist/release/pgrust-${VERSION}-${PLATFORM}.BUILD_INFO.json"
+          source_sbom="dist/sbom/pgrust-${VERSION}-source.cdx.json"
+          test -f "$tarball"
+          test -f "$sidecar"
+          test -f "$build_info"
+          test -s "$source_sbom"
+          (cd dist/release && sha256sum -c "$(basename "$sidecar")")
+      - name: Build container image (digest-pinned base, reproducible OCI archive)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/container
+          scripts/release/build_container_image.sh \
+            --tarball "dist/release/pgrust-${VERSION}-${PLATFORM}.tar.gz" \
+            --arch "$CONTAINER_BUILD_ARCH" \
+            --tag "pgrust-local:${VERSION}-${CONTAINER_ARCH}" \
+            --output-oci "dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar" \
+            --metadata-out "dist/container/pgrust-${VERSION}-${PLATFORM}-image-metadata.json" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --base-image "$CONTAINER_BASE_IMAGE" \
+            --version "$VERSION" \
+            --commit "$COMMIT"
+      - name: Generate and validate container CycloneDX SBOM (pinned syft)
+        run: |
+          set -euo pipefail
+          scripts/release/generate_container_sbom.sh \
+            --archive "dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar" \
+            --archive-format oci \
+            --version "$VERSION" \
+            --output "dist/container/pgrust-${VERSION}-${PLATFORM}-container.cdx.json" \
+            --source-sbom "dist/sbom/pgrust-${VERSION}-source.cdx.json" \
+            --syft-image "$CONTAINER_SYFT_IMAGE"
+          oci="dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar"
+          sbom="dist/container/pgrust-${VERSION}-${PLATFORM}-container.cdx.json"
+          oci_sha="$(sha256sum "$oci" | awk '{print $1}')"
+          sbom_sha="$(sha256sum "$sbom" | awk '{print $1}')"
+          echo "container OCI sha256: $oci_sha"
+          echo "container SBOM sha256: $sbom_sha"
+          {
+            echo "### Container build: ${PLATFORM}"
+            echo ""
+            echo "- base image: \`postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579\`"
+            echo "- OCI archive sha256: \`${oci_sha}\`"
+            echo "- container SBOM sha256: \`${sbom_sha}\`"
+            echo "- local only: **not pushed, signed, or verified in this job**"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload container image archive, SBOM, and metadata artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-image-${{ matrix.platform }}
+          path: dist/container/*
+          if-no-files-found: error
+          retention-days: 14
+
+  container-release:
+    name: push + cosign sign/verify container images (owner-gated)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [preflight, container-release-plan, container-build]
+    if: >-
+      vars.ENABLE_CONTAINER_RELEASE == 'true' &&
+      needs.container-release-plan.outputs.enabled == 'true'
+    # id-token: write is required only for keyless cosign (Fulcio/Rekor);
+    # packages: write supports an owner-approved GHCR destination. No
+    # contents: write and no attestations: write.
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      CONTAINER_REGISTRY: ${{ needs.container-release-plan.outputs.registry }}
+      CONTAINER_REPOSITORY: ${{ needs.container-release-plan.outputs.repository }}
+      CONTAINER_SIGN_MODE: ${{ needs.container-release-plan.outputs.sign_mode }}
+      CONTAINER_BASE_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+      CONTAINER_COSIGN_VERSION: "2.4.1"
+      CONTAINER_COSIGN_LINUX_AMD64_SHA256: 8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download per-arch container image archives, SBOMs, and metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: container-image-*
+          path: dist/container
+          merge-multiple: true
+      - name: Install pinned cosign v2.4.1 (checksum verified, fail closed)
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/cosign-bin"
+          mkdir -p "$bin_dir"
+          url="https://github.com/sigstore/cosign/releases/download/v${CONTAINER_COSIGN_VERSION}/cosign-linux-amd64"
+          curl -fsSL --retry 3 --proto '=https' -o "$bin_dir/cosign" "$url"
+          actual="$(sha256sum "$bin_dir/cosign" | awk '{print $1}')"
+          if [ "$actual" != "$CONTAINER_COSIGN_LINUX_AMD64_SHA256" ]; then
+            echo "::error title=cosign checksum mismatch::expected ${CONTAINER_COSIGN_LINUX_AMD64_SHA256}, got ${actual}" >&2
+            exit 1
+          fi
+          chmod 0755 "$bin_dir/cosign"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          version_out="$("$bin_dir/cosign" version 2>&1)"
+          printf '%s\n' "$version_out"
+          case "$version_out" in
+            *"v${CONTAINER_COSIGN_VERSION}"*) ;;
+            *)
+              echo "::error title=cosign version mismatch::expected v${CONTAINER_COSIGN_VERSION}" >&2
+              exit 1
+              ;;
+          esac
+      - name: Push per-arch images, sign + attest SBOM, verify, record digest/metadata
+        env:
+          ENABLE_CONTAINER_RELEASE: ${{ vars.ENABLE_CONTAINER_RELEASE }}
+          CONTAINER_REGISTRY_USERNAME: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.CONTAINER_REGISTRY_TOKEN }}
+          CONTAINER_COSIGN_PRIVATE_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 }}
+          CONTAINER_COSIGN_PUBLIC_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 }}
+          CONTAINER_COSIGN_PASSWORD: ${{ secrets.CONTAINER_COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error title=Container release failed::$*" >&2
+            exit 1
+          }
+          [ "${ENABLE_CONTAINER_RELEASE:-}" = "true" ] || fail "vars.ENABLE_CONTAINER_RELEASE is not true; refusing to push/sign."
+          [ -n "${CONTAINER_REGISTRY:-}" ] && [ -n "${CONTAINER_REPOSITORY:-}" ] || fail "registry variables are missing; refusing to push/sign."
+          [ -n "${CONTAINER_REGISTRY_USERNAME:-}" ] && [ -n "${CONTAINER_REGISTRY_TOKEN:-}" ] || fail "registry credentials are missing; refusing to push/sign."
+          case "${CONTAINER_SIGN_MODE:-}" in
+            keyless|key) ;;
+            *) fail "vars.CONTAINER_SIGN_MODE must be keyless or key." ;;
+          esac
+          cosign_bin="${RUNNER_TEMP}/cosign-bin/cosign"
+          test -x "$cosign_bin" || fail "pinned cosign binary not found at ${cosign_bin}."
+          cosign_version_out="$("$cosign_bin" version 2>&1 || true)"
+          case "$cosign_version_out" in
+            *"v${CONTAINER_COSIGN_VERSION}"*) ;;
+            *) fail "cosign version is not v${CONTAINER_COSIGN_VERSION}." ;;
+          esac
+          umask 077
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pgrust-container-release.XXXXXX")"
+          logged_in=0
+          cleanup() {
+            if [ "$logged_in" = "1" ]; then
+              docker logout "${CONTAINER_REGISTRY}" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          key_mode=0
+          if [ "${CONTAINER_SIGN_MODE}" = "key" ]; then
+            key_mode=1
+            [ -n "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 is missing."
+            [ -n "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 is missing."
+            printf '%s' "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64}" | base64 --decode > "${work}/cosign.key"
+            printf '%s' "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64}" | base64 --decode > "${work}/cosign.pub"
+            chmod 0600 "${work}/cosign.key" "${work}/cosign.pub"
+            [ -s "${work}/cosign.key" ] && [ -s "${work}/cosign.pub" ] || fail "decoded cosign key files are empty."
+            if [ -n "${CONTAINER_COSIGN_PASSWORD:-}" ]; then
+              export COSIGN_PASSWORD="${CONTAINER_COSIGN_PASSWORD}"
+            fi
+          else
+            [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || fail "keyless signing requires GitHub Actions id-token: write (OIDC request env is missing)."
+          fi
+          printf '%s' "${CONTAINER_REGISTRY_TOKEN}" | docker login "${CONTAINER_REGISTRY}" --username "${CONTAINER_REGISTRY_USERNAME}" --password-stdin >/dev/null
+          logged_in=1
+          image_repo="${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}"
+          # Immutable tags: refuse if either per-arch destination tag exists.
+          for arch in amd64 arm64; do
+            destination_ref="${image_repo}:${TAG}-${arch}"
+            if docker manifest inspect "$destination_ref" >/dev/null 2>&1; then
+              fail "destination tag already exists: ${destination_ref} (tags are never overwritten)."
+            fi
+          done
+          mkdir -p dist/container-release
+          report_entries="${work}/report-entries.jsonl"
+          : > "$report_entries"
+          for spec in "linux-x86_64:amd64" "linux-aarch64:arm64"; do
+            platform="${spec%%:*}"
+            arch="${spec##*:}"
+            oci="dist/container/pgrust-${VERSION}-${platform}-image.oci.tar"
+            meta="dist/container/pgrust-${VERSION}-${platform}-image-metadata.json"
+            sbom="dist/container/pgrust-${VERSION}-${platform}-container.cdx.json"
+            for artifact in "$oci" "$meta" "$sbom"; do
+              [ -s "$artifact" ] || fail "missing container artifact: ${artifact}"
+            done
+            python3 - "$meta" "$platform" "$arch" "$VERSION" "$COMMIT" "$CONTAINER_BASE_IMAGE" <<'PY' || fail "container image metadata validation failed for ${platform}"
+          import json, re, sys
+
+          meta_path, platform, arch, version, commit, expected_base = sys.argv[1:7]
+          with open(meta_path, encoding="utf-8") as handle:
+              meta = json.load(handle)
+          if meta.get("schema_version") != 1 or meta.get("mode") != "local-container-image-build":
+              raise SystemExit("unexpected metadata schema/mode")
+          if meta.get("local_only") is not True:
+              raise SystemExit("metadata is not marked local_only")
+          if meta.get("pushed") is not False or meta.get("signed") is not False or meta.get("attested") is not False:
+              raise SystemExit("fresh build metadata unexpectedly claims push/sign/attestation")
+          if meta.get("version") != version or meta.get("commit") != commit:
+              raise SystemExit("metadata version/commit mismatch")
+          if meta.get("platform") != f"linux/{arch}" or meta.get("architecture") != arch:
+              raise SystemExit("metadata platform/architecture mismatch")
+          if meta.get("base_image") != expected_base:
+              raise SystemExit("metadata base image mismatch")
+          if meta.get("runtime_non_root") is not True or meta.get("runtime_user") != "postgres":
+              raise SystemExit("image is not the expected non-root postgres runtime")
+          source = meta.get("source_artifact") or {}
+          buildx = meta.get("buildx_metadata") or {}
+          if not re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256", ""))):
+              raise SystemExit("invalid source_artifact sha256")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(buildx.get("manifest_digest", ""))):
+              raise SystemExit("invalid buildx manifest digest")
+          PY
+            destination_ref="${image_repo}:${TAG}-${arch}"
+            load_out="$(docker load -i "$oci" 2>&1)"
+            printf '%s\n' "$load_out"
+            local_tag="pgrust-local:${VERSION}-${arch}"
+            docker image inspect "$local_tag" >/dev/null
+            loaded_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_tag")"
+            if [ "$loaded_platform" != "linux/${arch}" ]; then
+              fail "loaded image platform ${loaded_platform} does not match expected linux/${arch}."
+            fi
+            docker tag "$local_tag" "$destination_ref"
+            push_out="$(docker push "$destination_ref" 2>&1)"
+            printf '%s\n' "$push_out"
+            digest="$(printf '%s\n' "$push_out" | grep -oE 'digest: sha256:[0-9a-f]{64}' | tail -n 1 | awk '{print $2}' || true)"
+            [ -n "$digest" ] || fail "docker push did not report a sha256 digest for ${destination_ref}."
+            digest_ref="${image_repo}@${digest}"
+            repo_digests="$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$destination_ref" 2>/dev/null || true)"
+            if ! grep -qE "@${digest}$" <<< "$repo_digests"; then
+              fail "pushed digest ${digest} not found in local RepoDigests for ${destination_ref}."
+            fi
+            sign_args=(
+              --image "$digest_ref"
+              --sbom "$sbom"
+              --mode "$CONTAINER_SIGN_MODE"
+              --expected-version "$CONTAINER_COSIGN_VERSION"
+              --cosign "$cosign_bin"
+              --annotation "org.pgrust.release=${TAG}"
+              --annotation "org.pgrust.commit=${COMMIT}"
+              --annotation "org.pgrust.platform=${platform}"
+            )
+            verify_args=(
+              --image "$digest_ref"
+              --sbom "$sbom"
+              --mode "$CONTAINER_SIGN_MODE"
+              --expected-version "$CONTAINER_COSIGN_VERSION"
+              --cosign "$cosign_bin"
+            )
+            if [ "$key_mode" = "1" ]; then
+              sign_args+=(--key "${work}/cosign.key")
+              verify_args+=(--key "${work}/cosign.pub")
+            else
+              identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}"
+              verify_args+=(--certificate-identity "$identity" --certificate-oidc-issuer "https://token.actions.githubusercontent.com")
+            fi
+            scripts/release/sign_container_image.sh "${sign_args[@]}" | tee "dist/container-release/sign-${platform}.log"
+            scripts/release/verify_container_image_signature.sh "${verify_args[@]}" | tee "dist/container-release/verify-${platform}.log"
+            cp "$sbom" "dist/container-release/"
+            cp "$meta" "dist/container-release/"
+            python3 - "$report_entries" "$platform" "$arch" "$destination_ref" "$digest" "$digest_ref" "$oci" "$sbom" "$meta" "$CONTAINER_SIGN_MODE" <<'PY' || fail "failed to record container release metadata for ${platform}"
+          import hashlib, json, os, sys
+
+          (
+              entries_path,
+              platform,
+              arch,
+              destination_ref,
+              digest,
+              digest_ref,
+              oci_path,
+              sbom_path,
+              meta_path,
+              sign_mode,
+          ) = sys.argv[1:11]
+
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          with open(meta_path, encoding="utf-8") as handle:
+              meta = json.load(handle)
+          entry = {
+              "platform": platform,
+              "architecture": arch,
+              "tag_ref": destination_ref,
+              "digest": digest,
+              "digest_ref": digest_ref,
+              "base_image": meta.get("base_image"),
+              "source_tarball_sha256": (meta.get("source_artifact") or {}).get("sha256"),
+              "image_build_manifest_digest": (meta.get("buildx_metadata") or {}).get("manifest_digest"),
+              "oci_archive": os.path.basename(oci_path),
+              "oci_archive_sha256": sha256_file(oci_path),
+              "oci_archive_bytes": os.path.getsize(oci_path),
+              "container_sbom": os.path.basename(sbom_path),
+              "container_sbom_sha256": sha256_file(sbom_path),
+              "container_sbom_bytes": os.path.getsize(sbom_path),
+              "image_metadata": os.path.basename(meta_path),
+              "image_metadata_sha256": sha256_file(meta_path),
+              "cosign_mode": sign_mode,
+              "signed": True,
+              "sbom_attested": True,
+              "verified": True,
+              "sign_log": f"sign-{platform}.log",
+              "verify_log": f"verify-{platform}.log",
+          }
+          with open(entries_path, "a", encoding="utf-8") as handle:
+              handle.write(json.dumps(entry, sort_keys=True) + "\n")
+          PY
+          done
+          python3 - "$report_entries" "dist/container-release/container-release-report.json" \
+            "$TAG" "$VERSION" "$COMMIT" "$CONTAINER_REGISTRY" "$CONTAINER_REPOSITORY" \
+            "$CONTAINER_SIGN_MODE" "$CONTAINER_BASE_IMAGE" \
+            "${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}" <<'PY' > dist/container-release/summary.md
+          import json, sys
+
+          (
+              entries_path,
+              report_path,
+              tag,
+              version,
+              commit,
+              registry,
+              repository,
+              sign_mode,
+              base_image,
+              run_url,
+          ) = sys.argv[1:11]
+          with open(entries_path, encoding="utf-8") as handle:
+              images = [json.loads(line) for line in handle if line.strip()]
+          report = {
+              "schema_version": 1,
+              "mode": "release-container-image",
+              "workflow": ".github/workflows/release.yml",
+              "run_url": run_url,
+              "tag": tag,
+              "version": version,
+              "commit": commit,
+              "registry": registry,
+              "repository": repository,
+              "sign_mode": sign_mode,
+              "base_image": base_image,
+              "per_arch_tags": True,
+              "multi_arch_index_created": False,
+              "latest_moved": False,
+              "images": images,
+          }
+          with open(report_path, "w", encoding="utf-8") as handle:
+              json.dump(report, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          print("### Container release pushed, signed, and verified (owner-enabled)")
+          print("")
+          print(f"- tag: `{tag}` (commit `{commit}`)")
+          print(f"- registry/repository: `{registry}/{repository}`")
+          print(f"- cosign mode: `{sign_mode}`; base image: `{base_image}`")
+          print("- per-arch tags only; no combined multi-arch index and `latest` was not moved.")
+          print("")
+          print("| platform | tag | immutable digest | container SBOM sha256 |")
+          print("| --- | --- | --- | --- |")
+          for image in images:
+              print(
+                  f"| {image['platform']} | `{image['tag_ref']}` | "
+                  f"`{image['digest_ref']}` | `{image['container_sbom_sha256']}` |"
+              )
+          PY
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat dist/container-release/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload container release report, SBOMs, metadata, and verification logs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-release-evidence
+          path: dist/container-release
+          if-no-files-found: error
+          retention-days: 14
+
   attest:
     name: assemble release assets + attest provenance
     runs-on: ubuntu-24.04
@@ -1282,16 +1841,12 @@ jobs:
           fi
           gh "${args[@]}" "${files[@]}"
 
-# TODO(release-eng): Docker image build/publish job (BLOCKING for image
-# releases; requires secrets.DOCKERHUB_USERNAME / secrets.DOCKERHUB_TOKEN and
-# multi-arch buildx/QEMU infrastructure). It must:
-#   - build root Dockerfile with PGRUST_CARGO_PROFILE=dist, PGRUST_BUILD_ID,
-#     PGRUST_SOURCE_URL, pinned POSTGRES_BASE digest and pinned RUST_IMAGE
-#     digest (currently a tag)
-#   - push malisper/pgrust:v<version> (multi-arch amd64+arm64) plus per-arch
-#     tags v<version>-amd64 / v<version>-arm64; never move `latest` for a
-#     prerelease
-#   - record and publish the resulting image digest(s) in release notes and
-#     MANIFEST.txt; attach a container SBOM/provenance attestation
-# This job is intentionally not enabled in the scaffold; see
-# docs/release/process.md "Docker image digest publishing".
+# Container release status (W213): the owner-gated container jobs above are
+# wired and offline-tested only. Hosted execution still requires the owner to
+# enable GitHub Actions, set the repository variables and registry/cosign
+# secrets listed in docs/release/container-signing.md, and approve a registry;
+# no hosted container build/push/sign/verify has run yet. A combined
+# multi-arch index and publishing digests into the draft release/MANIFEST.txt
+# remain follow-ups; per-arch tags and `container-release-evidence` are
+# recorded without moving `latest`. The root `Dockerfile` source-build path
+# still uses a tag-pinned `RUST_IMAGE` and is not part of this release path.

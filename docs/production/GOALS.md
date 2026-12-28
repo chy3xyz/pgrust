@@ -3613,3 +3613,32 @@ TLS client options.
   `docs/release/container-signing.md` and `docs/release/process.md`.
   `doc-paths`/`script-lint` (incl. actionlint + strict pin gate)/security
   ratchet pass; hosted Actions still disabled on the fork (owner action).
+
+### Item 6 follow-up W213 (2026-12-28)
+
+- **W213 owner-gated release container path + hosted action-pin check:**
+  wired `container-release-plan` (fail-closed gate on
+  `vars.ENABLE_CONTAINER_RELEASE == 'true'`, `CONTAINER_REGISTRY`,
+  `CONTAINER_REPOSITORY`, `CONTAINER_SIGN_MODE`, registry/cosign secrets and
+  tools; skips with notice when disabled), `container-build` (Linux x86_64
+  + aarch64 matrix packaging validated release tarballs into
+  digest-pinned-base reproducible OCI archives with
+  `build_container_image.sh` and syft 1.58.0 container SBOMs with
+  `generate_container_sbom.sh`), and `container-release` (immutable-tag
+  refusal, per-arch `v<version>-amd64`/`-arm64` push via `--password-stdin`,
+  digest resolution, pinned cosign 2.4.1 sign/attest/verify via
+  `sign_container_image.sh`/`verify_container_image_signature.sh`, keyless
+  OIDC or 0600 base64 key temp files, `container-release-evidence` report +
+  SBOMs/logs, never `latest`, no combined index) into `release.yml`.
+  Added offline `action-pins` job in `supply-chain.yml` running
+  `scripts/release/check_action_pins.sh --strict --check`; all 164 workflow
+  `uses:` refs remain full-SHA pinned. New
+  `scripts/release/test_release_container_workflow.py` (54 assertions)
+  invoked by `test_container_signing.sh` (29 cases, existing
+  `script-dry-runs` wiring; no `verify-all.sh` edit). Docs updated
+  (`container-signing.md`, `process.md`, `supply-chain.md`,
+  GOALS/README/verification-gaps); evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w213-release-container-signing/`.
+  **Hosted container push/sign/verify and hosted action-pins job not run**
+  (owner registry credentials/secrets/approval + GitHub Actions disabled on
+  fork); no hosted run or published image claim.

@@ -3467,3 +3467,31 @@ commit SHAs (with tag comments); `check_action_pins.sh --strict --check` is
 enforced in `verify-all.sh --lane script-lint` and `supply-chain.yml` comment
 references the check. Dependabot config added previously updates pins weekly.
 Hosted Actions dispatch remains blocked (HTTP 422, owner action).
+
+## W213 update (2026-12-28): owner-gated release container path + hosted action-pin check
+
+`release.yml` now wires `container-release-plan` (owner gate
+`vars.ENABLE_CONTAINER_RELEASE == 'true'` + `CONTAINER_REGISTRY`/
+`CONTAINER_REPOSITORY`/`CONTAINER_SIGN_MODE` + registry/cosign secrets/tools;
+disabled skips with notice, enabled misconfiguration fails closed),
+`container-build` (Linux x86_64/aarch64 matrix: validated release tarballs ->
+digest-pinned-base reproducible OCI archive + pinned syft 1.58.0 container
+SBOM -> `container-image-<platform>` artifacts; no secrets/push/sign) and
+`container-release` (immutable-tag refusal, `v<version>-amd64`/`-arm64`
+push via `--password-stdin`, digest resolution/cross-check, pinned cosign
+2.4.1 sign/attest/verify with keyless OIDC or 0600 base64 key temp files,
+`container-release-evidence` report + SBOMs/metadata/logs; never `latest`,
+no combined multi-arch index). `supply-chain.yml` adds offline `action-pins`
+running `check_action_pins.sh --strict --check`; all 164 workflow `uses:`
+refs remain full-SHA pinned. Offline `test_release_container_workflow.py`
+(54 assertions) is invoked by `test_container_signing.sh` (29 cases, existing
+`script-dry-runs` lane; no `verify-all.sh` edit). Local validation: YAML
+parse/actionlint, test_container_signing/workflow test, shellcheck/bash -n/
+py_compile, `doc-paths`, `script-lint`, `security-ratchet`; evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w213-release-container-signing/`.
+**Remaining gaps/blockers:** no hosted container build/push/signature/
+attestation or hosted `supply-chain.yml` action-pins run exists; owner must
+approve registry, configure protected `release` env vars/secrets, and enable
+GitHub Actions (currently disabled, HTTP 422); container digest/SBOM is not
+auto-attached to the draft release/MANIFEST, no combined multi-arch index,
+and AGPL/source-offer + base-image policy reviews remain open.
