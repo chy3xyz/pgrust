@@ -3312,3 +3312,34 @@ TLS client options.
   Remaining: single-host small-scale experimental evidence
   (`production_supported=false`); multi-node/fencing/scale, x86_64/hosted
   CI and recovery-in-progress online checks remain open.
+
+### Item 6 follow-up W201 (2026-12-28)
+
+- **W201 pg_waldump live cross-verification:** new
+  `scripts/ops/pgwaldump_crossverify_drill.sh` (live evidence generator in
+  disposable `postgres:18 --network none` with W168 pgrust arm64 artifact),
+  `scripts/ops/pgwaldump_crossverify.py` (structural comparator + JSON
+  report) and offline `scripts/ops/test_pgwaldump_crossverify.sh`
+  (**22 PASS**, wired into `verify-all.sh --lane script-dry-runs`).
+  Candidate `pg_waldump` sha256 `72d9b064...b1fd53`. Live results:
+  - native official PG18.7 workload (heap/index hash/brin/gin/gist/spgist,
+    vacuum/full, DDL, savepoints, 2PC, logical messages, tablespace,
+    reindex): **15/15 probes byte-identical** across official PG18.7,
+    candidate and bundled W168 `pg_waldump`; **28,333 records**, 0 diffs.
+  - pgrust pgrcolumnar workload (`pgrc_flush`/`pgrc_compact`/WALGEN/
+    archive parts): **15/15 probes PASS**, **26,926 records**; candidate
+    vs bundled byte-exact; official structural match normalized only for
+    declared pgrust extensions: **21** diffs (pgrc rmid 150 18 = DIR_CREATE
+    1, ROWID_RESERVE 2, ROWID_EXTENTS 2, PUBLISH 3, FILE_REF 4, ROW_UPDATE
+    6; Storage TABLE_DIR_GEN 3); official unknowns 21 matched / 0
+    unexpected; `-D`/`--pgdata`/`--path`/`--stats-only` equivalence PASS.
+  - fresh-cluster clean zero tail for both native and pgrust: unbounded
+    official rc=1 `invalid record length ... got 0`, candidate/bundled
+    rc=0 empty stderr and byte-identical stdout; bounded `--limit=1` all
+    identical (1 record).
+  Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w201-pgwaldump-crossverify/final/`
+  (`report.json`, `run.env`, `native/`, `pgrust/`). Limits: dump-level only
+  (not WAL replay/recovery); official does not semantically decode pgrc/
+  Storage extension payloads; not every RMGR/option; other PG minor
+  versions, scale, x86_64/hosted remained open.
