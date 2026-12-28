@@ -416,6 +416,33 @@ passphrase-only AES-CBC/PBKDF2 without AEAD/KMS/HSM/key rotation, local
 0444/append-only offsite is not cloud WORM/remote transport, and
 x86_64/hosted CI/scale/cadence wiring remain open.
 
+W222 adds the automated encrypted PITR cadence wrapper
+`scripts/ops/pitr_encrypted_cadence.sh` (integrating W210
+`wal_archive_crypt.sh` + W214 `basebackup_crypt.sh`, with W219 `.pgrc`
+verify-only compatibility) plus offline `scripts/ops/test_pitr_encrypted_cadence.sh`
+and hardened `deploy/backup/pgrust-pitr-encrypted-verify.service` and `deploy/backup/pgrust-pitr-encrypted-verify.timer` +
+`PITR_ENCRYPTED_*` env knobs (details in
+[backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.3):
+`--check`/`--dry-run`, `--verify-only`, manifest age/RPO thresholds, separate
+basebackup/WAL local immutable-style offsite dirs, encrypted basebackup restore
+via `basebackup_crypt.sh restore` with `restore_command` calling
+`wal_archive_crypt.sh fetch`, marker/row/checksum/SQL/timeline assertions,
+wall-clock RTO, cleanup, atomic mode-0600 JSON/Markdown reports, and
+append-only JSONL history (`pgrust-encrypted-pitr-cadence-report-v1` /
+`-history-v1`). **209/209** offline cases pass; a disposable
+`postgres:18 --network none` non-root arm64 live run validated verify-only and
+full T1/T2 encrypted PITR (24.66 MB encrypted basebackup + 0444 immutable
+offsites, 5 encrypted WAL entries, marker inclusion/exclusion, timeline 2,
+RTO 2s each, 10 fail-closed negatives, secret sweep,
+`systemd-analyze verify` PASS; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w222-encrypted-pitr-cadence/`).
+Limits: native PostgreSQL 18 encrypted path only (pgrust-source encrypted PITR
+cadence remains gated/experimental; existing `pitr_drill.sh`/`pitr_cadence.sh`
+unchanged), passphrase-only AES-256-CBC/PBKDF2 without AEAD/KMS/HSM/automatic
+key rotation, separate local 0444/append-only offsites are not cloud WORM or
+remote transport, reports/history local only, and the timer was statically
+verified but not installed/fired on a host.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,

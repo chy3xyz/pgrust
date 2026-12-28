@@ -1,0 +1,21 @@
+# /etc/systemd/system/pgrust-pitr-encrypted-verify.timer
+#
+# Daily encrypted PITR/WAL-archive cadence verification + recorded encrypted
+# PITR drill (04:10 local time by default, after the logical backup and native
+# PITR cadence timers). Persistent=true runs a missed drill once after
+# boot/maintenance. Operators may relax to weekly or add a second --verify-only
+# unit; this timer performs the full encrypted disposable restore and records
+# RTO/RPO in pitr-encrypted-cadence-history.jsonl.
+[Unit]
+Description=Daily pgrust encrypted PITR/WAL-archive cadence verification and recorded encrypted PITR drill
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+RandomizedDelaySec=10m
+AccuracySec=1m
+Persistent=true
+Unit=pgrust-pitr-encrypted-verify.service
+
+[Install]
+WantedBy=timers.target
