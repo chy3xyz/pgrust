@@ -56,10 +56,15 @@ pub fn admit_ams(pstmt: &PlannedStmt<'_>) -> types_error::PgResult<()> {
                 .filter(|&i| i < pstmt.rtable.len())
                 .and_then(|i| pstmt.rtable.nth(i).as_range_tbl_entry());
             if let Some(rte) = rte {
+                let conflict = match mt.onConflictAction {
+                    1 => types_nodes::primnodes::OnConflictAction::ONCONFLICT_NOTHING,
+                    2 => types_nodes::primnodes::OnConflictAction::ONCONFLICT_UPDATE,
+                    _ => types_nodes::primnodes::OnConflictAction::ONCONFLICT_NONE,
+                };
                 gravity_hosts::ops::modifytable::write::admit_target(
                     rte.relid,
                     mt.operation,
-                    mt.onConflictAction != 0,
+                    conflict,
                 )?;
             }
         }

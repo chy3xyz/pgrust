@@ -19,13 +19,10 @@ use crate::stageb::{self, Locking, Probe};
 
 pub use crate::fetch::fetch_row_version as fetch;
 
-pub fn admit(op: CmdType, on_conflict: bool) -> PgResult<()> {
+pub fn admit(op: CmdType, on_conflict: types_nodes::primnodes::OnConflictAction) -> PgResult<()> {
     match op {
         CmdType::CMD_INSERT => crate::route::admit_insert(on_conflict),
-        CmdType::CMD_UPDATE | CmdType::CMD_DELETE => Ok(()),
-        CmdType::CMD_MERGE => Err(pgrc_am::dml::trickle_unsupported(
-            pgrc_am::dml::TrickleOp::Merge,
-        )),
+        CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE => Ok(()),
         _ => Err(pgrc_am::unsupported("this DML operation")),
     }
 }
@@ -197,13 +194,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_and_on_conflict_refuse_typed_update_and_delete_are_admitted() {
+    fn dml_and_on_conflict_do_nothing_admitted_do_update_refuses() {
+        use types_nodes::primnodes::OnConflictAction as O;
         for (op, on_conflict, ok) in [
-            (CmdType::CMD_INSERT, false, true),
-            (CmdType::CMD_UPDATE, false, true),
-            (CmdType::CMD_DELETE, false, true),
-            (CmdType::CMD_INSERT, true, false),
-            (CmdType::CMD_MERGE, false, false),
+            (CmdType::CMD_INSERT, O::ONCONFLICT_NONE, true),
+            (CmdType::CMD_INSERT, O::ONCONFLICT_NOTHING, true),
+            (CmdType::CMD_INSERT, O::ONCONFLICT_UPDATE, false),
+            (CmdType::CMD_UPDATE, O::ONCONFLICT_NONE, true),
+            (CmdType::CMD_DELETE, O::ONCONFLICT_NONE, true),
+            (CmdType::CMD_MERGE, O::ONCONFLICT_NONE, true),
         ] {
             match admit(op, on_conflict) {
                 Ok(()) => assert!(ok, "{op:?} refused"),
@@ -218,7 +217,9 @@ mod tests {
 
     #[test]
     fn row_triggers_never_refuse() {
-        assert!(admit(CmdType::CMD_UPDATE, false).is_ok());
-        assert!(admit(CmdType::CMD_DELETE, false).is_ok());
+        use types_nodes::primnodes::OnConflictAction as O;
+        assert!(admit(CmdType::CMD_UPDATE, O::ONCONFLICT_NONE).is_ok());
+        assert!(admit(CmdType::CMD_DELETE, O::ONCONFLICT_NONE).is_ok());
+        assert!(admit(CmdType::CMD_MERGE, O::ONCONFLICT_NONE).is_ok());
     }
 }

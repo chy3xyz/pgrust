@@ -77,7 +77,10 @@ pub(crate) fn admit(
             Member::TargetView => crate::ops::modifytable::merge::view::admit(node, w),
             Member::Route | Member::Targets | Member::CrossPartition => {} // D1082: merge/route.rs `admit` (below)
             Member::CheckView | Member::CheckRls => RowOpRoad::Checks.require(&node),
-            Member::TargetForeign | Member::TargetOtherAm | Member::TargetAm | Member::DirectForeign => crate::refuse!(node, Reason::UnsupportedAm { relid: w.plan.target_rel }),
+            // PGRCSERVE G2: a writable AM target (pgrcolumnar) is written through its table AM, as UPDATE / DELETE /
+            // INSERT serve it; a foreign or other AM stays refused.
+            Member::TargetAm => {}
+            Member::TargetForeign | Member::TargetOtherAm | Member::DirectForeign => crate::refuse!(node, Reason::UnsupportedAm { relid: w.plan.target_rel }),
             Member::ConflictNothing | Member::ConflictUpdate => crate::refuse!(node, Reason::Bug { payload: "a MERGE carrying an ON CONFLICT member" }),
             // PG 18 never plans a locking mark on a MERGE (planner.c:2238)
             Member::LockingWriteMark | Member::MultiLock => crate::refuse!(node, Reason::Bug { payload: "a MERGE carrying a locking row mark" }),
@@ -96,7 +99,13 @@ pub(crate) fn admit(
         .any(|a| a.kind == MergeMatchKind::MERGE_WHEN_NOT_MATCHED_BY_SOURCE && a.cmd.is_some());
     let relid = w.plan.target_rel;
     let view = w.members.has(Member::TargetView);
-    if !view && w.route.is_none() && gx.facts.rel(relid).is_some_and(|r| r.am != Am::Heap) {
+    if !view
+        && w.route.is_none()
+        && gx
+            .facts
+            .rel(relid)
+            .is_some_and(|r| r.am != Am::Heap && !r.rows)
+    {
         crate::refuse!(node, Reason::UnsupportedAm { relid });
     }
     if !view

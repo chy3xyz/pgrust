@@ -503,6 +503,46 @@ fn pgrc_tuple_update_delete_reach_the_front_at_the_dispatch() {
 }
 
 #[test]
+fn pgrc_modify_admit_serves_dml_and_do_nothing_conflict_only() {
+    use types_nodes::primnodes::OnConflictAction as O;
+    use types_nodes::CmdType;
+    const PGRC_TEST_AM_OID: Oid = 77106;
+    register_pgrcolumnar_table_am(PGRC_TEST_AM_OID);
+    let ctx = MemoryContext::new("pgrc-modify-admit");
+    let rel = make(ctx.mcx(), 9, RELKIND_RELATION, PGRC_TEST_AM_OID);
+    for op in [
+        CmdType::CMD_INSERT,
+        CmdType::CMD_UPDATE,
+        CmdType::CMD_DELETE,
+        CmdType::CMD_MERGE,
+    ] {
+        assert!(
+            table_modify_admit(&rel, op, O::ONCONFLICT_NONE).is_ok(),
+            "{op:?}"
+        );
+    }
+    assert!(table_modify_admit(&rel, CmdType::CMD_INSERT, O::ONCONFLICT_NOTHING).is_ok());
+    let e = table_modify_admit(&rel, CmdType::CMD_INSERT, O::ONCONFLICT_UPDATE).unwrap_err();
+    assert_eq!(e.sqlstate(), types_error::ERRCODE_FEATURE_NOT_SUPPORTED);
+    assert_eq!(
+        e.message(),
+        "pgrcolumnar does not support INSERT ... ON CONFLICT DO UPDATE"
+    );
+}
+
+#[test]
+fn pgrc_speculative_completion_is_a_noop_on_success_only() {
+    const PGRC_TEST_AM_OID: Oid = 77107;
+    register_pgrcolumnar_table_am(PGRC_TEST_AM_OID);
+    let ctx = MemoryContext::new("pgrc-spec-complete");
+    let rel = make(ctx.mcx(), 10, RELKIND_RELATION, PGRC_TEST_AM_OID);
+    let mut slot = table_slot_create(ctx.mcx(), &rel).expect("virtual slot");
+    assert!(table_tuple_complete_speculative(ctx.mcx(), &rel, &mut slot, 1, true).is_ok());
+    let e = table_tuple_complete_speculative(ctx.mcx(), &rel, &mut slot, 1, false).unwrap_err();
+    assert_eq!(e.sqlstate(), types_error::ERRCODE_INTERNAL_ERROR);
+}
+
+#[test]
 fn pgrc_index_callbacks_raise_a_typed_error_not_a_panic() {
     // IX1 L0: a pgrcolumnar index fetch state begins (the fetch path by row ID), reads no pages (no prefetch, no
     // same-block batches) and never answers all-visible. IX1 L4: table_beginscan_bm attaches a bitmap source; a pgrc

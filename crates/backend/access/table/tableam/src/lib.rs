@@ -3333,7 +3333,14 @@ pub fn table_tuple_insert_speculative<'mcx>(
         TableAm::Heap => {
             heap::tuple_insert_speculative(mcx, rel, slot, cid, options, bistate, spec_token)
         }
-        TableAm::Pgrcolumnar => Err(::pgrc_am::unsupported("INSERT ... ON CONFLICT")),
+        // A pgrcolumnar table cannot have a unique or exclusion index (DefineIndex refuses them), so no arbiter can
+        // observe a speculative token or conflict: the speculative insertion is the ordinary row insert. A non-unique
+        // index still sends ON CONFLICT DO NOTHING through ExecInsert's speculative branch (ri_NumIndices > 0), which
+        // reaches here; ExecInsertIndexTuples then inserts the non-unique entries and never reports a conflict.
+        TableAm::Pgrcolumnar => {
+            let _ = spec_token;
+            cb2::insert(mcx, rel, slot, cid, options, bistate.is_some())
+        }
     }
 }
 
@@ -3346,7 +3353,22 @@ pub fn table_tuple_complete_speculative<'mcx>(
 ) -> PgResult<()> {
     match am(rel) {
         TableAm::Heap => heap::tuple_complete_speculative(mcx, rel, slot, spec_token, succeeded),
-        TableAm::Pgrcolumnar => Err(::pgrc_am::unsupported("INSERT ... ON CONFLICT")),
+        // Nothing was marked speculative above; success is a no-op. A reported conflict is impossible without a unique
+        // or exclusion index, so fail loud rather than silently leaving a row a caller believes was aborted.
+        TableAm::Pgrcolumnar => {
+            let _ = (mcx, rel, slot, spec_token);
+            if succeeded {
+                Ok(())
+            } else {
+                Err(Box::new(
+                    PgError::error(
+                        "pgrcolumnar: speculative insertion conflict without a unique index"
+                            .to_string(),
+                    )
+                    .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR),
+                ))
+            }
+        }
     }
 }
 

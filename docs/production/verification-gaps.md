@@ -3598,3 +3598,60 @@ and AGPL/source-offer + base-image policy reviews remain open.
   Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/
   w211-upgrade-completeness/`; details `docs/production/upgrade-live-results.md`
   W211.
+
+## W215 update (2026-12-28): pgrcolumnar MERGE and ON CONFLICT DO NOTHING
+
+- **Code:** removed the typed `pgrcolumnar does not support MERGE` refusal
+  (`pgrc_am::dml::TrickleOp::Merge`/`trickle_unsupported` deleted; stale
+  `pgrc_am` lib/dml module docs updated) and admitted `CMD_MERGE` in
+  `pgrc_front::dml::admit`. Gravity MERGE admission now accepts `Member::TargetAm`
+  on the rows road (`r.am != Heap && !r.rows` still refuses other AMs),
+  `merge/lower.rs` handles target `tableoid` for `TargetKind::Am`, and the
+  write host accepts `Cmd::Merge` for a writable non-heap AM and arms refetch
+  cache for `Cmd::Merge`. `INSERT ... ON CONFLICT DO NOTHING` is admitted via
+  `OnConflictAction` threaded through `table_modify_admit`/`admit_target`
+  (typed `0A000` fallback remains for `ON CONFLICT DO UPDATE`; PG natural
+  42601/42P10/42704 errors apply for invalid/missing targets); the pgrcolumnar
+  speculative tableam arms are safe no-op wrappers (no unique/exclusion index
+  can exist, normal insert + success no-op; unreachable conflict -> `XX000`).
+- **Rust tests:** `pgrc_front` dml/route admit tests updated
+  (`dml_and_on_conflict_do_nothing_admitted_do_update_refuses`,
+  `on_conflict_do_nothing_admitted_do_update_refuses_and_typed_triggers_need_positions`),
+  `tableam` tests
+  (`pgrc_modify_admit_serves_dml_and_do_nothing_conflict_only`,
+  `pgrc_speculative_completion_is_a_noop_on_success_only`), stale `pgrc_am`
+  trickle refusal pin removed. Host run:
+  `cargo check` on touched crates PASS; `cargo test --lib` pgrc_front 96 pass,
+  pgrc_am 222 pass/6 ignored, tableam 16 pass, gravity_hosts 141 pass/1
+  ignored, gravity_lowerv4 641 pass, gravity_exec `ops::modifytable` 4 pass;
+  `clippy --no-deps ... -D warnings` PASS; `copy_cmd --lib` 83 pass + 2
+  pre-existing Parquet-fixture failures (`cases run: 0`, unrelated);
+  `security-ratchet`, `cargo xtask check workspace-deps --enforce`,
+  rustfmt/git diff check clean.
+- **Build + live SQL differential:** fresh Linux arm64 `dist` binary built in
+  existing `w168-arm64-builder:rust1.96` (isolated external cargo home/target,
+  no host cargo write; build log kept; caches deleted after evidence) —
+  `postgres` SHA-256
+  `4e7f63b9eb574d847d8aa84c5954b37946d8e9e59ebd892f6baa4b7ede7771d1`
+  (`initdb` `d7344798...`, `psql` `4472267d...`, share manifest
+  `a496a972...`). Disposable `postgres:18 --network none --user postgres`
+  runs on official PG18.7 heap, pgrust heap and pgrust pgrcolumnar twins:
+  **`RESULT: MATCH`** for official heap vs pgrust pgrcolumnar (and
+  official heap vs pgrust heap) over empty/plain-target MERGE matched
+  UPDATE/DELETE/DO NOTHING, multiple WHEN, NOT MATCHED INSERT/DO NOTHING,
+  source SELECT, duplicate NOT MATCHED rows and matched 21000 error, direct
+  MERGE RETURNING (`merge_action()`, OLD/new rows) and `tableoid::regclass`,
+  transaction commit/rollback/savepoint, and `pgrc_flush` / `pgrc_compact`
+  (`concat`) / `VACUUM` / `CHECKPOINT` visibility; and ON CONFLICT DO NOTHING
+  bare single/multi/SELECT/RETURNING on fresh and populated targets, no-unique
+  duplicate insert, expected target/constraint/DO UPDATE errors, rollback,
+  non-unique-index speculative path (INSERT + index-scan read) and
+  maintenance visibility. Server logs had no PANIC/assert/crash. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w215-columnar-dml/`
+  (`README.md`, `env/`, `logs/linux-build.log`, `sql/`, `runs/`, `art/`).
+- **Remaining:** `ON CONFLICT DO UPDATE`/real arbiters need unique/exclusion
+  indexes (still refused at DDL); MERGE only validated/admitted for single
+  plain pgrcolumnar targets (routed/partitioned/inheritance, triggers, and
+  indexed target update shapes keep existing refusals); concurrent
+  MVCC/EPQ/locking isolation not live-tested (overlay runner absent); local
+  arm64 Docker only, no x86_64/hosted CI.
