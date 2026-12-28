@@ -16,20 +16,6 @@ fn refusal_identity_is_pinned() {
 }
 
 #[test]
-fn trickle_refusal_identity_is_pinned() {
-    // The restored M3-H ModifyTable gate's error identity (the M5e scout's
-    // F-1; wording frozen to the v3 gate @ dc3c67c56214 so error-parity
-    // suites see ONE message shape across the lanes): 0A000 always.
-    use crate::dml::{trickle_unsupported, TrickleOp};
-    {
-        let (op, msg) = (TrickleOp::Merge, "pgrcolumnar does not support MERGE");
-        let e = trickle_unsupported(op);
-        assert_eq!(e.sqlstate(), types_error::ERRCODE_FEATURE_NOT_SUPPORTED);
-        assert_eq!(e.message(), msg);
-    }
-}
-
-#[test]
 fn write_error_sqlstates_are_class_honest() {
     use pgrc_write::WriteError as W;
     assert_eq!(

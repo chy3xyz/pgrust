@@ -344,10 +344,15 @@ fn merge_of<'g>(px: &mut Px<'g, '_>, k: usize) -> MergeEnd<'g> {
     // inherited target) a MATCHED or NOT MATCHED BY SOURCE row's target is the leaf its junk tableoid names, so the action
     // reads that column of the child's row (`INNER_VAR`, where the actions read the source): PostgreSQL's
     // ri_oldTupleSlot is fetched from that leaf and carries its OID
-    let heap = w
-        .targets
-        .iter()
-        .all(|t| t.kind == gravity_decompose::ops::shared::modifytable::TargetKind::Heap);
+    // A writable non-heap table AM (pgrcolumnar) has one result relation too, so its tableoid is the plan-time
+    // constant exactly like a heap target's.
+    let heap = w.targets.iter().all(|t| {
+        matches!(
+            t.kind,
+            gravity_decompose::ops::shared::modifytable::TargetKind::Heap
+                | gravity_decompose::ops::shared::modifytable::TargetKind::Am
+        )
+    });
     // a partitioned root holds no row of its own: its leaves' rows carry the junk tableoid
     let one = match w.targets {
         [t] if gx.facts.rel(t.relid).is_some_and(|f| f.relkind != b'p') => Some(t.relid),

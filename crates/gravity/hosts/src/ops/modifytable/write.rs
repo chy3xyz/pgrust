@@ -213,7 +213,11 @@ fn heap_rel(heap: &Relation<'_>) -> bool {
     tableam_vocab::TableAm::of(heap) == Some(tableam_vocab::TableAm::Heap)
 }
 
-pub fn admit_target(relid: Oid, op: CmdType, on_conflict: bool) -> PgResult<()> {
+pub fn admit_target(
+    relid: Oid,
+    op: CmdType,
+    on_conflict: types_nodes::primnodes::OnConflictAction,
+) -> PgResult<()> {
     let scratch = NodeScratch::new("GravityAmAdmit");
     let rel = table::table_open(scratch.mcx(), relid, NoLock)?;
     let r = if rel.rd_rel.relkind == RELKIND_RELATION {
@@ -223,6 +227,15 @@ pub fn admit_target(relid: Oid, op: CmdType, on_conflict: bool) -> PgResult<()> 
     };
     rel.close(NoLock)?;
     r
+}
+
+fn on_conflict_action(conflict: Conflict) -> types_nodes::primnodes::OnConflictAction {
+    use types_nodes::primnodes::OnConflictAction as O;
+    match conflict {
+        Conflict::None => O::ONCONFLICT_NONE,
+        Conflict::Nothing => O::ONCONFLICT_NOTHING,
+        Conflict::Update => O::ONCONFLICT_UPDATE,
+    }
 }
 
 const fn cmd_type(cmd: Cmd) -> Option<CmdType> {
@@ -582,7 +595,7 @@ impl WriteHost {
             cmd_type(self.recipe.cmd).filter(|_| heap.rd_rel.relkind == RELKIND_RELATION)
         {
             if let Err(e) =
-                tableam::table_modify_admit(&heap, op, self.recipe.conflict != Conflict::None)
+                tableam::table_modify_admit(&heap, op, on_conflict_action(self.recipe.conflict))
             {
                 heap.close(NoLock)?;
                 return Err(e);
@@ -612,8 +625,10 @@ impl WriteHost {
                 return Err(e);
             }
         } else if !(writable_target(&heap)
-            || (matches!(self.recipe.cmd, Cmd::Insert | Cmd::Update | Cmd::Delete)
-                && writable_am(&heap))
+            || (matches!(
+                self.recipe.cmd,
+                Cmd::Insert | Cmd::Update | Cmd::Delete | Cmd::Merge
+            ) && writable_am(&heap))
             || (self.routed && heap.rd_rel.relkind == RELKIND_RELATION)
             || self.pruned_root(&heap))
         {
@@ -715,7 +730,7 @@ impl WriteHost {
         }
         self.cid = cid;
         self.crosscheck = crosscheck_now();
-        if matches!(self.recipe.cmd, Cmd::Update | Cmd::Delete)
+        if matches!(self.recipe.cmd, Cmd::Update | Cmd::Delete | Cmd::Merge)
             && heap.rd_rel.relkind == RELKIND_RELATION
             && !heap_rel(&heap)
         {

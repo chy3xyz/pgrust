@@ -124,7 +124,7 @@ As in [`SECURITY.md`](../../SECURITY.md) "Out of scope":
 - Documented beta limitations and feature gaps (no C extension ABI, no native
   `pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/
   `pg_ctl`/`pg_rewind`/`pg_checksums`, UTF8-only server encoding, no built-in
-  encryption at rest, columnar `ON CONFLICT`/`MERGE` unsupported, etc.).
+  encryption at rest, columnar `ON CONFLICT DO UPDATE`/arbiter forms unsupported (W215 admits `MERGE` and `ON CONFLICT DO NOTHING` on plain columnar targets), etc.).
 - Attacks requiring an already-compromised superuser/OS account, social
   engineering, physical access, and volumetric L3/L4 DDoS.
 - Scanner output without reproducible impact. The read-only

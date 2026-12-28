@@ -21,7 +21,11 @@ pub fn table_scan_road(mcx: Mcx<'_>, relid: Oid) -> PgResult<ScanRoad> {
 
 /// Once before its first row: an AM that does not take the statement raises its own typed error here, as the
 /// statement would at its first row.
-pub fn table_modify_admit(rel: &Relation<'_>, op: CmdType, on_conflict: bool) -> PgResult<()> {
+pub fn table_modify_admit(
+    rel: &Relation<'_>,
+    op: CmdType,
+    on_conflict: ::types_nodes::primnodes::OnConflictAction,
+) -> PgResult<()> {
     match TableAm::of(rel) {
         Some(TableAm::Pgrcolumnar) => ::pgrc_front::dml::admit(op, on_conflict),
         Some(TableAm::Heap) | None => Ok(()),
@@ -145,15 +149,17 @@ mod tests {
         let mcx = ctx.mcx();
         let heap = crate::tests::make(mcx, 1, RELKIND_RELATION, HEAP_TABLE_AM_OID);
 
+        use ::types_nodes::primnodes::OnConflictAction as O;
         for op in [
             CmdType::CMD_INSERT,
             CmdType::CMD_UPDATE,
             CmdType::CMD_DELETE,
             CmdType::CMD_MERGE,
         ] {
-            assert!(table_modify_admit(&heap, op, false).is_ok());
+            assert!(table_modify_admit(&heap, op, O::ONCONFLICT_NONE).is_ok());
         }
-        assert!(table_modify_admit(&heap, CmdType::CMD_INSERT, true).is_ok());
+        assert!(table_modify_admit(&heap, CmdType::CMD_INSERT, O::ONCONFLICT_NOTHING).is_ok());
+        assert!(table_modify_admit(&heap, CmdType::CMD_INSERT, O::ONCONFLICT_UPDATE).is_ok());
 
         let mut placed = 0;
         let mut count = |_: &mut SlotData<'_>| -> PgResult<()> {

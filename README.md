@@ -583,8 +583,9 @@ compile.
   PostgreSQL MVCC snapshots, and writes are transactional: they roll back
   with the transaction. Small inserts land in a row-store front that is
   folded into columnar parts in the background, and UPDATE and DELETE mark
-  rows in delete vectors instead of rewriting parts (ON CONFLICT and MERGE
-  are not supported on columnar tables yet). Columnar tables take
+  rows in delete vectors instead of rewriting parts (MERGE and ON CONFLICT
+  DO NOTHING are supported on columnar tables; ON CONFLICT DO UPDATE needs
+  a unique arbiter index, which columnar tables do not have yet). Columnar tables take
   non-unique B-tree, hash, GiST, SP-GiST and GIN indexes, are written to
   WAL, so they survive crashes and replicate to standbys, and support row
   locks and a `sorted_by` table option.

@@ -49,11 +49,12 @@ tests are storage-layer composition tests over `pgrc_write` / `pgrc_format` /
    - DROP COLUMN back to the one-column schema: header fingerprint, part
      fingerprints and `EXT_SCHEMAS` run update correctly.
 
-ON CONFLICT / MERGE refusal behavior is already unit-tested in
-`pgrc_front::dml`, `pgrc_front::route`, `pgrc_am::dml`/`pgrc_am::tests`, and is
-exercised by the tableam/Gravity admission gate; it was not duplicated here
-because `pgrc_qa` does not depend on `pgrc_front`/`pgrc_am` (adding that
-dependency is outside this workstream's file scope).
+DML admission behavior (UPDATE / DELETE / MERGE and ON CONFLICT DO NOTHING
+admitted; ON CONFLICT DO UPDATE refused typed) is unit-tested in
+`pgrc_front::dml`, `pgrc_front::route`, `tableam::tests`, and is exercised by
+the tableam/Gravity admission gate; it was not duplicated here because
+`pgrc_qa` does not depend on `pgrc_front`/`pgrc_am` (adding that dependency is
+outside this workstream's file scope).
 
 ## Exact commands
 
@@ -114,14 +115,14 @@ cargo xtask check test-registry
 ### Closest existing unit/integration tests for related surfaces
 
 ```bash
-# DML admission (ON CONFLICT / MERGE refusal), Stage B tombstones, compile
+# DML admission (UPDATE/DELETE/MERGE and ON CONFLICT DO NOTHING admitted; DO UPDATE refused), Stage B tombstones, compile
 cargo test -p pgrc_front --lib dml::tests --locked
 cargo test -p pgrc_front --lib route::tests --locked
 cargo test -p pgrc_front --lib stageb::tests --locked
 cargo test -p pgrc_front --lib compile::tests --locked
 
 # Refusal identity, visibility law, FASTADD, WALGEN
-cargo test -p pgrc_am --lib trickle_refusal_identity_is_pinned --locked
+cargo test -p pgrc_am --lib refusal_identity_is_pinned --locked
 cargo test -p pgrc_am --lib visibility_law_is_the_old_am_truth_table --locked
 cargo test -p pgrc_am --lib fastadd::tests --locked
 cargo test -p pgrc_am --lib walgen::tests --locked

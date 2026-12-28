@@ -345,10 +345,17 @@ fn heap_insert_slot<'mcx>(
     Ok(t.t_self)
 }
 
-pub fn admit_insert(on_conflict: bool) -> PgResult<()> {
+pub fn admit_insert(on_conflict: types_nodes::primnodes::OnConflictAction) -> PgResult<()> {
+    use types_nodes::primnodes::OnConflictAction;
     match on_conflict {
-        true => Err(pgrc_am::unsupported("INSERT ... ON CONFLICT")),
-        false => Ok(()),
+        // No unique/exclusion index can be created on a pgrcolumnar table, so ON CONFLICT DO NOTHING has no arbiter
+        // to conflict with and runs as a plain insert (Gravity's ExecInsert arm skips speculative insertion when the
+        // relation has no indexes; a non-unique index's speculative arm is the tableam's no-op wrapper).
+        OnConflictAction::ONCONFLICT_NONE | OnConflictAction::ONCONFLICT_NOTHING => Ok(()),
+        // DO UPDATE needs a real arbiter index and conflict row, which pgrcolumnar cannot provide.
+        OnConflictAction::ONCONFLICT_UPDATE => {
+            Err(pgrc_am::unsupported("INSERT ... ON CONFLICT DO UPDATE"))
+        }
     }
 }
 
@@ -367,11 +374,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_conflict_refuses_and_typed_triggers_need_positions() {
-        assert!(admit_insert(false).is_ok());
+    fn on_conflict_do_nothing_admitted_do_update_refuses_and_typed_triggers_need_positions() {
+        use types_nodes::primnodes::OnConflictAction;
+        assert!(admit_insert(OnConflictAction::ONCONFLICT_NONE).is_ok());
+        assert!(admit_insert(OnConflictAction::ONCONFLICT_NOTHING).is_ok());
+        let e = admit_insert(OnConflictAction::ONCONFLICT_UPDATE).unwrap_err();
+        assert_eq!(e.sqlstate(), types_error::ERRCODE_FEATURE_NOT_SUPPORTED);
         assert_eq!(
-            admit_insert(true).unwrap_err().sqlstate(),
-            types_error::ERRCODE_FEATURE_NOT_SUPPORTED
+            e.message(),
+            "pgrcolumnar does not support INSERT ... ON CONFLICT DO UPDATE"
         );
         assert!(!needs_position(None, false));
         assert!(needs_position(None, true));

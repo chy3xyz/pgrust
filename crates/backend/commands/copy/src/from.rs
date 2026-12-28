@@ -616,7 +616,9 @@ pub fn CopyFrom<'mcx>(
         .as_ref()
         .is_some_and(|td| td.trig_insert_instead_row);
     if tableam_vocab::is_pgrcolumnar_am_oid(rel.rd_rel.relam) {
-        ::pgrc_front::route::admit_insert(false)?;
+        ::pgrc_front::route::admit_insert(
+            types_nodes::primnodes::OnConflictAction::ONCONFLICT_NONE,
+        )?;
     }
     // A non-table target is allowed only with an INSTEAD OF INSERT row
     // trigger (copyfrom.c:809-841).

@@ -26,12 +26,17 @@
 //!   DIRECTORY rides the relation's smgr storage: created (and logged, `DIR_CREATE`) with a new relfilenumber
 //!   (`tableam`), removed where smgr unlinks the main fork (`catalog_storage`: commit, abort, redo, 2PC). Crash
 //!   residue inside a directory is removed by `pgrc_wal`'s end-of-recovery cleanup, before any reader.
-//! - **COPY + SELECT only (O-M3-1a).** `table_tuple_insert`/`multi_insert`
+//! - **COPY + SELECT and now DML (O-M3-1a, W215).** `table_tuple_insert`/`multi_insert`
 //!   route here from COPY and the bulk receivers (CTAS/matview refresh —
-//!   they end in `table_finish_bulk_insert`, the publish point). Trickle
-//!   INSERT/UPDATE/DELETE refuse TYPED at the ModifyTable gate before any
-//!   AM call; UPDATE/DELETE/lock/ON CONFLICT arms in tableam refuse typed
-//!   as well (belt and braces). Bitmap and sample scans refuse typed per
+//!   they end in `table_finish_bulk_insert`, the publish point). Gravity's
+//!   ModifyTable host writes through the same tableam arms: INSERT (trickle
+//!   or bulk), UPDATE and DELETE (Stage B tombstones through
+//!   `pgrc_front::dml`) and MERGE (its INSERT/UPDATE/DELETE actions reuse
+//!   those arms) are admitted. INSERT ... ON CONFLICT DO NOTHING is admitted
+//!   as a plain insert (there is no unique/exclusion index to conflict with;
+//!   the tableam speculative arms are harmless wrappers), while ON CONFLICT
+//!   DO UPDATE refuses typed (0A000, no arbiter). Row lock/EPQ arms use
+//!   `pgrc_front::dml::lock`. Bitmap and sample scans refuse typed per
 //!   the exactness-sweep C12 posture — clean errors, never an invalid TID
 //!   (IX1 L0: TID scans and WHERE CURRENT OF fetch by row ID, `pgrc_front::ixfetch`).
 //! - **Visibility is the old-AM law at manifest grain** ([`probe`]):
