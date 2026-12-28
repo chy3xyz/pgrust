@@ -1086,6 +1086,56 @@ REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
 assert_contains all-drop-sub-auto-removes-slot "$REPORT_CONTENT" '"slots": {"planned": 2, "candidates": 3, "dropped": 2, "skipped": 1}'
 assert_contains all-drop-sub-auto-removes-slot "$REPORT_CONTENT" '"status": "skipped_absent_after_subscription_drop"'
 
+new_case sub-catalog-stream-char-p
+seed_slots_default
+# PG18/pgrust pg_subscription.substream is a "char": 'p' for parallel.
+seed_sub appdb w202_sub app_owner true w202_sub_slot w202_pub false p
+check_ok sub-catalog-stream-p "$CLEANUP" --plan "$PLAN_OK" --mode subscriptions --apply --confirm-cutover \
+    --target-psql "$PSQL_STUB" --source-psql "$PSQL_STUB" --report-json "$CASE_DIR/report.json"
+assert_contains sub-catalog-stream-p "$OUT" "subscriptions_dropped=1 subscriptions_skipped=0 subscriptions_disabled=1"
+assert_state_sub_absent sub-catalog-stream-p appdb w202_sub
+log_has sub-catalog-stream-p 'SQL ALTER SUBSCRIPTION "w202_sub" DISABLE;'
+log_has sub-catalog-stream-p 'SQL DROP SUBSCRIPTION "w202_sub";'
+assert_contains sub-catalog-stream-p "$(cat "$CASE_DIR/report.json")" '"status": "PASS"'
+
+new_case pgrust-disabled-auto-drop-all
+seed_slots_default
+# Post-cutover pgrust 0.4 TLS/SCRAM target shape: subscription already
+# disabled, pg_subscription substream char 'p', DROP SUBSCRIPTION auto-drops
+# its publisher slot through stored TLS conninfo; official PG18 psql + libpq
+# TLS/SCRAM env are used for both sides (pgrust bundled psql lacks client TLS).
+seed_sub appdb w202_sub app_owner false w202_sub_slot w202_pub false p
+export STUB_DROP_SUB_AUTO_DROPS_SLOT=1 STUB_LOG_ENV=1 \
+    PGSSLMODE=verify-full PGSSLROOTCERT="$CASE_DIR/ca.crt" \
+    PGPASSFILE="$CASE_DIR/pgpass" PGPASSWORD="$ENV_SECRET"
+check_ok pgrust-disabled-auto-drop "$CLEANUP" --plan "$PLAN_OK" --mode all --wait-timeout 30 --apply --confirm-cutover \
+    --target-psql "$PSQL_STUB" --target-host localhost --target-port 55912 --target-user app_owner \
+    --source-psql "$PSQL_STUB" --source-host localhost --source-port 55911 --source-user app_owner \
+    --report-json "$CASE_DIR/report.json"
+assert_contains pgrust-disabled-auto-drop "$OUT" "CLEANUP_REPLICATION_PLAN_OK"
+assert_contains pgrust-disabled-auto-drop "$OUT" "subscriptions_dropped=1 subscriptions_skipped=0 subscriptions_disabled=0"
+assert_contains pgrust-disabled-auto-drop "$OUT" "slots_dropped=2 slots_skipped=1"
+assert_contains pgrust-disabled-auto-drop "$OUT" "skipped slot name=w202_sub_slot origin=subscription (already absent after subscription drop; idempotent)"
+log_lacks pgrust-disabled-auto-drop "ALTER SUBSCRIPTION"
+log_has pgrust-disabled-auto-drop 'SQL DROP SUBSCRIPTION "w202_sub";'
+log_lacks pgrust-disabled-auto-drop "pg_drop_replication_slot('w202_sub_slot')"
+log_has pgrust-disabled-auto-drop "INVOCATION db=postgres port=55912 args=-X -q -w -A -t -v ON_ERROR_STOP=1 -h localhost -p 55912 -U app_owner"
+log_has pgrust-disabled-auto-drop "INVOCATION db=postgres port=55911 args=-X -q -w -A -t -v ON_ERROR_STOP=1 -h localhost -p 55911 -U app_owner"
+log_has pgrust-disabled-auto-drop "ENV sslmode=verify-full sslrootcert=$CASE_DIR/ca.crt pgpassfile_set=yes pgpassword_set=yes"
+assert_state_sub_absent pgrust-disabled-auto-drop appdb w202_sub
+assert_state_slot_absent pgrust-disabled-auto-drop w202_phys_slot
+assert_state_slot_absent pgrust-disabled-auto-drop w202_log_slot
+assert_state_slot_absent pgrust-disabled-auto-drop w202_sub_slot
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" '"status": "PASS"'
+assert_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" '"was_enabled": false'
+assert_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" '"subscriptions": {"planned": 1, "dropped": 1, "skipped": 0, "disabled": 0}'
+assert_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" '"slots": {"planned": 2, "candidates": 3, "dropped": 2, "skipped": 1}'
+assert_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" '"status": "skipped_absent_after_subscription_drop"'
+assert_not_contains pgrust-disabled-auto-drop "$OUT" "$ENV_SECRET"
+assert_not_contains pgrust-disabled-auto-drop "$REPORT_CONTENT" "$ENV_SECRET"
+assert_no_tmp_reports pgrust-disabled-auto-drop "$CASE_DIR"
+
 new_case all-idempotent-rerun
 seed_slots_empty
 check_ok all-idempotent-rerun "$CLEANUP" --plan "$PLAN_OK" --mode all --apply --confirm-cutover \

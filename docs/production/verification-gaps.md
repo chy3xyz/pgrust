@@ -4329,6 +4329,48 @@ per-connection live/stack reduction; `memctx` stack high-water and broker
   skips); no multi-host/DNS/service switch/production cutover certification,
   large scale, x86_64, hosted CI.
 
+## W240 update (2026-12-28): pgrust 0.4 target cleanup live validation
+
+- **Closed (W233 follow-up, no cleanup script behavior change):**
+  `cleanup_replication_plan.sh` live-validated against a pgrust 0.4 TLS/SCRAM
+  target with a native PG18.7 TLS/SCRAM publisher in one disposable arm64
+  `postgres:18 --network none --user postgres` container (official PG18 `psql`
+  as TLS client; ephemeral CA/server cert SAN localhost/127.0.0.1, `ssl=on`,
+  `hostssl ... scram-sha-256`, `hostnossl ... reject`, mode-0600 `PGPASSFILE`,
+  `verify-full`). pgrust exposed all required catalogs (`pg_subscription` 8
+  columns incl. char `substream`, `pg_stat_subscription(pid,subname,relid)`,
+  `pg_stat_activity.xact_start`) and supported `ALTER SUBSCRIPTION ...
+  DISABLE`/`DROP SUBSCRIPTION` with publisher-slot auto-drop; no real script
+  bug exposed. Existing `apply_replication_plan.sh --wait-sync-timeout 90
+  --require-worker-healthy --max-lag-bytes 104857600` PASS (synced
+  waited_ms=264 worker=active rows=3, streamed row 4, idempotent apply rerun
+  skipped=3). Cleanup check/dry-run PASS no mutation/secret; fail-closed
+  negatives (no `--confirm-cutover`, active pgrust subscription worker,
+  active publisher slot, bounded `--wait-timeout 1` elapsed 1s, wrong CA,
+  wrong password, `sslmode=disable`, source wrong CA) all exit 1 FAIL reports
+  mode 0600 no mutation/termination. Simulated cutover (publisher writes
+  frozen read-only + pgrust `ALTER SUBSCRIPTION ... DISABLE`, worker pids=0,
+  publisher slot inactive) then `--mode all --apply --confirm-cutover
+  --wait-timeout 30` PASS: subscription dropped, DROP auto-dropped publisher
+  slot rechecked/skipped, 2 plan slots dropped, target subscriptions=0,
+  publisher slots=0, target rows=4 retained, report PASS. Idempotent rerun
+  PASS dropped=0 skipped=4. Secret sweep clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w240-pgrust-target-cleanup/`.
+  Offline `test_cleanup_replication_plan.sh` **136 passed, 0 failed** host+
+  container (2 new regression cases: PG18/pgrust `substream` char `'p'`;
+  disabled post-cutover pgrust target auto-drop + TLS env/argv both sides);
+  `bash -n`/`shellcheck`, doc-paths/script-lint/security-ratchet clean;
+  `verify-all.sh` not edited (suite not wired into `script-dry-runs` in this
+  worktree).
+- **Remaining:** single-container loopback small fixture only; explicit
+  operator `--confirm-cutover` guard required (tool cannot verify promotion/
+  cutover); no auto resync/new subscriptions, publication/target-side slot/WAL
+  retention/archive/old data-dir cleanup or backend termination; pgrust beta;
+  no multi-host/DNS/production cutover/large scale/x86_64/hosted CI; W199
+  bundled pgrust `psql` lacks client TLS so official PG18 `psql` used over TLS;
+  DROP SUBSCRIPTION relies on target catalog conninfo reaching old publisher
+  for auto slot drop (source slot phase rechecks/skips).
+
 ## W232 update (2026-12-28): pgrust 0.4 TLS/SCRAM target/source follow-ups
 
 - **Closed (live loopback + offline tests; no script behavior changes):**

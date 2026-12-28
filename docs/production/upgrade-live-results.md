@@ -2383,6 +2383,107 @@ not validate that source and target are distinct clusters beyond operator
 selection/guard.
 
 
+## W240 cleanup_replication_plan.sh against pgrust 0.4 TLS/SCRAM target (2026-12-28)
+
+Status: **live Linux arm64 validation** in one disposable `postgres:18
+--network none --user postgres --rm` loopback container (PostgreSQL 18.7,
+OpenSSL 3.5.10, pgrust 0.4-beta W199 artifact build `f1f6ea6`, PostgreSQL 18.6
+compatible). Closes the W233 follow-up gap "pgrust-target cleanup not
+separately live-run". No Rust changes; **no cleanup script behavior change**
+(no real script bug exposed). Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w240-pgrust-target-cleanup/`
+(`README.md`, `env.txt`, `scripts-sha256.txt`, `sha256sums.txt`, script
+snapshots, redacted plan fixture, `logs/`, `reports/`).
+
+### Live flow (`logs/`, `reports/`)
+
+Topology: native PG18.7 TLS/SCRAM publisher port 55911 + pgrust 0.4 TLS/SCRAM
+target port 55912; ephemeral CA + server cert SAN `localhost,127.0.0.1`,
+`ssl=on`, `hostssl ... scram-sha-256`, `hostnossl ... reject`, SCRAM role
+hashes, mode-0600 `PGPASSFILE`, `verify-full`; official PG18 `psql` as TLS
+client for both sides (W199 bundled pgrust `psql` predates client TLS).
+Small fixture `appdb.t(id,v)` rows 1-3, publication `w240_pub`, plan slots
+`w240_phys_slot`/`w240_log_slot`, target plan subscription `appdb.w240_sub`
+(`slotname=w240_sub_slot`, `stream=parallel`, redacted mode-0600 plan;
+conninfo only in mode-0600 file, never copied).
+
+1. pgrust target catalog probes (`logs/probe-*.log`): `pg_subscription` has
+   `subname/subowner/subenabled/subslotname/subpublications/subbinary/
+   substream/subdbid` (8), `pg_stat_subscription` has `pid/subname/relid`
+   (3), `pg_stat_activity.xact_start` works; TLS psql `app_owner|true|TLSv1.3`
+   on both sides; baseline target wrong-CA/wrong-password/`sslmode=disable`
+   probes rejected.
+2. Existing `apply_replication_plan.sh --wait-sync-timeout 90
+   --require-worker-healthy --max-lag-bytes 104857600` PASS
+   (`logs/apply-plan.log`, `reports/apply-plan.json`): 2 slots + 1
+   subscription created on pgrust TLS target, `status=synced waited_ms=264
+   worker=active pid=1064 tables_total=1 tables_ready=1 pending_tables=0
+   lag_bytes=0`; source slots `w240_phys_slot|false`,
+   `w240_log_slot|false`, `w240_sub_slot|true`; rows=3 then streamed row id=4
+   visible on pgrust target; outbound subscription connected to publisher with
+   TLSv1.3 + SCRAM. Idempotent apply rerun PASS skipped=3 synced
+   (`logs/apply-plan-rerun.log`, `reports/apply-plan-rerun.json`).
+3. Cleanup `--check` and `--dry-run --mode all`: exit 0
+   (`logs/check.log`, `logs/dryrun.log`), required `DRY_RUN` subscription + 3
+   slot actions, no connection/mutation/secret; destructive `--apply` without
+   `--confirm-cutover` exit 1 no mutation (`logs/neg-no-confirm.log`).
+4. Fail-closed negatives (all exit 1, FAIL reports mode 0600, **no mutation/
+   no termination**): active pgrust subscription with worker refused
+   (`workers=1064`, `logs/neg-active-sub.log`); active publisher slot
+   `w240_sub_slot` refused (`active=true active_pid=...`,
+   `logs/neg-active-slot.log`); bounded `--wait-timeout 1` on active
+   subscription timed out after 1s (`logs/neg-wait-timeout.log`); target wrong
+   CA, target wrong password, target `PGSSLMODE=disable` and source wrong CA
+   all failed at connectivity (`logs/neg-wrong-*.log`, `logs/neg-ssl*.log`).
+5. Simulated cutover: publisher writes frozen via
+   `ALTER DATABASE appdb SET default_transaction_read_only = on` (verified
+   failing insert, `logs/cutover-freeze.log`); pgrust target
+   `ALTER SUBSCRIPTION w240_sub DISABLE` (`logs/cutover-disable.log`); waited
+   until pgrust worker pids=0 and publisher `w240_sub_slot|false|`.
+6. Cleanup `--mode all --apply --confirm-cutover --wait-timeout 30` PASS
+   (`logs/apply-all.log`, `reports/apply-all.json`): disabled subscription
+   dropped; `DROP SUBSCRIPTION` auto-dropped its publisher slot via stored TLS
+   conninfo; plan slots `w240_phys_slot`/`w240_log_slot` dropped; derived
+   `w240_sub_slot` recheck skipped as already absent. Final pgrust target
+   subscriptions=0, publisher slots=0, pgrust target rows=4 retained. Report
+   PASS: `slots {planned:2,candidates:3,dropped:2,skipped:1}`,
+   `subscriptions {planned:1,dropped:1,skipped:0,disabled:0}`,
+   `dropped=3 skipped=1 failed=0`, subscription `was_enabled=false`,
+   slot status `skipped_absent_after_subscription_drop`.
+7. Idempotent rerun same command PASS (`logs/rerun.log`,
+   `reports/rerun.json`): `subscriptions_skipped=1 slots_skipped=3
+   dropped=0 skipped=4`, report PASS.
+8. Secret sweep clean across logs/reports/fixtures (generated passwords
+   absent, `password=REDACTED` only in password-redacted server logs; private
+   keys/conninfo never copied). Disposable `--rm` container removed; no broad
+   prune/kill.
+
+### Offline tests / gates
+
+- `scripts/ops/test_cleanup_replication_plan.sh`: **136 passed, 0 failed**
+  (was 134; also 136 inside the live container). New cases:
+  `sub-catalog-stream-char-p` (PG18/pgrust `pg_subscription.substream` char
+  `'p'`) and `pgrust-disabled-auto-drop-all` (already-disabled post-cutover
+  pgrust target, char substream, TLS env/argv both sides, DROP auto-drops
+  publisher slot, recheck skip, disabled=0, `was_enabled=false`, no secret).
+  Cleanup script unchanged.
+- `bash -n`/`shellcheck` clean; `verify-all.sh` lanes `doc-paths`,
+  `script-lint`, `security-ratchet` clean. `scripts/ci/verify-all.sh` and
+  `.github/workflows` not edited; offline suite not wired into
+  `script-dry-runs` in this worktree (manual + container runs recorded).
+
+### Remaining gaps / non-claims
+
+Single-container loopback small fixture only (`--network none`); explicit
+operator `--confirm-cutover` guard required (tool cannot verify target
+promotion/application cutover); no automatic subscriber resync/new
+subscriptions, no publication/target-side slot/WAL-retention/WAL-archive/old
+data-dir cleanup, no backend termination; pgrust 0.4 remains beta; no
+multi-host/DNS/service-switch/production cutover certification, large scale,
+x86_64, or hosted CI; DROP SUBSCRIPTION relies on target catalog conninfo
+reaching the old publisher for auto slot drop (source slot phase then
+rechecks/skips).
+
 ## W232 pgrust 0.4 TLS/SCRAM target/source follow-up validation (2026-12-28)
 
 Status: **live Linux arm64 Docker validation** in disposable `postgres:18
