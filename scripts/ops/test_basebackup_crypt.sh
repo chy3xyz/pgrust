@@ -92,6 +92,8 @@ export FAKE_ARGV_LOG="$TMPROOT/fake-argv.log"
 : > "$FAKE_ARGV_LOG"
 export FAKE_VERIFY_LOG="$TMPROOT/fake-verify.log"
 : > "$FAKE_VERIFY_LOG"
+export FAKE_ENV_LOG="$TMPROOT/fake-env.log"
+: > "$FAKE_ENV_LOG"
 export FAKE_PLAINTEXT_MARKER="$MARKER"
 
 cat > "$TMPROOT/fakebin/pg_basebackup" <<'STUB'
@@ -103,6 +105,10 @@ if [ "${1:-}" = "--version" ]; then
 fi
 if [ -n "${FAKE_ARGV_LOG:-}" ]; then
     printf '%s\n' "$*" >> "$FAKE_ARGV_LOG"
+fi
+if [ -n "${FAKE_ENV_LOG:-}" ]; then
+    printf 'ENV PGHOST=%s PGPORT=%s PGUSER=%s PGPASSFILE=%s PGSSLMODE=%s PGSSLROOTCERT=%s\n' \
+        "${PGHOST:-}" "${PGPORT:-}" "${PGUSER:-}" "${PGPASSFILE:-}" "${PGSSLMODE:-}" "${PGSSLROOTCERT:-}" >> "$FAKE_ENV_LOG"
 fi
 if [ "${FAKE_PG_BASEBACKUP_FAIL:-0}" = 1 ]; then
     printf 'fake pg_basebackup failure\n' >&2
@@ -659,6 +665,21 @@ run_cmd env PGHOST=localhost PGPORT=0 PGUSER=repl \
     bash "$BB" backup --backup-dir "$TMPROOT/backup-env-badport" --label badport \
     --passphrase-file "$PASS_FILE" --dry-run
 expect_fail_rc_substr "backup-env-invalid-port-rejected" 2 "--port must be between 1 and 65535"
+
+# Inherited TLS/SCRAM libpq env must reach pg_basebackup for a TLS source
+# (pgrust 0.4 SSL/SCRAM source) without moving credentials into argv.
+B_TLS="$TMPROOT/backup-tls-env"
+mkdir -p "$B_TLS"
+TLS_CA="$TMPROOT/ca.crt"
+run_cmd env PGHOST=localhost PGPORT=5432 PGUSER=repl PGPASSFILE="$PASSWORD_FILE" \
+    PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
+    bash "$BB" backup --backup-dir "$B_TLS" --label tls-env --passphrase-file "$PASS_FILE" \
+    --checkpoint fast --wal-method none
+expect_ok "backup-passes-inherited-tls-env"
+assert_file_contains "backup-tls-env-forwarded" "$FAKE_ENV_LOG" \
+    "ENV PGHOST=localhost PGPORT=5432 PGUSER=repl PGPASSFILE=$PASSWORD_FILE PGSSLMODE=verify-full PGSSLROOTCERT=$TLS_CA"
+assert_not_contains_file "backup-tls-env-argv-no-conn-pw" "$FAKE_ARGV_LOG" "$CONN_PASSWORD"
+assert_file "backup-tls-env-manifest" "$B_TLS/tls-env/basebackup-manifest.tsv"
 
 # --- Backup failure cleanup -------------------------------------------------
 

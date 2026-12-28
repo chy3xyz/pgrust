@@ -140,7 +140,7 @@ copy of equivalent size. The main downtime drivers are:
 | Restore | `pg_restore --exit-on-error` re-creates schema, data, indexes, extensions; target `pgrcolumnar` tables ingest/compact; bounded by target disk speed, WAL/fsync, index builds, and single-process restore. Allocate ample free space on the target. |
 | Automatic verification | Row counts for every user table on source and target; deterministic MD5 checksums (`md5(string_agg(md5(t::text), ...))` sorts all rows) for every table by default. This can dominate large databases. Use `--checksum-row-limit N` or `--no-checksums` plus bounded `--verify-sql`/`--expect-*` assertions if the full checksum exceeds the window (row counts still run). |
 | Temporary new server start/stop | pgrust startup, catalog/columnar prewarm, graceful shutdown (`--stop-timeout`, default 90s). Watch logs for errors. |
-| Configuration/auth/globals | `logical_upgrade.sh` defaults to restore with `--no-owner --no-privileges --no-tablespaces` and temporary trust auth; pass `--globals --metadata` to restore/verify roles, database owners/ACLs/comments/settings and object owners/privileges/comments/publications (W177). W191: pass `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (repeated) to explicitly migrate non-default tablespaces, or `--slot-mode/--subscription-mode manifest --replication-plan FILE` to record slots/subscriptions (0600, conninfo redacted) for manual recreate; otherwise they fail closed before dump/target writes. Production `pg_hba.conf`, `postgresql.conf`, target TLS files, tablespace paths, slot/subscription credentials, and role password policy/rotation remain manual cutover work; source-side TLS/SCRAM (`PGSSLMODE=verify-full`/`PGSSLROOTCERT`/`PGPASSFILE`) migration, cutover drill, and apply-plan validation are covered by W228 small-scale loopback evidence, while target temporary server remains private-socket trust auth. |
+| Configuration/auth/globals | `logical_upgrade.sh` defaults to restore with `--no-owner --no-privileges --no-tablespaces` and temporary trust auth; pass `--globals --metadata` to restore/verify roles, database owners/ACLs/comments/settings and object owners/privileges/comments/publications (W177). W191: pass `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (repeated) to explicitly migrate non-default tablespaces, or `--slot-mode/--subscription-mode manifest --replication-plan FILE` to record slots/subscriptions (0600, conninfo redacted) for manual recreate; otherwise they fail closed before dump/target writes. Production `pg_hba.conf`, `postgresql.conf`, target TLS files, tablespace paths, slot/subscription credentials, and role password policy/rotation remain manual cutover work; source-side TLS/SCRAM (`PGSSLMODE=verify-full`/`PGSSLROOTCERT`/`PGPASSFILE`) migration, cutover drill, and apply-plan validation are covered by W228 small-scale loopback evidence; W232 closes the W228 follow-ups for a pgrust 0.4 TLS/SCRAM apply target (outbound TLS subscription to a native PG18.7 TLS/SCRAM publisher) and a pgrust 0.4 TLS/SCRAM encrypted-backup/PITR source, while target temporary server remains private-socket trust auth. |
 | Cutover and clients | Stop new/old appropriately, swap service config/data dir/port/DNS/connection strings/poolers, restart clients, warm caches, run smoke tests. |
 | Rollback window | Keep old data dir, old binary/share, dumps, and verification output until the application has run cleanly for the agreed observation period. |
 
@@ -495,7 +495,11 @@ release notes and preflight show all format identifiers unchanged.
    `PGPASSWORD`/`PGPASSFILE` unset. W228 live evidence used a single
    `--network none` loopback container; production target `pg_hba.conf`/TLS
    installation, DNS/service switch, multi-host networking, large scale,
-   x86_64, and hosted CI remain manual/unverified.
+   x86_64, and hosted CI remain manual/unverified. W232 additionally
+   live-validated pgrust 0.4 as a TLS/SCRAM source for `basebackup_crypt.sh`,
+   `wal_archive_crypt.sh`, and gated experimental `pitr_encrypted_cadence.sh`
+   over loopback `verify-full` (see `docs/runbooks/backup-restore-pitr.md`
+   §5.1.2/§5.1.3); restored targets remain private-socket trust auth.
 
 ### 7.2 Dry run
 
@@ -655,7 +659,13 @@ If a source/preflight shows items outside this support, handle them manually:
   `log_min_error_statement=error`, including the conninfo text, so restrict/
   redact target server logs or use a libpq `passfile=...` conninfo option
   owned by the target server user instead of an inline `password=...` for
-  production) validates the plan and mode-0600
+  production; W232 live-validated a pgrust 0.4 TLS/SCRAM target with the
+  pgrust subscription/outbound apply worker connecting over TLSv1.3 + SCRAM to
+  a native PG18.7 TLS/SCRAM publisher, synced with wait/health/lag, streamed
+  row, idempotent rerun, 6 fail-closed negatives and no mutations; the W199
+  bundled pgrust `psql` predates the W183 client TLS implementation, so
+  official PG18 `psql` is used as `--target-psql` over TLS while pgrust `psql`
+  is used on local sockets only) validates the plan and mode-0600
   conninfo file, preflights target databases/owner roles/existing objects,
   then recreates planned slots first and subscriptions second idempotently
   (compatible existing objects skipped; mismatches/missing target objects
@@ -947,11 +957,13 @@ preflight live (and a live supported migration). W228 adds native PG18.7
 TLS/SCRAM source -> pgrust and pgrust TLS/SCRAM source -> native PG18.7
 `cutover_drill.sh`/migration validation over `verify-full` TLSv1.3 + SCRAM
 with `PGPASSFILE`, including fail-closed wrong CA/password/no-SSL negatives
-and apply-plan TLS/SCRAM target+publisher validation over loopback. These
-remain local arm64-Docker procedural drills (`production_supported=false`),
-not production cutover certification: DNS/service switching, multi-host
-networks, target TLS configuration installation, large scale, x86_64 and
-hosted CI remain open.
+and apply-plan TLS/SCRAM target+publisher validation over loopback. W232 adds
+pgrust 0.4 TLS/SCRAM apply-target/outbound-TLS-subscription and pgrust 0.4
+TLS/SCRAM source encrypted backup/gated PITR validation over the same
+loopback topology. These remain local arm64-Docker procedural drills
+(`production_supported=false`), not production cutover certification:
+DNS/service switching, multi-host networks, target TLS configuration
+installation, large scale, x86_64 and hosted CI remain open.
 
 ## 8. Cutover (explicit manual step)
 
@@ -1145,9 +1157,13 @@ The scripts deliberately do **not** do the following; plan and assign owners:
 - production `postgresql.conf`/`pg_hba.conf`/TLS/extension config installation,
   removing temporary trust auth, and role/extension update decisions
   (source-side TLS/SCRAM auth for migration/apply/backup tools is validated
-  small-scale in W228 over libpq env/`PGPASSFILE` and operator conninfo;
+  small-scale in W228 and W232 over libpq env/`PGPASSFILE` and operator
+  conninfo, including pgrust 0.4 as TLS apply target/outbound TLS subscription
+  worker and pgrust 0.4 TLS encrypted-backup/PITR source; temporary
+  migration/cutover/restore targets remain private-socket trust auth;
   installing/validating the production target TLS listener and HBA is still
-  manual cutover work);- service stop/start, systemd/supervisor changes, port/socket/DNS/connection
+  manual cutover work);
+- service stop/start, systemd/supervisor changes, port/socket/DNS/connection
   pool cutover, client restarts, and application smoke tests;
 - offline data page checksum verification/toggling is available via the
   packaged `pg_checksums` CLI (`bin/pg_checksums` in release tarballs;

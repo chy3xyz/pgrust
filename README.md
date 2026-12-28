@@ -580,6 +580,20 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   conninfo in production); see
   [upgrade live results](docs/production/upgrade-live-results.md) W228 and
   [backup runbook](docs/runbooks/backup-restore-pitr.md) §5.1.2.
+- pgrust 0.4 TLS/SCRAM follow-ups (W232): live-validated a pgrust 0.4
+  TLS/SCRAM target for `apply_replication_plan.sh` with the pgrust outbound
+  subscription worker connecting over TLSv1.3 + SCRAM to a native PG18.7
+  TLS/SCRAM publisher (wait/health/lag synced, idempotent rerun, 6 fail-closed
+  negatives), and a pgrust 0.4 TLS/SCRAM source for encrypted basebackup/WAL
+  (W226 MAC manifests, 22 `.pgrc` parts) and gated experimental encrypted PITR
+  (`experimental=true`, `production_supported=false`; T1/T2 with inherited TLS
+  env, wrong CA/password/`sslmode=disable` and wrong-passphrase fail-closed).
+  No script behavior changes (W228 fixes sufficient); offline suites 151/278/
+  304; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w232-pgrust-tls-followup/`;
+  single-container loopback small fixture only, temporary targets remain
+  private Unix-socket trust auth, no multi-host/DNS/service switch/cutover
+  certification/large scale/x86_64/hosted CI/external PKI; passphrase-only
+  AES-CBC/PBKDF2 + W226 MAC, no AEAD/KMS/cloud WORM.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

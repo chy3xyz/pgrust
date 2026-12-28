@@ -97,6 +97,10 @@ if [ -n "${STUB_LOG:-}" ]; then
         printf 'SQL %s\n' "$(printf '%s' "$sql" | tr '\n' ' ')"
     } >> "$STUB_LOG"
 fi
+if [ -n "${STUB_ENV_LOG:-}" ]; then
+    printf 'ENV PGSSLMODE=%s PGSSLROOTCERT=%s PGPASSFILE=%s PGUSER=%s\n' \
+        "${PGSSLMODE:-}" "${PGSSLROOTCERT:-}" "${PGPASSFILE:-}" "${PGUSER:-}" >> "$STUB_ENV_LOG"
+fi
 if [ "${STUB_CONNECT_FAIL:-0}" = "1" ] && [ "$sql" = "SELECT 1" ]; then
     echo "psql: error: could not connect to server: Connection refused" >&2
     exit 1
@@ -320,7 +324,7 @@ new_case() {
     STUB_STATE_DIR="$CASE_DIR/state"
     unset STUB_DATABASES STUB_ROLES STUB_SLOTS_FILE STUB_CONNECT_FAIL STUB_FAIL_CREATE_SLOT \
         STUB_FAIL_CREATE_SUB STUB_FAIL_ALTER_SUB STUB_ECHO_SQL_ERROR STUB_LEAK_PASSWORD_ERROR \
-        STUB_HEALTH_FAIL_SUB || true
+        STUB_HEALTH_FAIL_SUB STUB_ENV_LOG || true
     export STUB_LOG STUB_STATE_DIR
 }
 
@@ -1034,6 +1038,19 @@ assert_contains apply-wait-zero-legacy "$REPORT_CONTENT" '"status": "not_request
 assert_contains apply-wait-zero-legacy "$REPORT_CONTENT" '"max_lag_bytes": null'
 assert_not_contains apply-wait-zero-legacy "$REPORT_CONTENT" "$SECRET"
 pass_case apply-wait-zero-preserves-legacy
+
+new_case apply-tls-env
+STUB_ENV_LOG="$CASE_DIR/psql-env.log"
+export STUB_ENV_LOG
+check_ok apply-inherits-target-tls-env env PGSSLMODE=verify-full \
+    PGSSLROOTCERT="$TMPROOT/ca.crt" PGPASSFILE="$TMPROOT/target.pgpass" PGUSER=app_owner \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --target-host localhost --target-port 55462 --target-user postgres
+assert_contains apply-inherits-target-tls-env-env "$(cat "$STUB_ENV_LOG")" \
+    "PGSSLMODE=verify-full PGSSLROOTCERT=$TMPROOT/ca.crt PGPASSFILE=$TMPROOT/target.pgpass PGUSER=app_owner"
+pass_case apply-inherits-target-tls-env-env-logged
+assert_not_contains apply-inherits-target-tls-env-no-secret "$OUT" "$SECRET"
+pass_case apply-inherits-target-tls-env-no-secret
 
 new_case secret-sweep
 REPORT_LEAKS=$(find "$TMPROOT/cases" -type f -name '*.json' -exec grep -l -F "$SECRET" {} + 2>/dev/null || true)

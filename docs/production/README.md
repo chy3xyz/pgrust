@@ -1816,3 +1816,42 @@ diagnostic gauges only (no alert rule); mimalloc Hearth fields zero/off;
 exporter default `wal` collector `pg_ls_waldir` denial and promtool style lints
 open; observability only — ≤1 MB/conn still unmet (W123/W128 ~1.08–1.26
 MB/conn), no per-connection live/stack reduction.
+
+## W232 pgrust 0.4 TLS/SCRAM target/source follow-up validation (2026-12-28)
+
+Live-validated the W228 follow-up TLS combinations in two disposable
+`postgres:18 --network none --user postgres` arm64 loopback runs (official
+PG18.7, W199 pgrust 0.4-beta artifact `f1f6ea6`; ephemeral CA/server cert
+CN=localhost SAN DNS:localhost/IP:127.0.0.1, `ssl=on`, `hostssl ...
+scram-sha-256`, `hostnossl ... reject`, SCRAM roles, mode-0600 `PGPASSFILE`,
+`verify-full`): (1) `apply_replication_plan.sh` targeting a pgrust 0.4
+TLS/SCRAM target where the pgrust subscription/outbound apply worker connected
+to a native PG18.7 TLS/SCRAM publisher over TLSv1.3 + SCRAM (2 slots + 1
+subscription synced with `--wait-sync-timeout`/`--require-worker-healthy`/
+`--max-lag-bytes`, waited_ms=297 lag_bytes=0, streamed row 4, idempotent
+rerun, 6 wrong-CA/wrong-password/`sslmode=disable` negatives with no mutation;
+publisher log SCRAM=8/TLS=8; pgrust target log negatives counted; secret sweep
+and password-redacted public server logs; official PG18 `psql` used over TLS
+because the W199 bundled pgrust `psql` predates W183 client TLS); (2) pgrust
+0.4 TLS/SCRAM source with encrypted WAL archive (27 entries = 4 segments + 1
+`.backup` + 22 `.pgrc`, W226 v2 HMAC manifests) and encrypted basebackup
+(32,778,272 B, local 0600/offsite immutable 0444), wrong-CA/password/
+`sslmode=disable` and wrong-passphrase MAC negatives fail closed, gated
+`pitr_encrypted_cadence.sh --mode pgrust --experimental-pgrust-pitr` no-gate
+exit 3 + verify-only PASS + T1/T2 PITR PASS (timeline 2, pgrust target +
+`pg_checksums --check`, RTO 3s) with source TLS env inherited and reports/
+history `experimental=true`/`production_supported=false`/`source_flavor=pgrust`
+mode 0600; immutable offsite restore fallback + `pg_verifybackup` PASS.
+No script behavior changes (W228 fixes sufficient). Offline tests:
+`test_apply_replication_plan.sh` **151**, `test_basebackup_crypt.sh` **278**,
+`test_pitr_encrypted_cadence.sh` **304**, `test_wal_archive_crypt.sh` 146;
+`bash -n`/shellcheck/doc-paths/script-lint/security-ratchet PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w232-pgrust-tls-followup/`;
+details in `docs/production/upgrade-live-results.md` W232 and
+`docs/production/pitr-pgrust-live-results.md` W232. Limits: single-container
+loopback small fixtures; temporary migration/cutover/restore targets stay
+private Unix-socket trust auth; pgrust remains beta and gated PITR remains
+experimental (`production_supported=false`); no multi-host/DNS/service
+switch/cutover certification/large scale/x86_64/hosted CI/external PKI/CRL/
+mTLS/cert rotation; passphrase-only AES-256-CBC/PBKDF2 + W226 HMAC-SHA256
+(no AEAD/KMS/cloud WORM); timer not fired.
