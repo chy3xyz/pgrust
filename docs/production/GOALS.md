@@ -3599,3 +3599,17 @@ TLS client options.
   live `pg_regress` run; hosted CI remains disabled. Docs:
   `regression-divergence-policy.md`, `sql-regression-linux-full-results.md`,
   `carve-ratifications.md` §12/§13.
+
+### Item 6 follow-up W209 (2026-12-28)
+
+- **W209 workflow action SHA pinning + strict audit gate:** pinned all 155
+  `uses:` references in `.github/workflows/*.yml` to full 40-hex commit SHAs
+  (`actions/checkout`, `actions/upload-artifact`,
+  `actions/download-artifact`, `actions/cache`,
+  `dtolnay/rust-toolchain@1.96.0`/`@master`, `Swatinem/rust-cache@v2` with
+  readable tag comments); wired `scripts/release/check_action_pins.sh --strict
+  --check` into `scripts/ci/verify-all.sh --lane script-lint` (fails on any
+  unpinned/digest-unpinned reference); updated `supply-chain.yml` comment,
+  `docs/release/container-signing.md` and `docs/release/process.md`.
+  `doc-paths`/`script-lint` (incl. actionlint + strict pin gate)/security
+  ratchet pass; hosted Actions still disabled on the fork (owner action).

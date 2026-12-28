@@ -75,8 +75,10 @@ the owner-side Actions restoration; CI must still run the pinned
 
 - No real registry push/signature exists yet; `release.yml` container
   publish + cosign jobs still require registry/owner decisions and secrets.
-- Existing workflows still use major-tag `uses:` references; the audit script
-  currently reports them until they are pinned to commit SHAs (workflow edits
-  are in progress in other workstreams).
+- W209 pins all `.github/workflows/` `uses:` references to full 40-hex commit
+  SHAs (155 pinned / 0 unpinned; actions + `dtolnay/rust-toolchain` +
+  `Swatinem/rust-cache`) and enforces `scripts/release/check_action_pins.sh
+  --strict --check` in `scripts/ci/verify-all.sh --lane script-lint`; Dependabot
+  keeps pins updated.
 - External security audit, macOS Developer ID credentials, and a support SLA
   remain owner/external blockers.

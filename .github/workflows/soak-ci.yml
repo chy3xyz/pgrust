@@ -104,7 +104,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Ensure shellcheck (preinstalled on ubuntu-24.04; apt fallback)
         shell: bash
@@ -141,11 +141,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: soak-ci
 
@@ -185,7 +185,7 @@ jobs:
           chmod a+rx "$stage/bin/postgres" "$stage/bin/initdb" "$stage/bin/psql"
 
       - name: Upload fast-profile artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgrust-soak-binary
           path: ${{ runner.temp }}/pgrust-soak-artifact
@@ -208,9 +208,9 @@ jobs:
       SOAK_ENFORCE_THRESHOLDS: ${{ github.event.inputs.enforce_thresholds || 'false' }}
       SOAK_CONTAINER_TIMEOUT_SECONDS: "1500"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-soak-binary
           path: ${{ runner.temp }}/pgrust-soak-artifact
@@ -388,7 +388,7 @@ jobs:
 
       - name: Upload soak report and run artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: soak-report
           path: |

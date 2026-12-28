@@ -3459,3 +3459,11 @@ certification).
   live `pg_regress` Docker run; hosted CI remains disabled. Remaining: broader
   upstream regression corpus beyond the 112-test selection and planner-parity
   performance follow-ups.
+
+## W209 update (2026-12-28): workflow action SHA pinning + strict gate
+
+All 155 `.github/workflows/` `uses:` references are pinned to full 40-hex
+commit SHAs (with tag comments); `check_action_pins.sh --strict --check` is
+enforced in `verify-all.sh --lane script-lint` and `supply-chain.yml` comment
+references the check. Dependabot config added previously updates pins weekly.
+Hosted Actions dispatch remains blocked (HTTP 422, owner action).

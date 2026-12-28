@@ -101,13 +101,16 @@ class WorkflowMatrixTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for match in re.finditer(r"dtolnay/rust-toolchain@([^\s]+)", text):
                 ref = match.group(1)
-                if path.name == "wasm.yml" and ref == "master":
+                if path.name == "wasm.yml" and ref in (
+                    "master",
+                    "d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+                ):
                     self.assertIn("toolchain: nightly-2026-07-17", text)
                 else:
                     self.assertEqual(
                         ref,
-                        "1.96.0",
-                        f"{path.name}: unpinned dtolnay/rust-toolchain ref @{ref}",
+                        "9681addb66443584de5037dd6593c03758c0f8d0",
+                        f"{path.name}: dtolnay/rust-toolchain must be SHA-pinned to 1.96.0 (got @{ref})",
                     )
             if "PGRUST_MIRI_TOOLCHAIN" in text:
                 self.assertIn("nightly-2026-12-21", text)

@@ -15,8 +15,9 @@ name: Supply chain audit
 # validated locally with YAML parsing and actionlint only; record the first
 # real run URL in RELEASE_CHECKLIST.md / docs/release/supply-chain-baseline.md.
 #
-# TODO(release-eng): pin actions/* by full commit SHA (currently major tags,
-# matching the other workflows) and enable Dependabot for Actions + Cargo.
+# Actions are pinned by full commit SHA (W209); verify with
+# scripts/release/check_action_pins.sh --strict --check. Dependabot config
+# (.github/dependabot.yml) updates Cargo/Actions pins weekly.
 # Local/Docker equivalent: scripts/release/supply_chain_audit.sh [--full]
 
 on:
@@ -43,15 +44,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Ensure C toolchain/OpenSSL headers for cargo install
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev
       - name: Restore cached cargo-deny binary
         id: cache-deny
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-deny
           key: ${{ runner.os }}-cargo-deny-${{ env.CARGO_DENY_VERSION }}
@@ -80,7 +81,7 @@ jobs:
           cargo deny check advisories bans licenses sources 2>&1 | tee "$RUNNER_TEMP/supply-chain/cargo-deny.log"
       - name: Upload cargo-deny log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: supply-chain-cargo-deny-log
           path: ${{ runner.temp }}/supply-chain/cargo-deny.log
@@ -106,15 +107,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Ensure C toolchain/OpenSSL headers for cargo install
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev
       - name: Restore cached cargo-audit binary
         id: cache-audit
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-audit
           key: ${{ runner.os }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
@@ -143,7 +144,7 @@ jobs:
           cargo audit 2>&1 | tee "$RUNNER_TEMP/supply-chain/cargo-audit.log"
       - name: Upload cargo-audit log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: supply-chain-cargo-audit-log
           path: ${{ runner.temp }}/supply-chain/cargo-audit.log

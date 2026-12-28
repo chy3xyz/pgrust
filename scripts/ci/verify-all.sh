@@ -435,6 +435,16 @@ for path in sys.argv[1:]:
     printf '%s\n' "$out"
     echo "script-lint: workflow drift/guard tests OK (test_workflow_matrix.py)"
 
+    # 3c. Supply-chain action pinning: every workflow `uses:` reference must be
+    #     pinned to a full 40-hex commit SHA (or digest/local path).
+    if ! out="$(bash scripts/release/check_action_pins.sh --strict --check 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: unpinned GitHub Actions reference (run scripts/release/check_action_pins.sh for details)" >&2
+        exit 1
+    fi
+    printf '%s\n' "$out"
+    echo "script-lint: workflow action pinning OK (strict SHA/digest gate)"
+
     # 4. Compile every tracked Python script to bytecode (cache redirected to
     #    a temp prefix so the worktree stays clean).
     local py_files

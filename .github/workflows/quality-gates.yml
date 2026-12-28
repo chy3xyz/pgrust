@@ -53,9 +53,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality-gates-models
       - name: Validate gate script (bash -n + self-test)
@@ -74,7 +74,7 @@ jobs:
             | tee "$RUNNER_TEMP/concurrency-quality/models.log"
       - name: Upload model gate log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: concurrency-quality-models-log
           path: ${{ runner.temp }}/concurrency-quality/models.log
@@ -102,7 +102,7 @@ jobs:
     # 60 min leaves ample headroom on hosted x86_64 runners.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install pinned nightly with miri + rust-src
         shell: bash
         run: |
@@ -116,7 +116,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/ci/sanitizers.sh
           scripts/ci/sanitizers.sh --check --lanes miri --miri-toolchain "$PGRUST_MIRI_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality-gates-miri
       - name: Run Miri lane
@@ -129,7 +129,7 @@ jobs:
             | tee "$RUNNER_TEMP/concurrency-quality/miri.log"
       - name: Upload Miri gate log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: concurrency-quality-miri-log
           path: ${{ runner.temp }}/concurrency-quality/miri.log
@@ -159,7 +159,7 @@ jobs:
       PGRUST_SANITIZER_DOCKER_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
       PGRUST_PAGEPOOL_TSAN_TIMEOUT: "300"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate gate scripts (bash -n + self-test + sanitizers --check)
         shell: bash
         run: |
@@ -179,7 +179,7 @@ jobs:
             | tee "$RUNNER_TEMP/concurrency-quality/sanitizers.log"
       - name: Upload sanitizer gate log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: concurrency-quality-sanitizers-log
           path: ${{ runner.temp }}/concurrency-quality/sanitizers.log
