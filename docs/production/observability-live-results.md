@@ -725,3 +725,99 @@ script-dry-runs` as before.
   drill. The exporter role needs superuser or `REPLICATION` visibility
   for `pg_stat_replication` rows (`pg_read_all_stats` alone returned the
   rows in this build once REPLICATION was granted; verify on your build).
+
+## W217 monitoring dashboards: static validation (2026-12-28)
+
+Status: **static validation PASS; no live Grafana server/render run**. W217
+closed the documented "no dashboards" artifact gap with production Grafana
+artifacts under `deploy/monitoring/dashboards/`:
+
+- **Dashboard artifact:** `deploy/monitoring/dashboards/pgrust-overview.json`
+  (`uid=pgrust-overview`, title `pgrust Observability Overview`, tags
+  `pgrust`/`postgres`/`observability`/`metrics`, `schemaVersion=39`): 53
+  panel entries (5 rows + 48 stat/timeseries panels, 78 PromQL targets, no
+  duplicate ids/overlapping gridPos) across Status & availability, Instance
+  aux (mTLS `/metrics` or bridge textfile), SQL contract (postgres_exporter),
+  Watcher textfile (node_exporter), and Host capacity rows. 8 template
+  variables: `datasource` (Prometheus datasource picker, referenced as
+  `${datasource}` on every panel/target/query variable, no hardcoded uid),
+  `job`, `instance`, `node_job`, `node_instance`, `aux_job`, `aux_instance`,
+  `mountpoint`.
+- **Metric coverage:** all 10 `postgres_exporter` SQL contract metrics
+  (`pgrust_connections_current/max`, `pgrust_admission_gate_waiters`,
+  `pgrust_active_queries_over_60s`, `pgrust_checksum_failures_total`,
+  `pgrust_replication_lag_seconds`,
+  `pgrust_replication_streaming_standbys/expected_standbys`,
+  `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing`); all 29
+  native `pgrust_instance_aux_*` gauges from
+  `crates/backend/postmaster/instaux/src/metrics.rs` (W195 live scrape
+  observed 26; `lag_bytes`/`lag_ms`/`term` are conditional) plus 2
+  bridge-only timestamps; all 26 watcher textfile metrics (healthcheck exit
+  code/history, crash/memory counters, admission-stats queue/gate gauges and
+  timeout counter, slow-query counter, 5 disk gauges, TLS expiry, 6
+  backup/restore/PITR exit/success gauges, watcher last-run); host
+  `node_filesystem_*`, `node_memory_*`, `node_systemd_unit_state`, and `up`.
+  Thresholds mirror `alerts.yml` where an alert exists (healthcheck 1/2,
+  connections 80%/90%, disk/inodes 80%/90%, host memory used 90%/95%,
+  replication lag 30s/300s, TLS expiry 14d/3d, backup stale 26h,
+  restore 8d, PITR 92d, slow-query >10/10m, etc.).
+- **Provisioning/import notes:** `deploy/monitoring/dashboards/README.md`
+  documents scrape/job label assumptions matching this repo
+  (`job=pgrust`, `node_job=node`, `aux_job=pgrust-aux` or `node` with aux
+  bridge, `mountpoint=/var/lib/pgrust`), variable behavior, metric-to-panel
+  and alert mapping, file-provisioning/import steps, and limits.
+  `deploy/monitoring/dashboards/dashboards-provisioning.yaml` is an example
+  Grafana file-provisioning provider with no credentials/secrets.
+- **Validator:** `scripts/ops/test_monitoring_dashboards.py` (stdlib Python
+  only) parses the dashboard and checks JSON/schemaVersion/uid/title/tags,
+  unique panel ids, grid bounds/overlap, non-empty targets/refIds/exprs,
+  datasource/template-variable references, secret-like keys/values, full
+  contract coverage, and every metric/identifier in every expression against
+  source-parsed allowlists (`alerts.yml` expressions,
+  `postgres_exporter.yml`/`metrics_queries.sql` SQL metrics,
+  `instaux/src/metrics.rs` native gauges, `pgrust_aux_bridge.py` bridge
+  timestamps, `pgrust_metrics_watcher.py` watcher metrics, `node_*`/`up` from
+  alerts) with explicit expected-contract equality checks (fail closed on
+  missing/misnamed/drifted metrics). It optionally runs
+  `promtool check rules` over a temporary rule file containing every dashboard
+  expression; local `promtool` was absent in W217 so the run printed an
+  explicit `SKIP (promtool not available locally)` and completed static
+  validation. As an additional optional check, the cached digest-pinned
+  `prom/prometheus@sha256:a6f2ddb4...` image was run with `promtool check rules`
+  on a generated 78-rule file: **SUCCESS: 78 rules found** (container-only
+  evidence; the validator still prints explicit SKIP when local `promtool` is
+  absent). `--self-test` mutation checks **9 passed, 0 failed**
+  (bad JSON, unknown/generic metric, duplicate id, undefined variable,
+  hardcoded datasource, secret value, grid bounds, missing required metric).
+  `deploy/monitoring/tests/test_dashboards.py` wraps the validator in the
+  existing unittest discovery.
+- **Validation commands (W217 run):**
+  - `python3 scripts/ops/test_monitoring_dashboards.py --json` — **PASS**,
+    contract `sql=10 native_aux=29 bridge_only=2 watcher=26 alert_exprs=39
+    allowed=75`, dashboard `panels=53 targets=78 metrics=75`, `promtool: SKIP
+    (promtool not available locally)`.
+  - `python3 scripts/ops/test_monitoring_dashboards.py --self-test` —
+    **9 passed, 0 failed**.
+  - `python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v`
+    — all tests pass (existing monitoring/bridge/watcher/healthcheck plus
+    3 new dashboard validator tests).
+  - `bash scripts/ops/test_observability_live_drill.sh` — 13/13 pass
+    (unchanged drill contract).
+  - `scripts/ci/verify-all.sh --lane doc-paths`, `--lane script-lint`,
+    `--lane security-ratchet` — PASS (no `verify-all.sh`/workflow edits;
+    main agent may wire `python3 scripts/ops/test_monitoring_dashboards.py`
+    into `script-dry-runs`; unittest discovery already covers it through
+    `deploy/monitoring/tests/test_dashboards.py`).
+- **Evidence:**
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w217-monitoring-dashboards/`
+  (`README.md`, validator logs/JSON, `--self-test` log, unittest log, shell
+  test log, gate logs, `sha256sums.txt`, `metric-inventory.txt`).
+- **Remaining gaps after W217:** no live Grafana server/datasource
+  provisioning/render/screenshot/browser UI (static validation only); no
+  recording rules; no optional `queries.sql` extension/memory-broker dashboard
+  panels; still single-dev-host verification / no multi-host or clean-host
+  Grafana+Prometheus deployment, no x86_64 or hosted CI run; live
+  Alertmanager notification receivers/clustering/HA remain operator
+  deployment concerns. Dashboard panels intentionally show "No data" when an
+  optional source (aux mTLS, standbys, admission-stats NOTICE schedule, drill
+  reports) is not deployed.

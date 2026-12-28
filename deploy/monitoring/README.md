@@ -1,13 +1,15 @@
 # pgrust Monitoring Deployment (postgres_exporter + watcher)
 
-pgrust has **no always-on built-in exporter for SQL-backed `pgrust_*` metrics
-and no bundled dashboards**. The opt-in `pgrust.instance_aux` mTLS listener now
-also serves a native read-only Prometheus text `GET /metrics` endpoint for
+pgrust has **no always-on built-in exporter for SQL-backed `pgrust_*` metrics**.
+The opt-in `pgrust.instance_aux` mTLS listener now also serves a native
+read-only Prometheus text `GET /metrics` endpoint for
 `pgrust_instance_aux_*` gauges (off by default, trusted client certificate
 required, no plaintext mode). This directory contains the missing
 exporter/wrapper layer that turns verified SQL views and operational signals
 into the `pgrust_*` contract metrics referenced by
-`deploy/monitoring/alerts.yml`:
+`deploy/monitoring/alerts.yml`, plus (W217) Grafana dashboard artifacts under
+`deploy/monitoring/dashboards/` (statically validated; live Grafana rendering
+not yet run):
 
 | File | Purpose |
 |---|---|
@@ -23,7 +25,11 @@ into the `pgrust_*` contract metrics referenced by
 | `alertmanager_webhook_receiver.py` | Stdlib loopback webhook receiver used **only** by the live drill to capture Alertmanager payloads to a JSONL evidence file. Not a production receiver. |
 | `pgrust-watcher.service`, `pgrust-watcher.timer` | Example systemd oneshot service + 30s timer for the watcher. |
 | `pgrust-aux-bridge.service`, `pgrust-aux-bridge.timer` | Example systemd oneshot service + 15s timer for the mTLS aux bridge. |
+| `dashboards/pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39; W217): 53 panel entries (5 rows + 48 stat/timeseries panels, 78 PromQL targets), 8 template variables, covering all 10 SQL contract metrics, all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, host capacity, and `up`. No secrets/hardcoded datasource uid. |
+| `dashboards/dashboards-provisioning.yaml` | Example Grafana file-provisioning provider (path `/var/lib/grafana/dashboards/pgrust`; no credentials). |
+| `dashboards/README.md` | Dashboard scrape/job label assumptions, variables, metric-to-panel/alert mapping, provisioning/import steps, validation, limits. |
 | `tests/test_monitoring.py` | Stdlib unittest regression suite (fixture + local mTLS mock HTTPS server + watcher fixture/log + healthcheck process-selection tests). |
+| `tests/test_dashboards.py` | Stdlib unittest wrapper invoking the W217 dashboard validator and its fail-closed self-tests. |
 | `tests/alerts_unit_tests.yml` | `promtool test rules` cases for all 39 alert expressions/labels/severities/annotations plus a healthy no-alert baseline (W178). |
 | `alerts.yml` | Prometheus alert rules with source/availability comments. |
 | `queries.sql` | Broader read-only observability SQL for `psql` / evidence capture. |
@@ -37,20 +43,27 @@ filesystem/memory/systemd alert rules).
 > catalog (`crates/bin/initdb/share/system_views.sql`) and `queries.sql`; the
 > YAML, watcher, and aux bridge were validated with syntax/parse checks, a
 > local temporary mTLS mock HTTPS server and synthetic-artifact smoke tests
-> (see §5). A live Linux aarch64 validation (pgrust 0.4-beta full-fast-profile,
+> (see §6). A live Linux aarch64 validation (pgrust 0.4-beta full-fast-profile,
 > `postgres_exporter` 0.21.1, Prometheus/promtool 3.17.0, live watcher /
 > healthcheck, and live opt-in `instance_aux` mTLS bridge) was then recorded
 > in `docs/production/observability-live-results.md`; no SQL or config fixes
-> were needed (plus a W178 healthcheck process-detection fix noted in §6).
+> were needed (plus a W178 healthcheck process-detection fix noted in §7).
 > W100 added the native read-only `instance_aux` `GET /metrics` endpoint
 > (local Rust unit/compiled-e2e tests); W178 then live-validated it with a real
 > Prometheus 3.17.0 mTLS scrape (26 gauges, stability window, 0 alerts), plus
 > default-off behavior, rejection paths, live healthcheck/watcher,
 > `postgres_exporter` ingestion, and `promtool test rules` for all 39 alerts
 > in the disposable `live_observability_drill.sh` workflow (see the W178
-> section in the live results doc). Run the same checks on your scratch server
-> before depending on deployment-specific privileges, replication, or optional
-> views.
+> section in the live results doc). W217 added the Grafana dashboard artifacts
+> under `dashboards/` with a deterministic stdlib validator
+> (`scripts/ops/test_monitoring_dashboards.py`) that checks JSON/schema/layout,
+> datasource and template-variable references, every metric/expression against
+> the parsed source contracts (10 SQL, 29 native aux, 26 watcher + bridge
+> timestamps, `node_*`/`up` from alerts), full contract coverage, secret-like
+> content, and optional `promtool check rules`; it was validated statically
+> only (no live Grafana server/render). Run the same checks on your scratch
+> server before depending on deployment-specific privileges, replication, or
+> optional views.
 
 ---
 
@@ -655,7 +668,58 @@ All alerts in `alerts.yml` are accounted for:
 
 ---
 
-## 5. Validation commands
+## 5. Grafana dashboards (W217)
+
+`deploy/monitoring/dashboards/pgrust-overview.json` is the shipped production
+dashboard for the metric contracts above. Full details (variables, per-panel
+metric/alert mapping, thresholds, provisioning, limits) are in
+`deploy/monitoring/dashboards/README.md`; key points:
+
+- **Job assumptions:** default variables `job=pgrust` (postgres_exporter
+  scrape; `PgrustInstanceDown` uses `up{job="pgrust"}`), `node_job=node`
+  (node_exporter + textfile collector for watcher metrics and host
+  `node_*`), `aux_job=pgrust-aux` (direct mTLS native `GET /metrics`; set
+  `aux_job=node`/`aux_instance=<node target>` if using the aux bridge
+  textfile), `mountpoint=/var/lib/pgrust` (host filesystem panels). Variables
+  `instance`, `node_instance`, `aux_instance` are multi-select/All filters;
+  `datasource` is a Prometheus datasource picker referenced as `${datasource}`
+  everywhere (no hardcoded uid/credentials). All SQL panels include
+  `job=~"$job", instance=~"$instance"`, watcher/host panels include
+  `job=~"$node_job", instance=~"$node_instance"`, and aux panels include
+  `job=~"$aux_job", instance=~"$aux_instance"`.
+- **Provisioning:** copy `deploy/monitoring/dashboards/pgrust-overview.json` to
+  `/var/lib/grafana/dashboards/pgrust/` and
+  `deploy/monitoring/dashboards/dashboards-provisioning.yaml` to
+  `/etc/grafana/provisioning/dashboards/pgrust.yaml` (adjust paths), configure
+  the Prometheus datasource separately in Grafana (keep credentials outside
+  this repo), then reload Grafana. Manual UI import also works: select the
+  Prometheus datasource when prompted; uid is `pgrust-overview`.
+- **Thresholds:** panel visual thresholds mirror `alerts.yml` where an alert
+  exists (healthcheck 1/2, connections 80%/90%, disk/inodes 80%/90%, host
+  memory used >90%/>95%, replication lag 30s/300s, TLS expiry 14d/3d, backup
+  stale 26h, restore stale 8d, PITR stale 92d, slow queries >10/10m, crash
+  events >0, etc.). Alert rules remain the alerting source of truth.
+- **Validation:** `python3 scripts/ops/test_monitoring_dashboards.py` (and
+  `--self-test`, `--json`) validates statically; explicit `SKIP` is printed
+  when local `promtool` is absent (W217 also checked the generated 78-rule
+  expression file with digest-pinned container `promtool check rules`:
+  `SUCCESS: 78 rules found`). It checks all dashboard PromQL expressions
+  against parsed metric allowlists from `alerts.yml`,
+  `postgres_exporter.yml`/`metrics_queries.sql`,
+  `crates/backend/postmaster/instaux/src/metrics.rs`,
+  `pgrust_aux_bridge.py`, and `pgrust_metrics_watcher.py`, and requires all
+  10 SQL, 29 native aux, 26 watcher, and 2 bridge timestamp metrics to be
+  covered. `tests/test_dashboards.py` runs it in the existing
+  `deploy/monitoring/tests` unittest discovery.
+- **Limits:** static validation only in W217; no live Grafana server,
+  datasource provisioning, rendering/screenshot, or browser run; no recording
+  rules; optional `queries.sql` extension/memory-broker panels not included;
+  metrics stay absent (panels show No data) until the corresponding exporter,
+  textfile/aux/mTLS source and report wiring are deployed.
+
+---
+
+## 6. Validation commands
 
 ```bash
 # Shell syntax/lint
@@ -676,10 +740,15 @@ python3 -m py_compile deploy/monitoring/pgrust_metrics_watcher.py \
 ruby -ryaml -e 'YAML.load_file("deploy/monitoring/alerts.yml"); YAML.load_file("deploy/monitoring/postgres_exporter.yml"); puts "YAML OK"'
 python3 -c 'import yaml; [yaml.safe_load(open(p)) for p in ("deploy/monitoring/alerts.yml","deploy/monitoring/postgres_exporter.yml")]' 2>/dev/null || true
 
-# Bridge + watcher + healthcheck-process unit/fixture/mTLS-mock regressions
+# Bridge + watcher + healthcheck-process + dashboard unit/fixture/mTLS-mock regressions
 python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v
 deploy/monitoring/pgrust_aux_bridge.sh --help
 deploy/monitoring/pgrust_metrics_watcher.sh --help
+
+# Dashboard static validation (stdlib; explicit promtool SKIP if absent)
+python3 scripts/ops/test_monitoring_dashboards.py
+python3 scripts/ops/test_monitoring_dashboards.py --self-test
+python3 scripts/ops/test_monitoring_dashboards.py --json
 
 # W178 offline tests + disposable Docker live drill (no host ports; pinned images)
 bash scripts/ops/test_observability_live_drill.sh
@@ -742,7 +811,7 @@ commands are in `docs/production/observability-live-results.md`.
 
 ---
 
-## 6. Known gaps and limitations
+## 7. Known gaps and limitations
 
 - **Live validation is a single disposable Linux primary:** all 39 rules pass
   `promtool check rules` and load in Prometheus 3.17.0; W58/W101/W178
@@ -757,7 +826,9 @@ commands are in `docs/production/observability-live-results.md`.
   `for: 2m` unchanged), and positive standby replication metrics from a
   `pg_basebackup`-cloned pgrust hot standby (streaming=1, lag gauge,
   WAL-receiver=1; the exporter role needs REPLICATION visibility for
-  `pg_stat_replication` rows). Still unvalidated here: dashboards,
+  `pg_stat_replication` rows). W217 shipped statically validated Grafana
+  dashboards (`dashboards/pgrust-overview.json` + provisioning example); still
+  unvalidated here: live Grafana server/datasource provisioning/rendering,
   multi-host/clean-host deployments, real notification receivers, and
   x86_64/hosted CI. Confirm view
   population/privileges on your own scratch server.
