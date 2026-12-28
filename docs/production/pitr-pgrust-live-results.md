@@ -2710,17 +2710,128 @@ synthetic coverage only here), production-scale RTO/RPO, offsite/immutable
 transport + encryption, x86_64/hosted CI/scheduled pgrust-mode timers.
 Not production PITR evidence.
 
+## W194 addendum — pg_checksums all-zero future WAL segment discovery (2026-12-24)
+
+Status: W194 fixes the W192 NBD power-loss drill finding that
+`pg_checksums --check --wal-dir` rejected a clean all-zero future WAL segment
+(`000000010000000000000002`) with `invalid WAL page magic 0x0000` (evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/evidence-drop/powercut-drop-uncommitted-checksums.err`;
+the drill had worked around it by deleting the zero segment before the
+read-only check). Root cause: WAL-directory discovery read the segment size
+from every segment's first long page header and rejected magic `0x0000`
+before any scan, so a preallocated future segment failed discovery even
+though it contains no records.
+
+Semantics (implemented in `crates/bin/pg_checksums/src/wal.rs`
+`classify_segment`/`scan_wal_dirs`, shared by the FILE_REF binding, XACT WAL
+evidence, WALGEN binding, and `--repair-walgen` paths):
+
+- A segment whose every byte is zero is a future/uninitialized segment. When
+  it trails the last initialized segment of its timeline it is skipped with a
+  `skipped all-zero WAL segment ...` diagnostic and counted as
+  `Columnar WAL zero segments skipped` (`WALGEN skipped all-zero WAL segments`
+  for `--repair-walgen`), like a clean zero tail.
+- An all-zero segment followed by an initialized segment on the same timeline
+  is a fatal `missing_records` gap. WAL insert proceeds in segment order, so
+  a later initialized segment proves records were written through the zero
+  segment and skipping it could hide records needed for binding.
+  `pg_control` stores no checkpoint-end/insert LSN (only the checkpoint redo
+  lower bound), so such a segment cannot be proven preallocation beyond the
+  checkpoint end; fail closed.
+- Partially zero segments (zero magic with any nonzero byte), nonzero bad
+  magic, and invalid segment sizes keep the typed `invalid WAL page magic` /
+  segment-size failures. A zero segment with the wrong file length fails
+  typed. Segment size is taken from any initialized segment, else a previous
+  `--wal-dir`, else inferred from the zero files' lengths.
+- The W154 recycled/stale-page resume inside initialized segments (clean
+  zero tail in segment N, initialized segment N+1 scanned) is unchanged;
+  classification only removes all-zero files from run grouping.
+
+Tests: 4 new CLI tests in `crates/bin/pg_checksums/tests/cli.rs` (trailing
+zero segments pass+summary including an only-zero directory; zero-before-valid
+gap rejection; nonzero bad-magic and partially-zero rejection; repair gap
+refusal with byte-identical snapshot plus trailing-zero repair success).
+`cargo test -p pg_checksums_cli`: **72 CLI + 25 unit pass** (was 68+25);
+`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean.
+
+Live validation (Docker `postgres:18 --network none`, Linux aarch64 binary
+built in `w168-arm64-builder:rust1.96`; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w194-zero-wal/` with
+`live_drill.sh`/`live_run.log`): native PG18 cluster, `initdb
+--data-checksums`, seeded/switched/checkpointed and cleanly stopped.
+pgrust `pg_checksums --check` on the normal PGDATA passed with and without
+`--wal-dir=pg_wal` (no regression; native `pg_checksums` control also rc=0).
+Appending a synthetic all-zero segment `000000010000000000000004` (16 MiB) to
+a copy of `pg_wal` then passed rc=0 with
+`skipped all-zero WAL segment "...0004" ...` and
+`Columnar WAL zero segments skipped: 1`. Reference behavior: native
+`pg_waldump` reading sequentially stops at the clean zero tail inside the
+last initialized segment (`invalid record length ... got 0`, rc=1); the
+offline binding scanner's clean-tail treatment is the declared pgrust
+semantics from W154, now extended to whole trailing zero segments.
+
+Remaining: W192-style NBD power-loss rerun with the fixed binary (the
+artifact drill used a delete-the-segment workaround) is not re-run here;
+x86_64/hosted CI and scale remain open as elsewhere in this document.
+
+## W196 by-reference `.pgrc` live self-PITR cadence (2026-12-24)
+
+W196 closes the W190 by-reference live-cadence gap (W190 live run had
+`pgrc_archive_parts=0`, inline WAL `.pgrc` parts only).
+
+- **Validator fix (`pitr_cadence.sh`):** `validate_pgrc_part` previously
+  accepted only `PGRC2FMT`/`PRC2` part files. A real by-reference flush also
+  archives its `PRCS` sidecars (payload length at offset 24, kind 1..8 at
+  offset 36, version 1 at offset 40, `48+payload+4 == size`) and `PRCB`
+  bankstats plane (version 1 at offset 4, `meta_len` u64 at offset 32,
+  `48 <= meta_len <= size`); those were rejected as corrupt. Structural
+  validation now covers all three kinds per `pgrc_format`; byte-level
+  CRC/content binding stays `pg_checksums`'/the loader's job.
+- **Count assertion:** new `--expect-pgrc-archive-parts N` (env
+  `PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`, `--mode pgrust` only, rejected
+  with native mode) fails closed exit 1 on any exact-count mismatch in
+  check/verify-only/full modes and is recorded in JSON/Markdown/history
+  (`pgrc_archive_parts_expected`, `pgrc_archive_parts_ok`) and the dry-run
+  plan line (`pgrc_parts_expected=`).
+- **Live fixture** (`postgres:18 --network none`, non-root `postgres`, W168
+  arm64 `main_main/full` artifact, source GUCs `pgrc_parts_in_wal=reference`,
+  `pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`; 3000 pre-backup events /
+  3 spool parts in PGDATA; official `pg_basebackup -X none` with WALGEN
+  `2 756 / 3 756`): 26 by-reference `.pgrc` archive parts (26 `FILE_REF`,
+  22 `TABLE_DIR_GEN` records via bundled `pg_waldump`), 7 WAL segments,
+  34 archive files. **9 checks PASS / 0 failed, 8 negatives PASS / 0
+  failed:** `--check`/`--verify-only --expect-pgrc-archive-parts 26` PASS
+  (RPO 1 s), full target-time drill PASS (`pgrc_parts=26`, `marker=2`,
+  `events=3`, RTO 2 s/recovery 2 s), direct `pitr_drill.sh` keep PASS,
+  restored PGDATA `pg_checksums --check --pgrc-archive --wal-dir` PASS,
+  history pre-existing line preserved (`lines=4`, mode 0600); negatives:
+  missing gate exit 3, corrupt archive part (`...0001.00802690.pgrc`),
+  removed archive part count mismatch (`expected=26 found=25`), removed
+  part full-drill typed `FILE_REF` failure, WALGEN publisher mismatch
+  (757 vs manifest), `pg_checksums` corrupt/missing archive part exit 1.
+  Reports/history keep `experimental=true`, `production_supported=false`;
+  this remains gated experimental evidence, not production PITR.
+- **Offline:** `test_pitr_cadence.sh` **141 passed** (was 130; adds
+  PRCB/PRCS structural accept/reject, exact/mismatch/no-expect-count, and
+  gate/native-rejection cases); `test_pitr_drill.sh` 89 cases unchanged.
+  Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`
+  (`live_validation.sh`, `live-run.log`, `live/`, `artifacts/`).
+- **Remaining:** production-scale/large-archive RTO/RPO SLA, external
+  immutable offsite + encryption/HSM/KMS, archive retention cadence,
+  x86_64/hosted CI and scheduled pgrust-mode timer firing. Native PG18
+  remains the production PITR path.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
 - `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases; W190 offline pgrust self-restore cases bring it to 89)
-- `scripts/ops/pitr_cadence.sh` + `scripts/ops/test_pitr_cadence.sh` (W185 native cadence, 100 cases; W190 gated pgrust self-PITR mode, 130 cases)
+- `scripts/ops/pitr_cadence.sh` + `scripts/ops/test_pitr_cadence.sh` (W185 native cadence, 100 cases; W190 gated pgrust self-PITR mode, 130 cases; W196 by-reference validation + count assertion, 141 cases)
 - `scripts/replication/walgen_lifecycle_drill.sh` (W152 WALGEN lifecycle/hot-standby/failover/recovery-negative drill with `--check`)
 - `scripts/replication/test_replication_drills.sh` (W152 adds 15 WALGEN drill offline cases; 49 total)
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)
 - `scripts/ops/walgen_fault_repair_drill.sh` and `scripts/ops/test_walgen_fault_repair_drill.sh` (W155/W158 live publish/repair-fault drill with `--check`/`--json-report` + 23 offline cases)
 - `scripts/ops/filesystem_fault_drill.sh`, `scripts/ops/test_filesystem_fault_drill.sh` and `scripts/ops/filesystem_fault_drill.Dockerfile` (W161 privileged-Docker loop/dm-linear/dm-error ext4 ENOSPC + block EIO + SIGKILL/detach-remount drill, 23 offline cases; WALGEN aborted-publish recovery normalization fix)
-- `crates/bin/pg_checksums/src/{main,repair,walgen,wal,xact}.rs` (W154/W155/W158/W165/W188 WALGEN binding, `--repair-walgen` offline repair mode/write-fault hardening, offline `pg_xact`/`pg_subtrans`/`pg_twophase` + correlated RM_XACT WAL aborted-publisher classification)
+- `crates/bin/pg_checksums/src/{main,repair,walgen,wal,xact}.rs` (W154/W155/W158/W165/W188 WALGEN binding, `--repair-walgen` offline repair mode/write-fault hardening, offline `pg_xact`/`pg_subtrans`/`pg_twophase` + correlated RM_XACT WAL aborted-publisher classification; W194 all-zero future WAL segment discovery)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
 - `scripts/ci/experimental_report.py` (W134 workflow report validators; W153 `self-pitr` full-feature library-extension coverage fail-closed check; W158 `walgen-fault-repair` report validator)
 - `docs/runbooks/backup-restore-pitr.md`

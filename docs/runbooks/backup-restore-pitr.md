@@ -1584,6 +1584,23 @@ This fixture used inline WAL `.pgrc` parts (0 by-reference archive parts);
 by-reference live cadence, production-scale timing, offsite/encryption,
 x86_64/hosted CI and scheduled pgrust-mode timer firing remain open.
 
+W196 closes the by-reference gap (2026-12-24): a real by-reference source
+(`pgrc_parts_in_wal=reference`, `pgrc_archive_parts=on`,
+`pgrc_ref_min_bytes=1`) archives `.pgrc` parts plus `PRCS` sidecars and
+`PRCB` bankstats, so `validate_pgrc_part` now accepts all three
+structural kinds (not just `PGRC2FMT`/`PRC2` parts). Add
+`--expect-pgrc-archive-parts N` (`--mode pgrust` only, env
+`PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`) to fail closed on a part-count
+mismatch in check/verify-only/full modes. Live validation: 26 archived
+parts, gated `--verify-only --expect-pgrc-archive-parts 26` PASS (RPO
+1 s), full drill PASS (RTO 2 s/recovery 2 s), restored
+`pg_checksums --check --pgrc-archive --wal-dir` PASS, 8 negatives fail
+closed (missing gate, corrupt/removed part, typed `FILE_REF` drill
+failure, WALGEN mismatch, checksums corrupt/missing archive); offline
+`test_pitr_cadence.sh` 141 cases pass. Still gated experimental and not
+production PITR; scale timing, immutable offsite/encryption, retention,
+x86_64/hosted CI and scheduled pgrust-mode timer firing remain open.
+
 ## 6. RPO/RTO definitions and recording
 
 - **RPO (Recovery Point Objective):** maximum acceptable amount of data loss

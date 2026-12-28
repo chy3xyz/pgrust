@@ -320,7 +320,7 @@ wiring remain open/NEEDS-VERIFICATION; evidence outside repo under
 | **W186** | `crates/backend/storage/ipc/latch/src/{lib.rs,tests.rs}` (timeout drain at WaitLatch/WaitLatchOrSocket entry), `crates/backend/replication/syncrep/src/lib.rs` (SyncRepWaitForLSN error-path cancel cleanup), `docs/runbooks/replication-failover.md`, `docs/production/{replication-live-results,GOALS,README,verification-gaps}.md` | Fixed lost timeout wakeup in SyncRep wait: timeout posted before ResetLatch was swallowed and WaitLatch parked; old W168 artifact reproduced 1/8 hang (8000-savepoint COMMIT PREPARED, statement_timeout=1ms, rc=124, waiter queued, prepared txn left), fixed 8/8 warnings/local commit (~5-10ms); native PG18.7 matrix verified normal commit statement_timeout ignored, cancel/terminate/disconnect/2PC timeout warning+local commit, timeout=0 blocks, checksum `7:c7c1a24dd67927e4f4d201563fad0fb4` primary=standby; Rust latch regression test added; Linux arm64 build/tests/security-ratchet/doc-paths/script gates pass; remaining single-host arm64 only, no x86_64/hosted CI/production HA; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/` |
 | **W193** | `scripts/replication/ha_multicontainer_drill.sh` (`syncrep_timeout_semantics` stage + report block), `scripts/ci/experimental_report.py` (`ha-multicontainer` strict validation), `scripts/replication/test_ha_multicontainer_report.py` (17 tests), `scripts/replication/test_replication_drills.sh` (114 tests), `scripts/ci/verify-all.sh` comments, `docs/runbooks/replication-failover.md`, `docs/production/{replication-live-results,GOALS,README,verification-gaps}.md` | Incorporated W186 SyncRep timeout/cancel C semantics as a repeatable live multi-container HA drill stage: standby container network-disconnect, normal sync commit `statement_timeout=500ms` ignored/blocked then cancel local (observed 1366ms, cancel 53ms), `COMMIT PREPARED` 500ms warning+local (571ms), `5x` 8000-savepoint `COMMIT PREPARED` `statement_timeout=1ms` all warnings+local 51..58ms no hang, `waiters_final=0`/`prepared_final=0`; cancel/terminate/client-disconnect warnings/local commit/backend state; pre-resume primary=9 rows/standby=0, post-resume sync+row 930, rows checksum `10:fe4fcb72...` full checksum `18:79782577...` matched, no silent ack; strict fail-closed validator rejects hang/missing warning/leftovers/silent ack (old reports rejected); full live drill PASS 32s on W186 arm64 artifact (tar `b12554f3...e97662`), validator PASS, cleanup 0/0/0; no Rust bug/change, no workflow edit; remaining single Docker host/arm64 only, no x86_64/hosted CI/production HA; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/` |
 | **W4** | `SECURITY.md`, `deny.toml`, `docs/security/threat-model.md`, `docs/security/hardening.md`, `deploy/security/pg_hba.conf.template`, `deploy/security/postgresql.hardening.conf` | Static baseline; fill SECURITY.md placeholders; run online cargo-deny/cargo-audit; live TLS/auth/hardening validation; external audit absent. |
-| **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md`; W178 `live_observability_drill.sh`, `live_observability_check.sh`, `tests/alerts_unit_tests.yml`, `scripts/ops/test_observability_live_drill.sh` | Live Linux Docker validation W58/W101/W178 (healthcheck/watcher/exporter/Prometheus/mTLS native `/metrics`, 39 promtool alert unit tests); contract metrics still need external exporter/textfile/log pipeline at runtime, no always-on built-in metrics/health HTTP endpoint (optional off-by-default mTLS `instance_aux` only); watcher textfile/Alertmanager/real standby/dashboards/hosted CI open. |
+| **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md`; W178 `live_observability_drill.sh`, `live_observability_check.sh`, `tests/alerts_unit_tests.yml`, `scripts/ops/test_observability_live_drill.sh` | Live Linux Docker validation W58/W101/W178 (healthcheck/watcher/exporter/Prometheus/mTLS native `/metrics`, 39 promtool alert unit tests); contract metrics still need external exporter/textfile/log pipeline at runtime, no always-on built-in metrics/health HTTP endpoint (optional off-by-default mTLS `instance_aux` only); W195 live-validated real node_exporter textfile scrape (watcher exit_code 0/2), Alertmanager firing+resolved webhook (test-copy `for: 0s`, prod `for: 2m`), and standby replication metrics (streaming=1/lag/WAL-receiver=1) in the same loopback Docker drill; dashboards, multi-host/clean-host, x86_64/hosted CI, real notification receivers open. |
 | **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `scripts/replication/ha_splitbrain_drill.sh`, `scripts/replication/sync_replication_drill.sh`, `scripts/replication/test_replication_drills.sh`, `docs/runbooks/replication-failover.md`, `docs/production/replication-live-results.md` (W25/W125/W127/W140/W142/W148/W150) | Live macOS W25 and Linux W125/W127/W140/W142/W148/W150 results recorded: logical subscriber, physical streaming, experimental pgrust promotion/timeline bump/post-promote writes+checksums, bounded reconnect/stress, automated TLS/SCRAM drill, gated split-brain/fencing characterization, and synchronous replication (priority/quorum, on/remote_write/remote_apply, replay pause, SyncRep cancel, dead standby blocking, acked-commit RPO=0 across promotion, native PG18 primary -> pgrust sync standby, bounded sustained soak with pause/restart faults, pgrust primary -> native PG18.7 sync standby, W150 cascading async-only sync standby + repeated timeline 1->2->3 promotion chain, 120 s trust / 60 s TLS soak, W163 single-host quorum+fencing simulation, W167 real kernel netns/veth/tc netem/iptables DROP partition drill with live PASS in privileged disposable container, W170 experimental automatic failover state machine with local process-stop fencing only: positive fence-confirmed-before-promote, NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals, rebuild/rejoin, live PASS; W181 multi-container Docker HA/quorum/container-stop fencing drill with real container network partition, container_stop fence confirmed before promote, client retry, rebuild/rejoin and NO_MAJORITY/STALE_EPOCH/FENCE_UNCONFIRMED refusals, live PASS single Docker host only); promotion/failover remains gated/experimental, HA fencing/quorum manager/automatic failover/production sync HA/multi-host network load/long-duration soak/release/x86_64/CI wiring and advanced logical features remain open; native PG18 remains source of truth. |
 | **W7** | `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh`, `scripts/ops/native_pg_migrate.sh`, `scripts/ops/test_native_pg_migrate.sh` | Policy open questions partly resolved (W173 v0.3.1→v0.4 uses v0.3 server + official PG18 pg_dump; W174 native logical interop resolved; W177 metadata/globals closure resolved for both scripts; format-spec docs/extension lifecycle/cross-version marker bump remain open); W173 recorded real v0.3.1→v0.4 logical upgrade, direct-start refusal, columnar handling, failed-restore safety and same-format swap/rollback; W174 native PG18.7 <-> pgrust 0.4 logical migration live-validated (non-UTF8 refusal, columnar fail-closed default/`--convert-columnar-to-heap`, `--globals`); W177 live-validated `--globals --metadata` fidelity (roles/role settings, DB owner/ACL/comment/settings, schema/table/view/sequence/function owners/grants/comments, publications, LOs/extensions) both directions plus fail-closed guards for non-default tablespaces, replication slots/subscriptions (38 offline tests then); W191 adds explicit `--tablespace-map/--tablespace-dir` placement migration and redacted 0600 slot/subscription manifest plans (manual recreate, never auto-copied), live-validated both directions with 68 offline tests; production cutover/TLS/password-login (drill-passed, small-scale)/slot-subscription auto-recreate/large-scale/x86_64/hosted CI remain **NEEDS-VERIFICATION**. |
 | **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `scripts/soak/soak_long.sh`, `scripts/soak/linux_container_soak.sh`, `scripts/soak/soak_ci_report.py`, `scripts/soak/test_soak_long.sh`, `.github/workflows/soak-ci.yml`, `docs/production/soak-and-connection-testing.md` | Harness/methodology + offline dry-run/status/collect/interrupt/report self-tests; W145 adds bounded weekly+manual hosted soak lane (10m default, 1k idle + 64 active, disposable `postgres:18`, report-only thresholds by default, `soak-report` artifacts; local Docker validation only, hosted dispatch pending; NOT a 24h/72h replacement); W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak, which was gap-tainted (960s host/VM suspend) and ended early (~1h30m) when OrbStack VM slept/restarted (output preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/`); W139 hardened the wrappers, wired offline tests into `script-dry-runs`, and started run `w139-soak-24h-clean` under host `caffeinate`, which `pmset -g log` later showed was gap-tainted by Clamshell Sleep at 02:39:34Z–06:22:43Z (13,389s sleep episode; `max_gap_s=13349`) despite caffeinate; W169 adds `host_wake_guard.sh` preflight/watch/verify-log and offline `test_host_wake_guard.sh` wired into `script-dry-runs` (owner must fix lid/AC or use dedicated wake-safe host before clean rerun); no completed clean 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
@@ -2126,6 +2126,22 @@ host `~/.cargo` not mounted writable):
   parsed, true power-loss/dm-flakey, multi-node fencing/scale soak, x86_64/
   release and hosted Actions dispatch open.
 
+- **W194 pg_checksums all-zero future WAL segment discovery:** fixes the W192
+  NBD drill finding (`invalid WAL page magic 0x0000` on clean all-zero
+  segment `...0002`). WAL discovery now classifies segments before grouping:
+  trailing all-zero segments per timeline are skipped/counted
+  (`Columnar WAL zero segments skipped`, repair analogue) with a diagnostic;
+  a zero segment followed by an initialized same-timeline segment is a fatal
+  `missing_records` gap (no checkpoint-end LSN in `pg_control`); partially
+  zero/nonzero bad-magic/wrong-length segments keep typed failures; W154
+  recycled stale-page resume unchanged; shared by FILE_REF/XACT/WALGEN scan
+  and `--repair-walgen`. Tests `pg_checksums_cli` **72 CLI + 25 unit** pass,
+  fmt/clippy `-D warnings` clean; live Docker `postgres:18 --network none`
+  native PG18 checksummed cluster: normal PGDATA and `--wal-dir` PASS, plus
+  synthetic trailing 16 MiB zero segment skipped rc=0 (evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w194-zero-wal/`). Remaining:
+  W192 NBD rerun with fixed binary, x86_64/hosted/scale open.
+
 ### Item 6 follow-up W171 (2026-12-23)
 
 - **W171 long-soak final report cadence gap gate:** wired sample-cadence
@@ -2311,6 +2327,23 @@ host `~/.cargo` not mounted writable):
   (actual-host preflight, short clean watch dry-run, W139 saved-log verification
   FAIL, offline test output) is under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w169-soak-guard/`.
+
+### Item 5 follow-up W176 (2026-12-23)
+
+- **W176 cross-platform isolation closure + CI wiring hardening:** added
+  digest-pinned image defaults and `--platform` to
+  `scripts/ci/linux-full-regress.sh`, pinned `libpq5`/`libpq-dev` to
+  `18.7-1.pgdg13+5` in the isolation container, fixed rustup toolchain install
+  for registry-only isolated `--cargo-home` caches, preserved raw
+  SQL/isolation dirs in `--save-artifacts`, added the 38-check offline
+  `scripts/ci/test_linux_full_regress.sh` (wired into `script-dry-runs`), and
+  pinned `.github/workflows/linux-regress.yml` image env/`--platform`.
+  `nightly.yml`/`verify-all.sh`/`verification-gaps.md` no longer call the live
+  isolation runner absent; hosted Actions remain disabled (`HTTP 422`) so this
+  is local evidence only. Results (local Linux x86_64, bounded macOS arm64
+  host-guard blocker, isolated cache paths) are in
+  `docs/production/isolation-linux-results.md` and evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/`.
 
 ### Item 6 follow-up W168 (2026-12-23)
 
@@ -2510,6 +2543,33 @@ host `~/.cargo` not mounted writable):
   identifier tablespace names only; target tablespace dirs must be preserved/
   backed up with the target; large-scale/x86_64/release/macOS-Windows live,
   crash-during-create, production cutover/TLS remain open.
+
+### Item 6 follow-up W197 (2026-12-24)
+
+- **W197 migration fidelity tail:** both migration scripts gained
+  `--test-role-login USER:PASSFILE` (requires `--globals`; preserved
+  `rolpassword` hash equality source-vs-target plus live SCRAM login and
+  wrong-password rejection under a temporary target `pg_hba.conf` rule that
+  is restored/reloaded after; passwords env-only from passfiles, never
+  argv/logged; bootstrap superuser/duplicates/bad passfiles refused),
+  `--update-extensions` with always-on preflight `default_version` mismatch
+  WARN (post-restore `ALTER EXTENSION UPDATE` fail-closed for any extension
+  below target default; normally `pg_restore` creates at default so
+  `extensions_updated=0` while `extensions_upgraded` counts the change),
+  and `--pre-dump-check`/`--require-quiesced` (per-database
+  `pg_current_xact_id`/snapshot-xmin/open-transaction recording, mismatch
+  WARN, fail-closed on open writer transactions at check time; explicitly
+  not atomic cross-database snapshots). Live arm64 Docker both directions
+  (native PG18.7 <-> pgrust 0.4, W168 artifact): 2 SCRAM logins verified
+  each way, pgcrypto 1.3->1.4 + hstore 1.4->1.8 with data intact (genuine
+  standalone ALTER drill md5 unchanged), quiesced-negative and
+  wrong-password-negative fail closed with no target/`pg_hba` residue.
+  Offline `test_native_pg_migrate.sh` **86 passed** (was 68). Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w197-migration-extupdate/`
+  (`docs/production/upgrade-live-results.md` W197). Remaining: script-level
+  ALTER branch not triggered by normal `pg_restore` path; cross-DB
+  atomicity still manual (freeze writes/final dump); large-scale/x86_64/
+  hosted CI and production cutover/TLS remain open.
 
 ### Item 6 follow-up W175 (2026-12-23)
 
@@ -3135,3 +3195,34 @@ TLS client options.
   runbook backup-restore-pitr.md §5.5. Still open: by-reference `.pgrc`
   live cadence fixture, production-scale RTO/RPO, offsite/immutable +
   encryption, x86_64/hosted CI/scheduled pgrust-mode timers.
+
+### Item 6 follow-up W196 (2026-12-24)
+
+- **W196 by-reference `.pgrc` live self-PITR cadence:** closes the W190
+  by-reference live gap. `pitr_cadence.sh` `validate_pgrc_part` now validates
+  real spool/archive entries structurally: `PGRC2FMT`/`PRC2` parts, `PRCB`
+  bankstats (`version=1`, `meta_len` u64 bounds) and `PRCS` sidecars
+  (`payload_len`, kind 1..8, version 1, exact length); byte-level CRC stays
+  `pg_checksums`'/loader. New `--expect-pgrc-archive-parts N` (env
+  `PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`, `--mode pgrust` only) fails
+  closed exit 1 on count mismatch in every mode and is recorded in
+  JSON/Markdown/history/dry-run (`pgrc_archive_parts_expected`/
+  `pgrc_archive_parts_ok`). Offline `test_pitr_cadence.sh` **141 passed**
+  (was 130). Live `postgres:18 --network none` on the W168 arm64 full
+  artifact, by-reference source (`pgrc_parts_in_wal=reference`,
+  `pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`, 3000 pre-backup events,
+  3 spool parts): official `pg_basebackup -X none`, WALGEN `2 756 / 3 756`,
+  **26** archived `.pgrc` parts (26 `FILE_REF`, 22 `TABLE_DIR_GEN`), 7 WAL
+  segments; **9 checks PASS / 8 negatives PASS** — verify-only with
+  `--expect-pgrc-archive-parts 26` (RPO 1 s), full drill (RTO 2 s/recovery
+  2 s, `marker=2`, `events=3`), direct offline drill, restored
+  `pg_checksums --check --pgrc-archive --wal-dir` PASS, history 0600
+  preserved; negatives: missing gate rc=3, corrupt archive part, removed
+  part count mismatch, removed part typed `FILE_REF` drill failure, WALGEN
+  mismatch, checksums corrupt/missing archive. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`; details
+  in `docs/production/pitr-pgrust-live-results.md` (W196) and runbook
+  backup-restore-pitr.md §5.5. Still gated experimental
+  (`production_supported=false`), not production PITR: scale RTO/RPO,
+  immutable offsite/encryption, retention cadence, x86_64/hosted CI and
+  scheduled timer firing open.
