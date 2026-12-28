@@ -1009,6 +1009,17 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: deploy/monitoring/tests unittest OK"
+    if ! out="$(python3 scripts/ops/test_monitoring_dashboards.py --self-test 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_monitoring_dashboards.py --self-test failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^monitoring dashboards self-test: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_monitoring_dashboards.py did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: monitoring dashboard validator self-test OK"
 
     if ! out="$(bash scripts/ops/test_observability_live_drill.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
