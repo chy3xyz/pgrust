@@ -1328,6 +1328,32 @@ verify. It is not a verification pass.
   pruning/offsite transport/archiver alerting/scheduled timer firing remain
   operator-managed/open, basebackup/globals encryption/offsite open, verify
   requires quiescent archive; no pgrust Rust change.
+- W214 update: added `scripts/ops/basebackup_crypt.sh` (`backup`/`restore`/
+  `verify`/`--verify-backup`, passphrase AES-256-CBC/PBKDF2, manifest
+  `pgrust-basebackup-manifest-v1`, optional verified `--offsite-dir`/
+  `--offsite-immutable` 0444 + append-only `pgrust-basebackup-immutable-manifest-v1`,
+  `--offsite-chattr` honest fallback, `--offsite-prune`/`--prune` refused,
+  safe stream-decrypting restore with tar member validation and
+  `pg_verifybackup` before atomic target publish, failed restore leaves target
+  absent, verified offsite fallback, tablespace symlink/unsafe tar refusal)
+  and 243-case offline `scripts/ops/test_basebackup_crypt.sh`; bash -n/
+  shellcheck clean. Native PG18.7 `postgres:18 --network none` non-root arm64
+  live run passed encrypted 24.66 MB basebackup + 0444 immutable offsite + no
+  plaintext basebackup/tar + verify PASS, restore + explicit `pg_verifybackup`
+  PASS, two encrypted-WAL PITR restores using W210 `restore_command` (local
+  and immutable-offsite fallback, markers/timeline 2/checkpoint), and
+  wrong-passphrase/corrupt/missing/tampered-manifest/writable-immutable/
+  tampered-immutable negatives with failed-restore targets absent and secret
+  sweep PASS; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w214-encrypted-basebackup/`.
+  Remaining: passphrase-only (no AEAD/MAC manifest-plaintext authentication,
+  no KMS/HSM hook or automatic key rotation; `verify` cannot detect
+  plaintext-hash manifest tamper without restore/decrypt), local 0444/
+  append-only/chattr is not cloud WORM/remote transport, retention/scheduling/
+  shipping/archiver monitoring operator-managed, tablespace symlink layouts
+  rejected, globals not included, and `pitr_drill.sh`/`pitr_cadence.sh`/
+  `backup_cadence.sh`/`scripts/ci/verify-all.sh` were not modified to wire
+  encrypted basebackup; no pgrust Rust change.
 - W175 update: reran the unmodified 112-test SQL selection in Linux Docker on
   current main binary code (reused W168 arm64 `main_main/full` dist artifact
   from `f1f6ea6c2e`; no crate changes to `c1b403aa53`): **99 PASS / 13 FAIL /

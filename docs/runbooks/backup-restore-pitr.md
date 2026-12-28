@@ -86,6 +86,7 @@ Details and caveats:
 |---|---|---|
 | `scripts/ops/backup_logical.sh` | `pg_dump`, `psql`; `openssl` when `--encrypt` is enabled | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/wal_archive_crypt.sh` | `bash`, `openssl` (AES-256-CBC/PBKDF2), `sha256sum` or `shasum`; `python3` optional for fsync (falls back to `sync`); no database connection | OpenSSL from `PATH` or `OPENSSL_BIN`; no PostgreSQL client/server binaries required |
+| `scripts/ops/basebackup_crypt.sh` | `backup`: `pg_basebackup`, `pg_verifybackup`, `openssl`, `tar`, `sha256sum` or `shasum`; `restore`: `pg_verifybackup`, `openssl`, `tar`, `sha256sum`/`shasum`; `verify`: `sha256sum`/`shasum` (no passphrase/DB); `python3` optional for fsync/fsync-tree (falls back to `sync`) | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` (major 18 enforced); pgrust release tarballs do not ship `pg_basebackup`/`pg_verifybackup`; OpenSSL from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql`; `openssl` for encrypted `.dump.enc` dumps | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
@@ -105,6 +106,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 |---|---|---|---|
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command, verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv`, `--offsite-verify-immutable`, optional `--offsite-chattr`), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
 | `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file with OpenSSL AES-256-CBC/PBKDF2 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v1`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite validation; push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection or passphrase | `0` success, `1` runtime/validation error, `2` usage error |
+| `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v1`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` (`pgrust-basebackup-immutable-manifest-v1`) and `--offsite-chattr` honest fallback; `restore` verifies/stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable validation with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
@@ -958,9 +960,11 @@ from the oldest retained base backup onward, plus an offsite copy. Do not delete
 WAL merely because a newer base backup exists until the older base backup is
 also retired. `pitr_drill.sh` reads a local `--wal-archive` read-only (unencrypted
 plain segments); W210 adds an encrypted/immutable-offsite WAL archive helper
-`wal_archive_crypt.sh` described below. Archive retention, offsite transport
-and scheduling remain operator-managed, and basebackup/globals encryption is
-still not covered by this script.
+`wal_archive_crypt.sh` and W214 adds an encrypted/immutable-offsite basebackup
+helper `basebackup_crypt.sh`, both described below. Archive/basebackup
+retention, offsite transport and scheduling remain operator-managed; cluster
+globals still require a separate official `pg_dumpall --globals-only` (and
+encryption/protection of that dump).
 
 #### 5.1.1 Encrypted WAL archive + immutable offsite (`wal_archive_crypt.sh`, W210)
 
@@ -1053,6 +1057,142 @@ object-lock/WORM or remote transport; replication/transport, retention
 `pg_stat_archiver` failures, and scheduled PITR drills remain operator-managed.
 The passphrase and its backups must be stored separately from the archive;
 losing it makes all archived objects unrecoverable.
+
+#### 5.1.2 Encrypted basebackup + immutable offsite + encrypted WAL PITR (`basebackup_crypt.sh`, W214)
+
+`scripts/ops/basebackup_crypt.sh` provides encrypted, verified base backups
+designed to pair with `wal_archive_crypt.sh` (§5.1.1) for end-to-end encrypted
+PITR. It is a self-contained helper using official PG18 `pg_basebackup` /
+`pg_verifybackup` and OpenSSL; no plaintext basebackup tar is written by
+`restore`, and the plaintext temporary backup/tar is deleted after `backup`
+encryption and on every failure path.
+
+- `backup --backup-dir DIR --label NAME --passphrase-file FILE [--offsite-dir
+  DIR [--offsite-immutable [--offsite-chattr]]]` supports libpq env/pgpass or
+  `--host/--port/--user`/`--password-file` (connection password never in
+  argv/manifests), bounded options `--checkpoint fast|spread` (default fast)
+  and `--wal-method none` (only `none` accepted; WAL is archived separately),
+  and `--pg-bin DIR` / `PG_BIN`. It runs `pg_basebackup -w -X none -c
+  fast|spread -l LABEL -D <temp>`, rejects symlinks/tablespace layouts in the
+  backup, runs `pg_verifybackup --no-parse-wal` fail-closed, creates a
+  deterministic tar (GNU tar sorted/mtime/owner) with recorded SHA-256/bytes,
+  streams it through OpenSSL AES-256-CBC + salted PBKDF2-HMAC-SHA256 (200000
+  iterations) into a mode-0600 partial file, fsyncs, SHA-256/byte verifies, and
+  atomically publishes `<backup-dir>/<label>/basebackup.tar.enc` without
+  overwrite. It writes fsynced `<label>/basebackup-manifest.tsv` (format
+  `pgrust-basebackup-manifest-v1`; tab-separated `recorded_at_utc,
+  backup_label, stored_name, plaintext_tar_sha256, plaintext_tar_bytes,
+  backup_label_sha256, ciphertext_sha256, ciphertext_bytes, encryption,
+  key_id, status`). The passphrase file is mandatory, non-symlink, non-empty,
+  and must be owner-only (e.g. mode 0600; group/world bits are refused); its
+  value is never printed, passed in argv, or stored in manifests/logs. An
+  existing valid label is idempotent (exit 0, no new `pg_basebackup`, no
+  duplicate manifest record); orphan/corrupt/conflicting label state fails
+  closed. `--offsite-dir` publishes a verified copy of the ciphertext and
+  identical manifest record under `<offsite-dir>/<label>/` (staged, fsynced,
+  SHA-256 verified, atomic no-overwrite); `--offsite-immutable` makes the
+  offsite object mode 0444, fsyncs, and validates/appends
+  `<label>/immutable-manifest.tsv` (format
+  `pgrust-basebackup-immutable-manifest-v1`; `verified_at_utc, backup_label,
+  stored_name, ciphertext_sha256, ciphertext_bytes, encryption, key_id, mode`),
+  refusing conflicts/write bits and never pruning (`--offsite-prune`/`--prune`
+  are usage errors rc2). Optional `--offsite-chattr` attempts `chattr +i` on
+  the ciphertext object and warns honestly when unsupported (object remains
+  0444; manifests are never chattr'd). KMS options are not implemented and are
+  refused (rc2).
+- `restore --backup-dir DIR --label NAME --target DIR --passphrase-file FILE
+  [--offsite-dir DIR [--offsite-immutable]]` validates the manifest/ciphertext
+  hash/size, stream-decrypts through tar with no plaintext tar file, first
+  validating tar member names (no absolute paths or `..` traversal) and types
+  (only regular files/directories; symlink/hardlink/special members refused, so
+  tablespace symlink layouts are unsupported and fail closed), checks
+  decrypted plaintext-tar SHA-256/bytes and `backup_label` SHA-256, extracts
+  into a private staging directory beside `--target`, and runs
+  `pg_verifybackup --no-parse-wal` on staging. Only after verification does it
+  atomically rename staging to `--target` (an existing empty directory is
+  replaced; non-empty/non-directory/symlink targets are refused). Any failure
+  removes staging/workdirs and leaves `--target` absent or unmodified. If the
+  local object is absent, `--offsite-dir` is used only after matching manifest
+  and ciphertext/immutable validation; a present-but-corrupt local object is
+  never masked by offsite bytes.
+- `verify` (or `--verify-backup`) is read-only fail-closed validation of
+  manifest header/records/duplicates, ciphertext hash/size, regular non-symlink
+  files, no unexpected files/symlinks in label directories, optional offsite
+  manifest record cross-check, immutable manifest consistency and offsite
+  no-write-bits, and missing/extra offsite labels. `--list` prints verified
+  label summaries. `--check`/`--dry-run` validate arguments/tools/passphrase/
+  paths/existing state without taking a backup, decrypting, or writing targets.
+
+Example encrypted basebackup + immutable offsite + encrypted WAL PITR:
+
+```bash
+# 1. Encrypted basebackup with verified local immutable offsite copy.
+umask 077
+scripts/ops/basebackup_crypt.sh backup \
+  --pg-bin "$PG_BIN" \
+  --backup-dir /var/backups/pgrust/basebackup \
+  --label "pg18-$(date -u +%Y%m%dT%H%M%SZ)" \
+  --host "$PGHOST" --port "$PGPORT" --user "$PGUSER" \
+  --passphrase-file /etc/pgrust/basebackup.pass \
+  --checkpoint fast --wal-method none \
+  --offsite-dir /var/backups/pgrust/basebackup-offsite \
+  --offsite-immutable
+
+# 2. Read-only verification (no passphrase or DB connection needed).
+scripts/ops/basebackup_crypt.sh verify \
+  --backup-dir /var/backups/pgrust/basebackup --label "$LABEL" \
+  --offsite-dir /var/backups/pgrust/basebackup-offsite \
+  --offsite-immutable --list
+
+# 3. Restore encrypted basebackup into a fresh, non-existent target directory
+#    (verified by pg_verifybackup before atomic publish; offsite fallback
+#     works if the local object is missing; never overwrites a live PGDATA).
+scripts/ops/basebackup_crypt.sh restore \
+  --backup-dir /var/backups/pgrust/basebackup --label "$LABEL" \
+  --offsite-dir /var/backups/pgrust/basebackup-offsite \
+  --offsite-immutable --passphrase-file /etc/pgrust/basebackup.pass \
+  --target /var/lib/postgresql/18/pitr-restore
+
+# 4. Point recovery at the restored basebackup and the W210 encrypted WAL archive.
+cat >> /var/lib/postgresql/18/pitr-restore/postgresql.auto.conf <<'CONF'
+restore_command = '/opt/pgrust/scripts/ops/wal_archive_crypt.sh fetch --archive-dir /srv/pgwal-crypt --offsite-dir /srv/pgwal-offsite --passphrase-file /etc/pgrust/wal-archive.pass --filename "%f" --target "%p"'
+recovery_target_time = '2026-12-28 12:00:00+00'
+recovery_target_inclusive = on
+recovery_target_action = 'promote'
+archive_mode = off
+CONF
+touch /var/lib/postgresql/18/pitr-restore/recovery.signal
+# Start the restored cluster (original source must be fenced/stopped or use a
+# distinct port/socket); verify pg_is_in_recovery()=f, timeline, and data.
+```
+
+Validation: `scripts/ops/test_basebackup_crypt.sh` has 243 offline cases
+(stub PG18 binaries, real OpenSSL/tar, malicious tar traversal/symlink
+fixtures, manifest/offsite/immutable negatives, restore failure/no-target
+checks, secret sweep). A disposable `postgres:18 --network none` non-root arm64
+live run (PG 18.7, OpenSSL 3.5.10) validated encrypted 24.66 MB basebackup +
+0444 immutable offsite + honest `--offsite-chattr` warning, no plaintext
+basebackup/tar remaining, verify PASS, restore + explicit `pg_verifybackup`
+PASS, W210 encrypted WAL archive_command and PITR restore_command for two
+target times (local basebackup and immutable offsite fallback, marker
+inclusion/exclusion, promoted timeline 2, post-promote CHECKPOINT), and
+fail-closed negatives (wrong passphrase, corrupt/missing/tampered basebackup,
+tampered/writable immutable offsite; every failed restore left target absent).
+
+Limits: passphrase-only AES-256-CBC + PBKDF2-HMAC-SHA256 (no AEAD/MAC
+authentication of the manifest plaintext hash and no KMS/HSM hook or automatic
+key rotation; manifest plaintext-hash tampering is caught on restore by
+plaintext SHA-256 comparison, while read-only `verify` detects ciphertext hash/
+size/field/format/offsite/immutable tampering without decrypting). Offsite
+immutable mode is local 0444 + append-only local manifests + optional
+`chattr +i`, not cloud object-lock/WORM or remote transport; retention,
+basebackup scheduling, offsite shipping, and archiver monitoring remain
+operator-managed. Tablespace/symlink layouts are rejected (no tablespace
+relocation mapping); cluster globals are not included (use official
+`pg_dumpall --globals-only` and protect/encrypt separately). `--wal-method none`
+requires the separate encrypted WAL archive for PITR; `pitr_drill.sh` /
+`pitr_cadence.sh` / `backup_cadence.sh` were not modified to invoke the
+encrypted helpers in this round.
 
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
@@ -2114,15 +2254,27 @@ Rules for every branch:
   decryption (offsite fallback supported), read-only `verify`, and optional
   local mode-0444 append-only immutable offsite delivery (format
   `pgrust-wal-archive-manifest-v1` / `pgrust-wal-archive-immutable-manifest-v1`,
-  optional `chattr +i`). However the scripts do not upload to remote object
-  storage, enforce cloud object-lock/WORM retention, implement an external
-  KMS/HSM client or key policy, use AEAD, or encrypt/replicate base backups or
-  globals. WAL archive encryption has no KMS hook, no automatic key rotation,
-  and no scheduled retention/transport management; add an external
-  versioned/immutable offsite transport and key-rotation/HSM policy before
-  relying on a backup for disaster recovery; `backup_cadence.sh`/`pitr_cadence.sh`
-  reports/history are local files unless shipped to central alerting/logging.
-  Scheduled cadence timers remain unchanged.
+  optional `chattr +i`). W214 adds `basebackup_crypt.sh`: encrypted basebackup
+  (`pg_basebackup` + `pg_verifybackup` + deterministic tar streamed through
+  OpenSSL AES-256-CBC/PBKDF2, fsynced `pgrust-basebackup-manifest-v1`,
+  plaintext temp deleted) with optional verified local `--offsite-dir`,
+  `--offsite-immutable` 0444 + append-only `pgrust-basebackup-immutable-manifest-v1`,
+  read-only `verify`/`--verify-backup`, and stream-decrypting `restore` into a
+  fresh target with protocol-safe tar validation and `pg_verifybackup` (failed
+  restore leaves target absent; verified offsite fallback; tablespace symlink
+  layouts rejected), pairing with `wal_archive_crypt.sh` for encrypted WAL PITR
+  (243 offline cases + disposable `postgres:18 --network none` live run with
+  two PITR target times and fail-closed negatives). However the scripts do not
+  upload to remote object storage, enforce cloud object-lock/WORM retention,
+  implement an external KMS/HSM client or key policy, use AEAD, or
+  encrypt/replicate cluster globals. Basebackup and WAL-archive encryption have
+  no KMS hook, no automatic key rotation, and no scheduled
+  retention/transport management; add an external versioned/immutable offsite
+  transport and key-rotation/HSM policy before relying on a backup for
+  disaster recovery; `backup_cadence.sh`/`pitr_cadence.sh` reports/history are
+  local files unless shipped to central alerting/logging, and they were not
+  modified to consume `basebackup_crypt.sh`/`wal_archive_crypt.sh` in this
+  round. Scheduled cadence timers remain unchanged.
 - **PITR/WAL-archive cadence limits (`pitr_cadence.sh`).** Native PostgreSQL 18
   only; pgrust self-PITR remains gated/experimental (`--mode pgrust` rejected;
   see §5.3). It validates the archive directory contents and manifest as found
