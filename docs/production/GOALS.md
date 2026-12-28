@@ -2544,6 +2544,33 @@ host `~/.cargo` not mounted writable):
   backed up with the target; large-scale/x86_64/release/macOS-Windows live,
   crash-during-create, production cutover/TLS remain open.
 
+### Item 6 follow-up W197 (2026-12-24)
+
+- **W197 migration fidelity tail:** both migration scripts gained
+  `--test-role-login USER:PASSFILE` (requires `--globals`; preserved
+  `rolpassword` hash equality source-vs-target plus live SCRAM login and
+  wrong-password rejection under a temporary target `pg_hba.conf` rule that
+  is restored/reloaded after; passwords env-only from passfiles, never
+  argv/logged; bootstrap superuser/duplicates/bad passfiles refused),
+  `--update-extensions` with always-on preflight `default_version` mismatch
+  WARN (post-restore `ALTER EXTENSION UPDATE` fail-closed for any extension
+  below target default; normally `pg_restore` creates at default so
+  `extensions_updated=0` while `extensions_upgraded` counts the change),
+  and `--pre-dump-check`/`--require-quiesced` (per-database
+  `pg_current_xact_id`/snapshot-xmin/open-transaction recording, mismatch
+  WARN, fail-closed on open writer transactions at check time; explicitly
+  not atomic cross-database snapshots). Live arm64 Docker both directions
+  (native PG18.7 <-> pgrust 0.4, W168 artifact): 2 SCRAM logins verified
+  each way, pgcrypto 1.3->1.4 + hstore 1.4->1.8 with data intact (genuine
+  standalone ALTER drill md5 unchanged), quiesced-negative and
+  wrong-password-negative fail closed with no target/`pg_hba` residue.
+  Offline `test_native_pg_migrate.sh` **86 passed** (was 68). Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w197-migration-extupdate/`
+  (`docs/production/upgrade-live-results.md` W197). Remaining: script-level
+  ALTER branch not triggered by normal `pg_restore` path; cross-DB
+  atomicity still manual (freeze writes/final dump); large-scale/x86_64/
+  hosted CI and production cutover/TLS remain open.
+
 ### Item 6 follow-up W175 (2026-12-23)
 
 - **W175 fresh SQL regression + machine-checked semantic divergence closure:**

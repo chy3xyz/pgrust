@@ -118,10 +118,11 @@ if [ "${STUB_CONNECT_FAIL:-0}" = "1" ]; then
     exit 1
 fi
 sql=""
+stub_db=""
 while [ $# -gt 0 ]; do
     case "${1:-}" in
         -c) shift; sql=${1:-} ;;
-        -d) shift ;;
+        -d) shift; stub_db=${1:-} ;;
         -h) shift ;;
         -p) shift ;;
         -U) shift ;;
@@ -145,6 +146,12 @@ postgres}" ;;
         printf '%s\n' "${STUB_ENCODING:-UTF8}" ;;
     *pgrcolumnar*)
         printf '%s\n' "${STUB_COLUMNAR:-}" ;;
+    *pg_current_xact_id*)
+        if [ "${stub_db:-}" = "analytics" ]; then
+            printf '12399|12340|0|0\n'
+        else
+            printf '%s\n' "${STUB_PRE_DUMP:-12345|12340|0|0}"
+        fi ;;
     *pg_extension*)
         printf '%s\n' "${STUB_EXTENSIONS:-plpgsql|1.0}" ;;
     *"SHOW data_directory"*)
@@ -444,13 +451,14 @@ cat > "$LG_PG/psql" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then echo "psql (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0; fi
 sql=""
+stub_db=""
 while [ $# -gt 0 ]; do
     case "${1:-}" in
         -c) shift; sql=${1:-} ;;
         -h) shift ;;
         -p) shift ;;
         -U) shift ;;
-        -d) shift ;;
+        -d) shift; stub_db=${1:-} ;;
     esac
     shift
 done
@@ -469,6 +477,14 @@ case "$sql" in
         printf '%s\n' "${STUB_SLOTS:-}" ;;
     *pg_subscription*)
         printf '%s\n' "${STUB_SUBSCRIPTIONS:-}" ;;
+    *pg_current_xact_id*)
+        if [ "${stub_db:-}" = "analytics" ]; then
+            printf '12399|12340|0|0\n'
+        else
+            printf '%s\n' "${STUB_PRE_DUMP:-12345|12340|0|0}"
+        fi ;;
+    *pg_extension*)
+        printf '%s\n' "${STUB_EXTENSIONS:-plpgsql|1.0}" ;;
     *)
         exit 1 ;;
 esac
@@ -501,6 +517,7 @@ EOF
 chmod +x "$LG_PGRUST/postgres" "$LG_PGRUST/initdb"
 printf 'kspell\n' > "$LG_PGRUST/share/postgres.bki"
 printf 'default_version = '\''1.0'\''\n' > "$LG_PGRUST/share/extension/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$LG_PGRUST/share/extension/pgcrypto.control"
 
 new_case "logical-nonutf8"
 run_expect "logical-non-utf8-refused" 1 "refusing non-UTF8 source database(s): latin1db=LATIN1" -- \
@@ -817,5 +834,145 @@ run_expect "slot-manifest-still-refuses-subscriptions" 1 "source database 'appdb
     env STUB_SLOTS="$SLOT_ROW" STUB_SUBSCRIPTIONS="$SUB_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
     --slot-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run
 assert_no_path "slot-manifest-still-refuses-subscriptions" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
+
+# --- Tests: W197 role password login / extension update / pre-dump check ------
+
+out=$(bash "$MIGRATE" --help)
+case "$out" in
+    *"--test-role-login"*"--update-extensions"*"--pre-dump-check"*"--require-quiesced"*) ;;
+    *) fail "help-w197-native" "missing W197 options in native_pg_migrate.sh help" ;;
+esac
+out=$(bash "$LOGICAL" --help)
+case "$out" in
+    *"--test-role-login"*"--update-extensions"*"--pre-dump-check"*"--require-quiesced"*) ;;
+    *) fail "help-w197-logical" "missing W197 options in logical_upgrade.sh help" ;;
+esac
+pass "w197-help-options"
+
+W197_PASSFILE="$TMPROOT/w197-pass.txt"
+printf 'w197-test-secret-do-not-print\n' > "$W197_PASSFILE"
+chmod 600 "$W197_PASSFILE"
+W197_EMPTY="$TMPROOT/w197-empty.txt"
+: > "$W197_EMPTY"
+
+new_case "role-login-no-globals"
+run_expect "role-login-requires-globals-native" 2 "--test-role-login requires --globals" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --test-role-login "app_owner:$W197_PASSFILE" --dry-run
+assert_no_path "role-login-requires-globals" "$NEWDATA" "$DUMPDIR"
+
+new_case "role-login-malformed"
+run_expect "role-login-malformed-refused" 2 "--test-role-login expects USER:PASSFILE" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "app_owner" --dry-run
+run_expect "role-login-bad-user-refused" 2 "invalid --test-role-login user" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "bad-user:$W197_PASSFILE" --dry-run
+
+new_case "role-login-duplicate"
+run_expect "role-login-duplicate-refused" 2 "duplicate --test-role-login user 'app_owner'" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals \
+    --test-role-login "app_owner:$W197_PASSFILE" --test-role-login "app_owner:$W197_PASSFILE" --dry-run
+
+new_case "role-login-superuser"
+run_expect "role-login-bootstrap-superuser-refused" 2 "bootstrap superuser" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "postgres:$W197_PASSFILE" --dry-run
+
+new_case "role-login-passfiles"
+run_expect "role-login-missing-passfile-refused" 1 "passfile is not a regular file" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "app_owner:$CASE_DIR/nope.txt" --dry-run
+run_expect "role-login-empty-passfile-refused" 1 "passfile first line is empty" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "app_owner:$W197_EMPTY" --dry-run
+assert_no_path "role-login-passfiles" "$NEWDATA" "$DUMPDIR"
+
+new_case "role-login-dryrun-native"
+out=$("$MIGRATE" "${BASE_ARGS[@]}" --globals --test-role-login "app_owner:$W197_PASSFILE" --dry-run 2>&1) || \
+    fail "role-login-dry-run-native" "expected exit 0"
+case "$out" in *"test-role-login=enabled roles=app_owner"*) ;; *) fail "role-login-dry-run-native" "missing test-role-login info: $out" ;; esac
+case "$out" in *"w197-test-secret-do-not-print"*) fail "role-login-dry-run-native" "password leaked into output" ;; esac
+pass "role-login-dry-run-native"
+assert_no_path "role-login-dry-run-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "role-login-dryrun-logical"
+out=$(bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --globals --test-role-login "app_owner:$W197_PASSFILE" --dry-run 2>&1) || \
+    fail "role-login-dry-run-logical" "expected exit 0"
+case "$out" in *"test-role-login=enabled roles=app_owner"*) ;; *) fail "role-login-dry-run-logical" "missing test-role-login info: $out" ;; esac
+case "$out" in *"w197-test-secret-do-not-print"*) fail "role-login-dry-run-logical" "password leaked into output" ;; esac
+pass "role-login-dry-run-logical"
+assert_no_path "role-login-dry-run-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "ext-update-mismatch-native"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.3')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --update-extensions --dry-run 2>&1) || \
+    fail "ext-update-mismatch-dry-run-native" "expected exit 0"
+case "$out" in *"extension default_version mismatch (preflight)"*) ;; *) fail "ext-update-mismatch-dry-run-native" "missing mismatch warning: $out" ;; esac
+case "$out" in *"appdb:pgcrypto source=1.3 target_default=1.4"*) ;; *) fail "ext-update-mismatch-dry-run-native" "missing mismatch detail: $out" ;; esac
+case "$out" in *"update-extensions=enabled"*) ;; *) fail "ext-update-mismatch-dry-run-native" "missing update-extensions=enabled: $out" ;; esac
+pass "ext-update-mismatch-dry-run-native"
+assert_no_path "ext-update-mismatch-dry-run-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "ext-update-match-native"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --dry-run 2>&1) || \
+    fail "ext-update-match-dry-run-native" "expected exit 0"
+case "$out" in *"update-extensions=disabled"*) ;; *) fail "ext-update-match-dry-run-native" "missing disabled info: $out" ;; esac
+case "$out" in *"preflight mismatches=0"*) ;; *) fail "ext-update-match-dry-run-native" "missing mismatches=0 info: $out" ;; esac
+case "$out" in *"extension default_version mismatch (preflight)"*) fail "ext-update-match-dry-run-native" "unexpected mismatch warning: $out" ;; esac
+pass "ext-update-match-dry-run-native"
+
+new_case "ext-update-mismatch-logical"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.3')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --update-extensions --dry-run 2>&1) || \
+    fail "ext-update-mismatch-dry-run-logical" "expected exit 0"
+case "$out" in *"appdb:pgcrypto source=1.3 target_default=1.4"*) ;; *) fail "ext-update-mismatch-dry-run-logical" "missing mismatch detail: $out" ;; esac
+case "$out" in *"update-extensions=enabled"*) ;; *) fail "ext-update-mismatch-dry-run-logical" "missing update-extensions=enabled: $out" ;; esac
+pass "ext-update-mismatch-dry-run-logical"
+assert_no_path "ext-update-mismatch-dry-run-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "pre-dump-check-native"
+out=$("$MIGRATE" "${BASE_ARGS[@]}" --pre-dump-check --dry-run 2>&1) || \
+    fail "pre-dump-check-dry-run-native" "expected exit 0"
+case "$out" in *"pre-dump-check: database 'appdb' current_xid=12345 snapshot_xmin=12340 other_open_txns=0 other_active_backends=0"*) ;; *) fail "pre-dump-check-dry-run-native" "missing per-db report: $out" ;; esac
+case "$out" in *"pre-dump-check=enabled require-quiesced=0"*) ;; *) fail "pre-dump-check-dry-run-native" "missing dry-run info: $out" ;; esac
+pass "pre-dump-check-dry-run-native"
+assert_no_path "pre-dump-check-dry-run-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "pre-dump-quiesced-violation"
+run_expect "require-quiesced-open-txn-refused" 1 "--require-quiesced found open/active client transaction(s) on source: appdb(open_txns=2,active=0)" -- \
+    env STUB_PRE_DUMP="12345|12340|2|0" "$MIGRATE" "${BASE_ARGS[@]}" --require-quiesced --dry-run
+assert_no_path "require-quiesced-open-txn-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "pre-dump-quiesced-clean"
+out=$("$MIGRATE" "${BASE_ARGS[@]}" --require-quiesced --dry-run 2>&1) || \
+    fail "require-quiesced-clean-dry-run" "expected exit 0"
+case "$out" in *"require-quiesced=1"*) ;; *) fail "require-quiesced-clean-dry-run" "missing require-quiesced=1: $out" ;; esac
+pass "require-quiesced-clean-dry-run"
+
+new_case "pre-dump-snapshot-mismatch"
+out=$(env STUB_DBLIST="$(printf 'appdb\nanalytics\npostgres')" "$MIGRATE" \
+    --new-pg-bin "$PG_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres \
+    --all-databases --source-datadir "$SRC_DATADIR" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55450 \
+    --pre-dump-check --dry-run 2>&1) || \
+    fail "pre-dump-snapshot-mismatch" "expected exit 0"
+case "$out" in *"recorded current_xid differs across databases"*) ;; *) fail "pre-dump-snapshot-mismatch" "missing mismatch warning: $out" ;; esac
+case "$out" in *"snapshot_mismatch_warn=1"*) ;; *) fail "pre-dump-snapshot-mismatch" "missing snapshot_mismatch_warn=1: $out" ;; esac
+pass "pre-dump-snapshot-mismatch"
+assert_no_path "pre-dump-snapshot-mismatch" "$NEWDATA" "$DUMPDIR"
+
+new_case "pre-dump-check-logical"
+out=$(bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --require-quiesced --dry-run 2>&1) || \
+    fail "pre-dump-check-dry-run-logical" "expected exit 0"
+case "$out" in *"pre-dump-check: database 'appdb' current_xid=12345"*"require-quiesced=1"*) ;; *) fail "pre-dump-check-dry-run-logical" "missing logical pre-dump report: $out" ;; esac
+pass "pre-dump-check-dry-run-logical"
+assert_no_path "pre-dump-check-dry-run-logical" "$NEWDATA" "$DUMPDIR"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

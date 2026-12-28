@@ -752,11 +752,23 @@ with target slots/subscriptions verified 0. Still not migrated automatically
 (manual recreate or refused before dump by default): unmapped user
 tablespaces (refused), replication slots/subscriptions (refused unless the
 explicit manifest mode is chosen; LSN state resets, subscribers resync),
-cross-database snapshot consistency,
+cross-database snapshot consistency (per-database dumps use separate
+snapshots; `--pre-dump-check` records per-database
+`pg_current_xact_id`/snapshot xmin/open-transaction counts and warns on
+differing xids, and `--require-quiesced` fails closed when other client
+transactions are open at check time — recording/quiescence-gate only, not
+atomicity; freeze writes and take a final dump),
 pgrust-specific columnar reloptions/partitioning (refused), unsupported
-extensions (refused), production service config/TLS/auth, and role password
+extensions (refused; preflight warns on source-vs-target-default version
+mismatches and `--update-extensions` ALTERs any restored extension below
+the target default, fail-closed — note `pg_restore` normally creates
+extensions directly at the target default),
+production service config/TLS/auth, and role password
 management/rotation (globals SQL is mode `0600`, never print; treat artifacts
-as secrets; verify application password login separately). Temporary target
+as secrets; verify application password login with
+`--test-role-login USER:PASSFILE` (requires `--globals`; hash-equality +
+live SCRAM login + wrong-password rejection, password env-only from the
+passfile, temporary target `pg_hba.conf` rule restored after the test)). Temporary target
 uses trust auth on a private socket; install production config/auth and
 perform the Section 8 cutover manually. Rollback before cutover: keep serving
 from the old pgrust server/data dir; after cutover: stop the native server,
@@ -926,7 +938,10 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   mapped with `--tablespace-map/--tablespace-dir` (W191; otherwise refused),
   and in-place v0.4 startup refuses v0.3 columnar data (`0A000`) —
   logical dump/restore is required;
-- role password policy/rotation/login verification, replication
+- role password policy/rotation (login *verification* is automated by
+  W197 `--test-role-login USER:PASSFILE` under `--globals`: preserved-hash
+  equality plus live SCRAM login/wrong-password rejection; rotation itself
+  stays manual), replication
   slots/subscriptions/logical-decoding state, and cross-database
   snapshot consistency (W177 can migrate roles/role settings, database-level
   owners/ACLs/comments/settings and object owners/privileges/comments/
@@ -934,7 +949,10 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   tablespace placement and records slots/subscriptions into a redacted 0600
   manifest plan for manual recreate — never auto-copied; unmapped
   tablespaces and default-mode slots/subscriptions are refused before
-  dump/target writes);
+  dump/target writes; W197 `--pre-dump-check`/`--require-quiesced` record
+  per-database xid/snapshot-xmin/open-transaction state and can fail closed
+  on open writer transactions at check time, but do not make per-database
+  dumps atomic);
 - final delta capture between dump snapshot and write freeze (freeze before the
   final dump or rerun; cross-database snapshots are not atomic);
 - production `postgresql.conf`/`pg_hba.conf`/TLS/extension config installation,
