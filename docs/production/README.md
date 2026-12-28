@@ -1945,3 +1945,21 @@ gaps unchanged.
   allocator-internal retained stat; mimalloc committed-slice fallback excludes
   `allocarena::own` and `PGRUST_ALLOC_ARENAS=0` OS arenas and reports
   unavailable); no live Prometheus/Grafana/exporter scrape in W237.
+
+W238 adds scheduled local encrypted backup/WAL retention pruning systemd units
+`deploy/backup/pgrust-backup-prune.service` + `.timer` and wrapper
+`scripts/ops/prune_backup_stores_systemd.sh` (deliberate failure policy,
+`PRUNE_*` env knobs in `deploy/backup/pgrust-backup.env.example`, fixed
+`--apply --confirm-retention`, no eval/secrets/offsite/immutable/extra-arg
+bypass; offline `test_prune_backup_systemd_units.sh` **203** host / **202**
+container cases PASS, W236 121 unchanged). Live-fired under real systemd 257
+PID1 in a disposable privileged arm64 `postgres:18` container (0 failed
+units): timer-triggered unset/invalid env and immutable-offsite failures
+exited 2/1 with service `failed`, timer `active/waiting`, no mutation; valid
+timer pass pruned b1 + 4 old WAL entries (mode-0600 report, idempotent auto
+rerun `pruned=0`), retained verify + restore/PITR timeline 2 + secret sweep
+PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w238-systemd-prune-timer/`).
+Limits: disposable privileged container/systemd not real host/VM,
+container-only rapid-fire timer drop-in, local mutable stores only (no cloud
+WORM/remote transport/immutable retention/automatic key rotation), single
+arm64 small fixture, no x86_64/hosted/multi-host CI.

@@ -4557,3 +4557,52 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   allocator-internal retained stat; mimalloc committed-slice fallback excludes
   `allocarena::own` and `PGRUST_ALLOC_ARENAS=0` OS arenas and reports
   unavailable); no live Prometheus/Grafana/exporter scrape in W237.
+
+## W238 update (2026-12-28): scheduled encrypted backup/WAL prune systemd timer
+
+- **Closed (units/wrapper/offline tests + live container/systemd fire):** added
+  hardened `deploy/backup/pgrust-backup-prune.service` + `.timer` (weekly
+  `OnCalendar=Sun *-*-* 05:15:00`, `RandomizedDelaySec=15m`,
+  `Persistent=true`, `User/Group=postgres`, `ProtectSystem=strict`,
+  `PrivateTmp`/`PrivateDevices`/`NoNewPrivileges`, empty caps,
+  `RestrictAddressFamilies=AF_UNIX`, `ReadWritePaths` only local mutable
+  basebackup/WAL store dirs + report dir, `TimeoutStartSec=2h`) and
+  `scripts/ops/prune_backup_stores_systemd.sh` wrapper:
+  validates non-secret `PRUNE_*` env knobs (`PRUNE_BASEBACKUP_DIR`,
+  `PRUNE_WAL_ARCHIVE_DIR`, `PRUNE_KEEP_LAST`, `PRUNE_MAX_AGE_SECONDS`,
+  `PRUNE_WAL_SAFETY_MARGIN_SECONDS`, `PRUNE_PROTECT_LABEL(S)`,
+  `PRUNE_REPORT_JSON`; base/keep/report required, WAL dir optional
+  empty=basebackup-only; no eval/shell splitting/secrets;
+  `PRUNE_EXTRA_ARGS`/`PRUNE_NOW_EPOCH`/`PRUNE_*OFFSITE*` fail closed) and
+  executes W236 `prune_backup_stores.sh` with fixed
+  `--apply --confirm-retention`. Failure policy: wrapper config errors exit 2,
+  prune validation/tamper/immutable errors exit 1 (`ActiveState=failed`,
+  timer stays `active/waiting`, no mutation; optional mode-0600 error report).
+  Offline `scripts/ops/test_prune_backup_systemd_units.sh` **203 passed** host
+  / **202 passed** container (no shellcheck), W236 suite still 121;
+  `bash -n`/shellcheck clean. Live-fire in disposable privileged arm64
+  `postgres:18` real systemd 257 PID1 container (`is-system-running=running`,
+  0 failed units, repo units verbatim, env example with only container fixture
+  retention policy overrides keep 2/max-age 0/margin 5, container-only
+  rapid-fire timer drop-in): timer-triggered unset `PRUNE_BASEBACKUP_DIR`
+  (rc2), invalid `PRUNE_KEEP_LAST=abc` (rc2), and immutable offsite basebackup
+  target (rc1, mode-0600 `status=error` report) all failed closed with timer
+  active/waiting and unchanged local+offsite hashes; valid timer pass #1
+  pruned b1 + 4 old WAL entries (report 0600 applied, no quarantine/temp
+  leftovers), automatic rerun #2 idempotent `pruned=0`; retained b2/b3 verify
+  PASS, local+immutable offsite WAL verify PASS, offsite hashes unchanged,
+  restore b2 + encrypted-WAL PITR via pruned archive timeline 2 all 4 markers
+  PASS, kept-WAL fetch/plaintext SHA PASS, secret sweep PASS (host evidence +
+  journal 0 matches). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w238-systemd-prune-timer/`.
+  Docs `docs/runbooks/backup-restore-pitr.md` §3.4/§5.1.4/§5.5/§9,
+  `deploy/backup/pgrust-backup.env.example`, `README.md`,
+  `docs/production/{README,GOALS,verification-gaps}.md`. `verify-all.sh` not
+  edited (main agent wires new test into script-dry-runs).
+- **Still open:** disposable privileged container/systemd 257 only, not real
+  host/VM boot or non-privileged systemd/AppArmor/SELinux host; rapid-fire
+  timer drop-in only in container (no real weekly wall-clock wait); local
+  mutable stores only (no cloud WORM/remote transport/immutable offsite
+  retention/automatic key rotation); MAC HMAC verification still requires
+  separate verify tools with operator key; single-host arm64 small fixture;
+  no x86_64/hosted CI/multi-host.
