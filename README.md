@@ -587,6 +587,26 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   WAL retention cleanup, or cutover; see
   [upgrade runbook](docs/runbooks/upgrade.md) and
   [upgrade live results](docs/production/upgrade-live-results.md) W233.
+- Local encrypted backup retention/prune (W236): new
+  `scripts/ops/prune_backup_stores.sh` safely prunes local mutable
+  `basebackup_crypt.sh` encrypted basebackups and `wal_archive_crypt.sh`
+  encrypted WAL archives with report-only `--check`/`--dry-run` default and an
+  explicit `--apply --confirm-retention` guard: strict v2/v3 manifest/schema
+  checks + ciphertext SHA-256/byte verification before mutation, `--keep-last`/
+  `--max-age-seconds`/`--protect-label(s)`, WAL restore-window protection from
+  the oldest retained basebackup minus safety margin (default 1h; always keep
+  `*.history`, newest `*.backup`, kept-segment `*.pgrc`; refuse all-WAL prune),
+  quarantine-rename apply + atomic manifest rewrite + rollback/leftover fail
+  closed, atomic 0600 `--report-json`, and refusal of immutable/offsite stores
+  (`immutable-manifest.tsv`, 0444/read-only, `--offsite-dir`). 121 offline
+  cases pass; arm64 `postgres:18 --network none` live validated real encrypted
+  basebackup/WAL prune, retained verify, restore+PITR from the pruned archive,
+  unchanged immutable offsite copies, tampered/offsite/WAL-only negatives, and
+  secret sweep (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w236-backup-retention/`);
+  see [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.4. Limits:
+  local mutable stores only, no cloud WORM/remote transport/lifecycle/timer
+  firing, no MAC recomputation without key material, no logical dump pruning,
+  single-host arm64 live, prior gaps unchanged.
 - TLS/SCRAM migration/apply/backup validation (W228): live-validated
   `verify-full` TLS + SCRAM authentication across `logical_upgrade.sh`/
   `cutover_drill.sh`/`native_pg_migrate.sh` (native PG18.7 <-> pgrust 0.4),

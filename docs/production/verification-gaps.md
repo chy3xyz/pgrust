@@ -4376,3 +4376,62 @@ per-connection live/stack reduction; `memctx` stack high-water and broker
   HMAC-SHA256 (no AEAD/GCM, separate KMS/HSM MAC key or automatic rotation);
   local 0444/append-only offsite is not cloud WORM/remote transport; timer not
   fired; promoted-target `--wal-dir` checksum binding open.
+
+## W236 update (2026-12-28): local encrypted basebackup/WAL retention pruning
+
+- **Closed (code + offline + live small fixture):** new
+  `scripts/ops/prune_backup_stores.sh` safely prunes local mutable
+  `basebackup_crypt.sh` encrypted basebackup stores (manifest v2/v3) and
+  `wal_archive_crypt.sh` encrypted WAL archives (manifest v2/v3). Default
+  without `--apply` and `--check`/`--dry-run` are report-only (no store
+  mutation, no DB connection, no passphrase/MAC key); `--apply` requires
+  `--confirm-retention`. Full preflight validates every local manifest
+  schema/field, regular non-symlink entries, label/manifest consistency and
+  ciphertext SHA-256/byte size before any mutation. Basebackup policy:
+  `--keep-last N` (default 1; newest always kept), `--max-age-seconds S`,
+  repeatable `--protect-label LABEL`/`--protect-labels FILE`. WAL policy:
+  requires `--basebackup-dir` (WAL-only prune refused); boundary =
+  `min(oldest retained basebackup recorded_at_utc - --wal-safety-margin-seconds
+  (default 3600), --wal-protect-since-time)`; keep WAL entries with
+  `received_at_utc >= boundary`, all timeline `*.history`, newest `*.backup`,
+  and `*.pgrc` whose 24-hex prefix names a kept segment; refuse to prune all
+  WAL entries. Apply quarantines selected basebackup label dirs and WAL
+  objects by atomic rename under the same store root, atomically rewrites the
+  WAL manifest with kept records, then deletes quarantine (pre-commit failures
+  roll back; leftover `.prune-quarantine.*` fails closed). Immutable/offsite
+  stores (`immutable-manifest.tsv`, mode-0444/read-only files, `--offsite-dir`,
+  `--offsite-prune`/`--offsite-immutable`) are explicitly refused and never
+  modified; cloud WORM/remote/object-store lifecycle retention remains
+  operator-managed. `--report-json FILE` writes atomic mode-0600 schema
+  `pgrust-backup-store-prune-report-v1` (no secrets; must be outside stores).
+- **Tests/live:** offline `test_prune_backup_stores.sh` **121 passed, 0
+  failed** (host macOS + disposable Linux container; `bash -n`/shellcheck
+  clean), covering help/usage, destructive guard, dry-run no writes, report
+  mode/atomic/schema, keep-last/max-age/protect labels, WAL restore-window
+  boundary + safety margin/protect-since/.history/latest .backup/.pgrc,
+  apply/quarantine cleanup + idempotent rerun, malformed/schema/MAC-field/
+  symlink/read-only/immutable/sha+byte mismatch fail-closed no mutation,
+  offsite/WAL-only refusal, leftover quarantine. Disposable arm64
+  `postgres:18 --network none --user postgres` live (PostgreSQL 18.7,
+  OpenSSL 3.5.10, Perl 5.40.1): real archive_command encrypted WAL archive
+  with immutable offsite companion (10 entries), 3 real encrypted basebackups
+  (b1 also immutable 0444 offsite + manifest), dry-run plan keep b2/b3 +
+  6 WAL/prune 4 old WAL; apply pruned b1 + 4 WAL (manifest rewritten to 6
+  entries, no quarantine/temp leftovers); retained basebackup verify (MAC)
+  PASS, local + immutable offsite WAL verify PASS (offsite hash unchanged),
+  restore retained b2 + PITR through `wal_archive_crypt.sh fetch` from pruned
+  archive promoted timeline 2 with all markers, explicit kept-WAL fetch +
+  plaintext hash PASS, secret sweep PASS; tampered basebackup object/manifest,
+  tampered WAL object/manifest, immutable offsite apply refusals,
+  `--offsite-dir`, WAL-only all failed closed with no mutation. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w236-backup-retention/`;
+  docs `docs/runbooks/backup-restore-pitr.md` §3.4/§5.1.4/§5.5/§9,
+  `README.md`, `docs/production/{GOALS,README,verification-gaps}.md`.
+  `verify-all.sh` not edited (main agent wires test into `script-dry-runs`).
+- **Remaining:** local mutable stores only; no cloud WORM/object-store
+  lifecycle/remote transport; no automatic periodic schedule/timer firing; no
+  MAC-HMAC recomputation without passphrase/MAC key (structural + ciphertext
+  integrity only; run `basebackup_crypt.sh verify` / `wal_archive_crypt.sh
+  verify` with keys separately); no logical dump pruning (backup_logical.sh);
+  no immutable offsite retention/deletion; single-host arm64 live fixture
+  small scale only; no x86_64/hosted CI; prior gaps unchanged.

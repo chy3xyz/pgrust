@@ -1856,3 +1856,21 @@ experimental (`production_supported=false`); no multi-host/DNS/service
 switch/cutover certification/large scale/x86_64/hosted CI/external PKI/CRL/
 mTLS/cert rotation; passphrase-only AES-256-CBC/PBKDF2 + W226 HMAC-SHA256
 (no AEAD/KMS/cloud WORM); timer not fired.
+
+W236 adds local encrypted backup retention/prune tooling
+`scripts/ops/prune_backup_stores.sh` +
+`scripts/ops/test_prune_backup_stores.sh`: report-only `--check`/`--dry-run`
+or `--apply --confirm-retention`; strict local mutable v2/v3 basebackup/WAL
+manifest + ciphertext SHA-256/byte validation before mutation; basebackup
+keep-last/max-age/protected labels; WAL restore-window protection from oldest
+retained basebackup minus safety margin (default 3600s; timeline history +
+newest backup-history + kept-segment pgrc protection; all-WAL prune refused);
+quarantine-rename apply + atomic manifest rewrite; immutable/offsite refused;
+atomic 0600 JSON report. Offline **121** cases PASS; arm64
+`postgres:18 --network none` live prune + retained verify + restore/PITR +
+untouched immutable offsite + fail-closed tamper/offsite/WAL-only negatives +
+secret sweep PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w236-backup-retention/`).
+Limits: local mutable stores only; no cloud WORM/remote transport/lifecycle/
+automatic schedule firing; no MAC HMAC recomputation without key (run crypt
+verify tools separately); no logical dump prune; single-host arm64 live; prior
+gaps unchanged.
