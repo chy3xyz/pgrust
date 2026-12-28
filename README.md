@@ -508,6 +508,29 @@ Limits: still AES-256-CBC/PBKDF2 (no AEAD/GCM), operator-supplied key/KMS
 hook (no built-in external KMS/HSM client), no automatic key rotation, local
 0444 not cloud WORM, prior gaps unchanged.
 
+W235 closes the W222/W227 encrypted PITR systemd timer gap with a real
+systemd PID1 live-fire in a disposable privileged arm64 `postgres:18`
+container (systemd 257, `is-system-running=running`, 0 failed units):
+native PG18.7 encrypted WAL/basebackup + immutable 0444 offsite fixture and
+gated pgrust 0.4-source env (`--mode pgrust --experimental-pgrust-pitr`) both
+fired timer-triggered full PASS runs (native PASS #1/#2 auto rerun + manual
+`systemctl start` #3, wrong-passphrase and corrupt-basebackup timer runs
+failed closed exit 1 with FAIL report/history, timer stayed active/rescheduled
+#5, no mutation/secret leak; pgrust PASS #1/#2 with 22 `.pgrc` parts,
+`experimental=true`/`production_supported=false`). Reports/history mode 0600;
+`PITR_ENCRYPTED_ARGS` assertions and paths verified. Live fire found and fixed
+a noexec-`/tmp` `PrivateTmp` bug: `restore_command` now invokes
+`restore_wal.sh` via `/bin/sh` (`test_pitr_encrypted_cadence.sh` 325/325).
+Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w235-systemd-pitr-timer/`.
+Limits: disposable privileged container/systemd not a real host/VM,
+container-only rapid-fire timer drop-in, single-host arm64, no
+multi-host/x86_64/hosted CI; passphrase-only AES-256-CBC/PBKDF2 + W226
+encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM, built-in external KMS/HSM or
+automatic key rotation), local 0444 offsites not cloud WORM/remote transport;
+gated pgrust mode remains beta/experimental `production_supported=false`,
+native PG18 remains the production PITR path.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,
