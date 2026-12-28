@@ -1087,18 +1087,6 @@ fn multihost_timeout_keepalive_and_target_session_attrs() {
         r.err
     );
     let r = query(
-        &format!("{ci_a} load_balance_hosts=random"),
-        &[],
-        &home,
-        "select 1",
-    );
-    assert_eq!(r.rc, 2);
-    assert!(
-        r.err.contains("load_balance_hosts value \"random\""),
-        "{}",
-        r.err
-    );
-    let r = query(
         &format!("{ci_a} load_balance_hosts=bogus"),
         &[],
         &home,
@@ -1116,6 +1104,13 @@ fn multihost_timeout_keepalive_and_target_session_attrs() {
         before,
         "dialed before validation"
     );
+    // load_balance_hosts=random is accepted (libpq-compatible); on a
+    // single-host list it connects normally.
+    for extra in ["load_balance_hosts=random", "load_balance_hosts=disable"] {
+        let r = query(&format!("{ci_a} {extra}"), &[], &home, "select 1");
+        assert_eq!(r.rc, 0, "{extra}: {}", r.err);
+        assert_eq!(r.out, "1\n", "{extra}: {}", r.out);
+    }
 
     // connect_timeout bounds a server that accepts TCP but never responds.
     let stall = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1190,6 +1185,229 @@ fn multihost_timeout_keepalive_and_target_session_attrs() {
         let r = query(&format!("{ci_a} {opts}"), &[], &home, "select 1");
         assert_eq!(r.rc, 2, "{opts}");
         assert!(r.err.contains(want), "{opts}: {}", r.err);
+    }
+
+    drop(a);
+    drop(b);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn load_balance_hosts_random_permutes_hosts_and_forms() {
+    let work = work_dir("load-balance");
+    let home = work.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let a = start_server(ServerConfig {
+        password: None,
+        server_name: "A",
+        read_only: false,
+        in_recovery: false,
+    })
+    .unwrap();
+    let b = start_server(ServerConfig {
+        password: None,
+        server_name: "B",
+        read_only: false,
+        in_recovery: false,
+    })
+    .unwrap();
+
+    let host_pair = format!(
+        "host=127.0.0.1,127.0.0.1 port={},{} user=alice dbname=postgres sslmode=disable",
+        a.port, b.port
+    );
+    let count_servers = |attempts: &[String]| -> (usize, usize) {
+        let mut na = 0usize;
+        let mut nb = 0usize;
+        for (i, out) in attempts.iter().enumerate() {
+            match out.as_str() {
+                "A\n" => na += 1,
+                "B\n" => nb += 1,
+                other => panic!("attempt {i}: unexpected server output {other:?}"),
+            }
+        }
+        (na, nb)
+    };
+
+    // disable (and the default) always tries the first host.
+    for _ in 0..5 {
+        let r = query(
+            &format!("{host_pair} load_balance_hosts=disable"),
+            &[],
+            &home,
+            "select server_name",
+        );
+        assert_eq!(r.rc, 0, "disable: {}", r.err);
+        assert_eq!(r.out, "A\n");
+    }
+    assert_eq!(b.auth_ok.load(Ordering::Relaxed), 0, "disable reached B");
+
+    // Explicit load_balance_hosts=random reaches both healthy hosts over
+    // repeated connections (2^-32 failure chance for either host to be
+    // skipped) and preserves the host/port pairing.
+    let ci_random = format!("{host_pair} load_balance_hosts=random");
+    let mut outs = Vec::new();
+    for i in 0..32 {
+        let r = query(&ci_random, &[], &home, "select server_name");
+        assert_eq!(r.rc, 0, "random attempt {i}: {}", r.err);
+        outs.push(r.out);
+    }
+    let (na, nb) = count_servers(&outs);
+    assert!(na > 0 && nb > 0, "random distribution: A={na} B={nb}");
+
+    // PGLOADBALANCEHOSTS=random and disable via environment.
+    let mut env_outs = Vec::new();
+    for i in 0..32 {
+        let r = query(
+            &host_pair,
+            &[("PGLOADBALANCEHOSTS", "random")],
+            &home,
+            "select server_name",
+        );
+        assert_eq!(r.rc, 0, "env random attempt {i}: {}", r.err);
+        env_outs.push(r.out);
+    }
+    let (ena, enb) = count_servers(&env_outs);
+    assert!(
+        ena > 0 && enb > 0,
+        "env random distribution: A={ena} B={enb}"
+    );
+    let r = query(
+        &host_pair,
+        &[("PGLOADBALANCEHOSTS", "disable")],
+        &home,
+        "select server_name",
+    );
+    assert_eq!(r.rc, 0, "env disable: {}", r.err);
+    assert_eq!(r.out, "A\n");
+
+    // URI form with load_balance_hosts=random and a comma-separated
+    // authority host:port list.
+    let uri_random = format!(
+        "postgresql://alice@127.0.0.1:{},127.0.0.1:{}/postgres?sslmode=disable&load_balance_hosts=random",
+        a.port, b.port
+    );
+    let mut uri_outs = Vec::new();
+    for i in 0..32 {
+        let r = query(&uri_random, &[], &home, "select server_name");
+        assert_eq!(r.rc, 0, "uri random attempt {i}: {}", r.err);
+        uri_outs.push(r.out);
+    }
+    let (una, unb) = count_servers(&uri_outs);
+    assert!(
+        una > 0 && unb > 0,
+        "uri random distribution: A={una} B={unb}"
+    );
+
+    // Invalid load_balance_hosts from conninfo/env/URI fails before dial.
+    let before_total = a.auth_ok.load(Ordering::Relaxed) + b.auth_ok.load(Ordering::Relaxed);
+    for (ci, envs) in [
+        (format!("{host_pair} load_balance_hosts=bogus"), vec![]),
+        (
+            host_pair.clone(),
+            vec![("PGLOADBALANCEHOSTS", "bogus")],
+        ),
+        (
+            format!(
+                "postgresql://alice@127.0.0.1:{},127.0.0.1:{}/postgres?sslmode=disable&load_balance_hosts=bogus",
+                a.port, b.port
+            ),
+            vec![],
+        ),
+    ] {
+        let r = query(&ci, &envs, &home, "select 1");
+        assert_eq!(r.rc, 2, "{ci}: {}", r.err);
+        assert!(
+            r.err
+                .contains("invalid load_balance_hosts value: \"bogus\""),
+            "{ci}: {}",
+            r.err
+        );
+    }
+    assert_eq!(
+        a.auth_ok.load(Ordering::Relaxed) + b.auth_ok.load(Ordering::Relaxed),
+        before_total,
+        "invalid load_balance_hosts dialed a server"
+    );
+    // Explicit empty value is invalid in libpq (`load_balance_hosts=`).
+    let r = query(
+        &format!("{host_pair} load_balance_hosts="),
+        &[],
+        &home,
+        "select 1",
+    );
+    assert_eq!(r.rc, 2, "empty value: {}", r.err);
+    assert!(
+        r.err.contains("invalid load_balance_hosts value: \"\""),
+        "{}",
+        r.err
+    );
+    assert_eq!(
+        a.auth_ok.load(Ordering::Relaxed) + b.auth_ok.load(Ordering::Relaxed),
+        before_total,
+        "empty load_balance_hosts dialed a server"
+    );
+
+    // Random order remains valid with prefer-standby two-pass semantics:
+    // with no standby the second pass starts at the same shuffled index, so
+    // both primary hosts are reached across attempts (not always host A).
+    let ci_pref_ab =
+        format!("{host_pair} load_balance_hosts=random target_session_attrs=prefer-standby");
+    let mut pref_outs = Vec::new();
+    for i in 0..24 {
+        let r = query(&ci_pref_ab, &[], &home, "select server_name");
+        assert_eq!(r.rc, 0, "prefer-standby primary attempt {i}: {}", r.err);
+        pref_outs.push(r.out);
+    }
+    let (pna, pnb) = count_servers(&pref_outs);
+    assert!(
+        pna > 0 && pnb > 0,
+        "prefer-standby random fallback distribution: A={pna} B={pnb}"
+    );
+
+    // With a real standby in the list, random ordering still finds the
+    // standby on the first pass regardless of whether primary comes first.
+    let s = start_server(ServerConfig {
+        password: None,
+        server_name: "S",
+        read_only: true,
+        in_recovery: true,
+    })
+    .unwrap();
+    let ci_pref_as = format!(
+        "host=127.0.0.1,127.0.0.1 port={},{} user=alice dbname=postgres sslmode=disable load_balance_hosts=random target_session_attrs=prefer-standby",
+        a.port, s.port
+    );
+    let a_before = a.auth_ok.load(Ordering::Relaxed);
+    let s_before = s.auth_ok.load(Ordering::Relaxed);
+    for i in 0..24 {
+        let r = query(&ci_pref_as, &[], &home, "select server_name");
+        assert_eq!(r.rc, 0, "prefer-standby standby attempt {i}: {}", r.err);
+        assert_eq!(r.out, "S\n", "prefer-standby standby attempt {i}");
+    }
+    let a_delta = a.auth_ok.load(Ordering::Relaxed) - a_before;
+    let s_delta = s.auth_ok.load(Ordering::Relaxed) - s_before;
+    assert_eq!(s_delta, 24, "standby should answer every attempt");
+    assert!(
+        a_delta > 0 && a_delta < 24,
+        "random order should sometimes try primary before standby: a_delta={a_delta}"
+    );
+
+    // Failover: with one unreachable host in the list, random order still
+    // reaches the healthy server every time.
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let ci_down = format!(
+        "host=127.0.0.1,127.0.0.1 port={closed},{} user=alice dbname=postgres sslmode=disable load_balance_hosts=random",
+        a.port
+    );
+    for i in 0..8 {
+        let r = query(&ci_down, &[], &home, "select server_name");
+        assert_eq!(r.rc, 0, "random failover attempt {i}: {}", r.err);
+        assert_eq!(r.out, "A\n");
     }
 
     drop(a);

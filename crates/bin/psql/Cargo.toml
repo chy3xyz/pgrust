@@ -22,6 +22,8 @@ pg_b64 = { path = "../../common/base64" }
 pg_hmac = { path = "../../common/hmac" }
 pg_md5 = { path = "../../common/md5" }
 pg_path = { path = "../../port/pg_path" }
+pg_prng = { path = "../../common/pg_prng" }
+pg_strong_random = { path = "../../port/pg_strong_random" }
 pgclient = { path = "../../interfaces/pgclient" }
 saslprep = { path = "../../common/saslprep" }
 scram_common = { path = "../../common/scram_common" }
