@@ -3273,3 +3273,85 @@ Evidence:
   auth; no multi-host/DNS/service switch/cutover certification/large
   scale/x86_64/hosted CI/external PKI/CRL/mTLS/cert rotation; timer not
   installed/fired; no promoted-target `--wal-dir` checksum binding.
+
+## W235 real systemd PID1 encrypted PITR timer live-fire (2026-12-28)
+
+Closed the W222/W227 gap "systemd timer statically verified only, not
+installed/fired on a systemd host" for a disposable privileged Linux arm64
+container with real systemd 257 PID1 (not a real host/VM). Image
+`w235-systemd-pitr:local` (`sha256:04a6582c0139a0e4d0ab2dbe409029008db6f4598fb0ad0d21576e7e071576c1`)
+built locally from `postgres:18` (Debian trixie, official PG18.7 tools,
+OpenSSL 3.5.10, Perl, pgrust uid 999) plus apt `systemd-sysv`/`dbus`/
+`dbus-user-session`/`procps`/`iproute2`/`util-linux`/`ca-certificates`/
+`python3-minimal`, masked `systemd-modules-load.service`, repo service+timer
+and env installed verbatim at documented paths; container launched with
+`--privileged --cgroupns=host --network none --tmpfs /run --tmpfs /run/lock
+--tmpfs /tmp` (noexec) `--security-opt seccomp=unconfined --security-opt
+apparmor=unconfined --stop-signal=SIGRTMIN+3 /sbin/init`
+(`is-system-running=running`, 0 failed units). Ephemeral random passphrases
+stayed inside container `/etc/pgrust-backup` mode 0600 and were never
+logged/copied; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w235-systemd-pitr-timer/`.
+
+- **Native PG18 timer live-fire:** fixture native PG18.7 source with encrypted
+  WAL archive (`wal_archive_crypt.sh push --offsite-immutable`, 5 encrypted WAL
+  files incl. `.backup`) + encrypted basebackup (`basebackup_crypt.sh backup
+  --offsite-immutable`, 24,657,952 B local 0600 / offsite 0444, manifests and
+  immutable append-only manifests) under `/var/backups/pgrust/*`; env from
+  `deploy/backup/pgrust-backup.env.example` with label `w235-live-001` and
+  `PITR_ENCRYPTED_ARGS=--target-time ... --expect-timeline 2 --table
+  public.marker --expect-rows public.marker=2 --table public.items
+  --expect-rows public.items=20 --expect-checksum public.items=...`. Static
+  timer inspected (`OnCalendar=*-*-* 04:10:00`, `Persistent=true`,
+  `AccuracySec=1m`, `RandomizedDelaySec=10m`); container-only drop-in
+  `OnCalendar=`/`OnActiveSec=2s`/`OnUnitActiveSec=15s` rapid-fired the
+  unchanged unit. `systemctl enable --now pgrust-pitr-encrypted-verify.timer`
+  fired full PASS run #1 (`TriggeredBy=...timer`, report/history mode 0600,
+  `status=PASS`/`exit_code=0`, `experimental=false`/`production_supported=true`/
+  `scope=native-pg18-encrypted-pitr-cadence`, drill performed+verified,
+  target_time `2026-12-28T13:34:10.772531+00`, timeline 2, age 11s, RPO 3s,
+  RTO 1s, recovery 1s, offsite immutable local-only/worm=false) and automatic
+  timer rerun PASS #2 (RTO 2s, recovery 1s); manual `systemctl start` PASS #3
+  (RTO 1s, recovery 0s). History 3 PASS lines preserved.
+- **Failure paths (fail closed, no mutation):** env pointed at wrong
+  passphrase 0600 file -> timer-triggered service exited 1, FAIL report/history
+  (`ciphertext MAC verification failed` for basebackup + WAL, `drill.performed=
+  false`), timer stayed `active/waiting` with NextElapse advanced and
+  automatically retried #5 FAIL; one byte corrupted in local
+  `basebackup.tar.enc` -> timer-triggered service exited 1, FAIL report/history
+  (`ciphertext sha256 mismatch`, drill not performed). Fixture hashes
+  unchanged by failed invocations (corrupt test snapshot unchanged
+  post-run), no leftover postgres/work dir, secret sweep found neither
+  passphrase in journal/reports/history/logs/evidence.
+- **Gated pgrust-source timer live-fire (experimental):** second env/fixture
+  with W199 pgrust 0.4-beta arm64 artifact mounted read-only at
+  `/opt/pgrust-art/bin`, pgrust by-reference columnar source (events 1-3=3000
+  pre-backup, batch4=4000 at T1, batches 5-6 post-T1), 22 `.pgrc` archive parts
+  (95,450 B) and W226 MAC manifests; `PITR_ENCRYPTED_ARGS=--mode pgrust
+  --experimental-pgrust-pitr --pgrust-bin /opt/pgrust-art/bin --pg-bin
+  /usr/lib/postgresql/18/bin ...`. Timer-triggered PASS #1 and automatic rerun
+  PASS #2 (`experimental=true`, `production_supported=false`,
+  `scope=experimental-pgrust-source-encrypted-pitr-cadence`,
+  `source_flavor=target_flavor=pgrust`, `gate_acknowledged=true`, marker=2,
+  items=20+MD5, events=4000 checksum
+  `c4f656c7b44cb47244c316e5a32f3dcd`, `.pgrc` expected=22/ok=true, timeline 2,
+  pgrust identity/`pgrcolumnar`, stopped pgrust `pg_checksums --check` PASS,
+  RTO 4s/recovery 2s, history 2 PASS lines mode 0600, secret sweep clean).
+- **Real bug fixed:** under systemd `PrivateTmp=true` backed by a noexec `/tmp`
+  (the container `--tmpfs /tmp` mount), `restore_command` executing
+  `restore_wal.sh` directly failed `Permission denied`. `pitr_encrypted_cadence.sh`
+  now writes `restore_command = '/bin/sh ''<script>'' %f %p'`; offline
+  `test_pitr_encrypted_cadence.sh` now **325/325** (2 new cases: `/bin/sh`
+  restore_command form + `/bin/sh` invocation) and bash -n/shellcheck clean.
+- **Validation:** `test_pitr_encrypted_cadence.sh` 325 passed/0 failed;
+  `bash -n`/shellcheck clean; doc-paths/script-lint/security-ratchet PASS.
+- **Honest limits:** disposable privileged arm64 container/systemd, not a
+  real host/VM, non-privileged systemd/AppArmor/SELinux, or boot-time hardware;
+  timer rapid-fire drop-in only in container; single-host small fixture; no
+  multi-host/x86_64/hosted CI/large-scale RTO-RPO SLA; passphrase-only
+  AES-256-CBC/PBKDF2 with W226 encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM,
+  built-in external KMS/HSM or automatic key rotation) and local
+  0444/append-only offsites (not cloud WORM/remote transport); reports/history
+  local files; gated pgrust mode remains beta/experimental
+  (`production_supported=false`), native PG18 remains the supported PITR path;
+  promoted-target `--wal-dir` checksum binding remains open.

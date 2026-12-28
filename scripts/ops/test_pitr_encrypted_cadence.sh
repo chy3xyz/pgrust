@@ -1017,6 +1017,7 @@ assert_file_contains "full-explicit-restore-script-passfile" "$WORK1/restore_wal
 assert_file_contains "full-explicit-restore-script-placeholders" "$WORK1/restore_wal.sh" '--filename "$1" --target "$2"'
 assert_file_not_contains "full-explicit-restore-script-no-secret" "$WORK1/restore_wal.sh" "$SECRET"
 assert_file_contains "full-explicit-conf-restore" "$WORK1/pgdata/postgresql.conf" "restore_command = '"
+assert_file_contains "full-explicit-conf-restore-shell" "$WORK1/pgdata/postgresql.conf" "restore_command = '/bin/sh ''"
 assert_file_contains "full-explicit-conf-time" "$WORK1/pgdata/postgresql.conf" "recovery_target_time = '2026-12-28 12:00:00+00'"
 assert_file_contains "full-explicit-conf-promote" "$WORK1/pgdata/postgresql.conf" "recovery_target_action = 'promote'"
 assert_file_contains "full-explicit-conf-listen" "$WORK1/pgdata/postgresql.conf" "listen_addresses = ''"
@@ -1029,6 +1030,10 @@ if [ "$FETCH_RC" -ne 0 ] || [ ! -f "$TMPROOT/fetched.wal" ]; then
     fail "full-explicit-restore-script-invoke" "restore_wal.sh fetch stub failed" "$(cat "$WORK1/wal-fetch.log" 2>/dev/null || true)"
 fi
 pass "full-explicit-restore-script-invoke"
+if ! /bin/sh "$WORK1/restore_wal.sh" 000000010000000000000002 "$TMPROOT/fetched-sh.wal" || [ ! -f "$TMPROOT/fetched-sh.wal" ]; then
+    fail "full-explicit-restore-script-sh-invoke" "restore_wal.sh fetch stub via /bin/sh failed" "$(cat "$WORK1/wal-fetch.log" 2>/dev/null || true)"
+fi
+pass "full-explicit-restore-script-sh-invoke"
 if ! grep -Fq "wal_archive_crypt fetch --archive-dir $WAL_DIR --offsite-dir $WAL_OFFSITE_DIR --passphrase-file $PASS_FILE --filename 000000010000000000000001 --target $TMPROOT/fetched.wal" "$STUB_ARGV_LOG"; then
     fail "full-explicit-fetch-argv" "expected fetch args from restore_wal.sh" "$(cat "$STUB_ARGV_LOG")"
 fi

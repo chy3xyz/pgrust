@@ -2232,7 +2232,9 @@ write_recovery_config() {
         DRILL_ERROR_DETAIL="cannot secure restore_command script"
         return 1
     }
-    restore_cmd_shell="$(shell_squote "$RESTORE_WAL_SCRIPT") %f %p"
+    # Invoke via /bin/sh so the wrapper remains usable when /tmp (including
+    # systemd PrivateTmp backed by a noexec /tmp mount) is mounted noexec.
+    restore_cmd_shell="/bin/sh $(shell_squote "$RESTORE_WAL_SCRIPT") %f %p"
     restore_cmd_conf=$(escape_conf_squote "$restore_cmd_shell")
     socket_conf=$(escape_conf_squote "$SOCKET_DIR")
     rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
