@@ -1952,7 +1952,7 @@ W238 adds scheduled local encrypted backup/WAL retention pruning systemd units
 `scripts/ops/prune_backup_stores_systemd.sh` (deliberate failure policy,
 `PRUNE_*` env knobs in `deploy/backup/pgrust-backup.env.example`, fixed
 `--apply --confirm-retention`, no eval/secrets/offsite/immutable/extra-arg
-bypass; offline `test_prune_backup_systemd_units.sh` **203** host / **202**
+bypass; offline `test_prune_backup_systemd_units.sh` **206** host / **205**
 container cases PASS, W236 121 unchanged). Live-fired under real systemd 257
 PID1 in a disposable privileged arm64 `postgres:18` container (0 failed
 units): timer-triggered unset/invalid env and immutable-offsite failures

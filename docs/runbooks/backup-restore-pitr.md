@@ -2080,8 +2080,8 @@ parsing, wrapper validation and fixed-flag/no-eval/no-secret behavior, positive
 wrapper knob mapping on synthetic fixtures, and fail-closed negatives (unset/
 relative/invalid knobs, unsupported extra args/offsite/immutable/now-epoch,
 immutable/read-only/tampered stores with no mutation, report 0600/status
-`error`). Host and container results: **203 passed (host, with shellcheck) /
-202 passed (container, shellcheck skipped), 0 failed**; W236 suite still 121
+`error`). Host and container results: **206 passed (host, with shellcheck) /
+205 passed (container, shellcheck skipped), 0 failed**; W236 suite still 121
 passed. `bash -n`/shellcheck clean.
 
 W238 live validation (disposable privileged arm64 `postgres:18` container

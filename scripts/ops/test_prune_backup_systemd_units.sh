@@ -334,6 +334,11 @@ run_cmd bash -n "$WRAPPER"
 expect_ok "wrapper-bash-n"
 run_cmd bash -n "$SCRIPT_DIR/test_prune_backup_systemd_units.sh"
 expect_ok "test-script-bash-n"
+run_cmd env -i PATH="$PATH" HOME="$TMPROOT" LC_ALL=C bash "$WRAPPER" --help
+expect_ok "wrapper-help"
+assert_contains "wrapper-help-usage" "$LAST_OUT" "Usage: prune_backup_stores_systemd.sh"
+run_cmd env -i PATH="$PATH" HOME="$TMPROOT" LC_ALL=C bash "$WRAPPER" --bogus
+expect_fail_rc_substr "wrapper-unexpected-arg" 2 "unexpected argument: --bogus"
 
 if command -v shellcheck >/dev/null 2>&1; then
     run_cmd shellcheck "$WRAPPER"

@@ -28,6 +28,18 @@ SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 PRUNE_TOOL="$SCRIPT_DIR/prune_backup_stores.sh"
 
+usage() {
+    cat <<'EOF'
+Usage: prune_backup_stores_systemd.sh [--help]
+
+Scheduled systemd wrapper for scripts/ops/prune_backup_stores.sh: validates
+non-secret PRUNE_* environment knobs and execs the local-mutable prune tool
+with fixed --apply --confirm-retention. Reads no secrets, accepts no offsite/
+immutable or extra-arg knobs. Exit codes: 0 help/success, 1 prune error, 2
+wrapper config/usage error.
+EOF
+}
+
 config_error() {
     printf '%s: config error: %s\n' "$SCRIPT_NAME" "$*" >&2
     exit 2
@@ -73,6 +85,16 @@ validate_uint() {
     fi
     printf '%s\n' "$digits"
 }
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    usage
+    exit 0
+fi
+if [ "$#" -gt 0 ]; then
+    printf '%s: error: unexpected argument: %s\n' "$SCRIPT_NAME" "$1" >&2
+    usage >&2
+    exit 2
+fi
 
 if [ ! -f "$PRUNE_TOOL" ]; then
     config_error "prune tool not found: $PRUNE_TOOL"

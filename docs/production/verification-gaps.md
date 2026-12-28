@@ -4578,8 +4578,8 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   `--apply --confirm-retention`. Failure policy: wrapper config errors exit 2,
   prune validation/tamper/immutable errors exit 1 (`ActiveState=failed`,
   timer stays `active/waiting`, no mutation; optional mode-0600 error report).
-  Offline `scripts/ops/test_prune_backup_systemd_units.sh` **203 passed** host
-  / **202 passed** container (no shellcheck), W236 suite still 121;
+  Offline `scripts/ops/test_prune_backup_systemd_units.sh` **206 passed** host
+  / **205 passed** container (no shellcheck), W236 suite still 121;
   `bash -n`/shellcheck clean. Live-fire in disposable privileged arm64
   `postgres:18` real systemd 257 PID1 container (`is-system-running=running`,
   0 failed units, repo units verbatim, env example with only container fixture

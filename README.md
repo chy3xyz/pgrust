@@ -642,7 +642,7 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   eval/secret/env-expanded ExecStart; rejects `PRUNE_EXTRA_ARGS`/offsite/
   immutable/clock-override knobs fail closed). `PRUNE_BASEBACKUP_DIR`/
   `PRUNE_KEEP_LAST`/`PRUNE_REPORT_JSON` required; WAL dir empty = basebackup
-  only. New `scripts/ops/test_prune_backup_systemd_units.sh` **203 passed**
+  only. New `scripts/ops/test_prune_backup_systemd_units.sh` **206 passed**
   (host, incl. shellcheck; 202 in container without shellcheck), W236 suite
   still 121; live-fire in disposable privileged arm64 `postgres:18` real
   systemd 257 PID1 (0 failed units, container-only rapid-fire timer drop-in):
