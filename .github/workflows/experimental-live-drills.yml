@@ -130,6 +130,11 @@ on:
         required: false
         default: true
         type: boolean
+      full_matrix:
+        description: "Run opt-in live-drill-matrix build/smoke/sql/isolation on linux/amd64 and linux/arm64 (heavy, experimental)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: experimental-live-drills-${{ github.ref }}
@@ -1622,5 +1627,61 @@ jobs:
         with:
           name: experimental-split-brain-report
           path: ${{ runner.temp }}/split-brain-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  # -------------------------------------------------------------------------
+  # W204: code-defined platform x mode drill matrix
+  # -------------------------------------------------------------------------
+  full-matrix-plan:
+    name: live drill matrix offline plan (amd64+arm64 check/plan/dry-run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate matrix tests and offline plans (no Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/live-drill-matrix.sh scripts/ci/test_live_drill_matrix.sh
+          bash scripts/ci/test_live_drill_matrix.sh
+          scripts/ci/live-drill-matrix.sh --check
+          scripts/ci/live-drill-matrix.sh --plan
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/amd64 --modes build,smoke,sql,isolation
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/arm64 --modes upgrade,backup,soak
+          echo "W204 matrix is locally validated/dry-run only; hosted Actions disabled (HTTP 422), no hosted run claimed." >> "$GITHUB_STEP_SUMMARY"
+
+  full-matrix:
+    name: live drill matrix ${{ matrix.platform }} (opt-in experimental build/smoke/sql/isolation)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_matrix }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    env:
+      PGRUST_LINUX_BUILD_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+      PGRUST_LINUX_POSTGRES_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare disposable artifacts directory
+        shell: bash
+        run: mkdir -p "$RUNNER_TEMP/live-drill-matrix-artifacts"
+      - name: Run matrix build/smoke/sql/isolation (digest-pinned Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/ci/live-drill-matrix.sh --platform "${{ matrix.platform }}" \
+            --modes build,smoke,sql,isolation \
+            --artifacts-dir "$RUNNER_TEMP/live-drill-matrix-artifacts" \
+            --timeout 7200
+      - name: Upload matrix reports and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-drill-matrix-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: |
+            ${{ runner.temp }}/live-drill-matrix-artifacts
           if-no-files-found: warn
           retention-days: 30

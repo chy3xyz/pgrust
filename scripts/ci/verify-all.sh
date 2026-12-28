@@ -37,10 +37,15 @@ Lanes:
   fuzzgen             fuzzgen tests + offline sitediff smoke --dry-run
   workspace-hygiene   cargo xtask check workspace-deps + test-registry
   workspace-tests     ci.yml's 8-crate core lib test subset
+  workspace-tests-full sharded full-workspace cargo check (fuzzgen excluded;
+                      offline metadata enumeration; not part of script-dry-runs)
+  sanitizers          sanitizer/Miri matrix wrapper (ASan/TSan/pagepool TSan;
+                      Miri via pinned nightly; UBSan explicit GAP)
   isolation-overlay   data-only offline lane; exits 78 (EX_GAP); live runner is scripts/regress/run-isolation-overlay.sh wired in linux-regress.yml
   gaps                checks the gap inventory doc and prints tracked gaps
   script-lint         bash -n all *.sh; shellcheck on operational scripts and
-                      deploy/**; workflow YAML parse + actionlint; py_compile
+                      deploy/**; workflow YAML parse + actionlint; workflow
+                      drift/guard tests; py_compile
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
                       replication, soak, bench, release, healthcheck, supervisor,
                       plus offline self-tests for pitr_drill.sh (79 cases),
@@ -53,8 +58,11 @@ Lanes:
                       cases), container image build/SBOM/smoke offline tests
                       (W168), SQL divergence classifier synthetic fixtures
                       (23 cases, W175), backup cadence cadence-verification
-                      offline tests (49 cases, W182), and benchmark gate
-                      check/dry-run + offline fixtures/stubs self-tests (W189)
+                      offline tests (49 cases, W182), benchmark gate
+                      check/dry-run + offline fixtures/stubs self-tests (W189),
+                      and W204 self-tests for workspace-tests-full (43),
+                      sanitizers (60), live-drill-matrix (59), and
+                      crash/fuzz live-gap wiring (56)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -79,12 +87,27 @@ plus the local-only concurrency-models lane):
   proofs-smoke       [gate, Kani]     proofs/utf8 islegal_len1 (Kani 0.67.0);
                                       exits 78 if cargo-kani / C compiler absent
   crash-simulator    [gate]           cd crash-simulator && cargo test --locked;
-                                      plus simharness validate-profile smoke
+                                      plus simharness validate-profile smoke (profile CLI)
   fuzzgen            [gate]           cargo test -p fuzzgen --locked;
                                       plus sitediff smoke --dry-run (offline fixture)
   workspace-hygiene  [gate]           cargo xtask check workspace-deps --enforce;
                                       cargo xtask check test-registry
   workspace-tests    [gate]           cargo test for the 8-crate ci.yml subset, --lib
+  workspace-tests-full [gate]         scripts/ci/workspace-tests-full.sh --check then
+                                      sharded full-workspace cargo check --all-targets
+                                      --locked with deterministic offline metadata
+                                      enumeration, fuzzgen excluded, timeout; env:
+                                      PGRUST_WORKSPACE_FULL_KIND (check|test),
+                                      PGRUST_WORKSPACE_FULL_SHARD (N/M),
+                                      PGRUST_WORKSPACE_FULL_TIMEOUT. Executes cargo;
+                                      NOT part of quick script-dry-runs. Offline
+                                      self-test: scripts/ci/test_workspace_tests_full.sh
+  sanitizers         [gate]           scripts/ci/sanitizers.sh --check then selected
+                                      lanes (env PGRUST_SANITIZER_LANES default
+                                      asan,tsan,pagepool-tsan; Docker required,
+                                      digest-pinned rust image). Miri via pinned
+                                      nightly; UBSan explicit GAP (exit 78).
+                                      Offline self-test: scripts/ci/test_sanitizers.sh
   isolation-overlay  [GAP, exits 78]  444 specs / 407 expected / schedule.extra are
                                       present; offline lane is data-only; live runner
                                       is scripts/regress/run-isolation-overlay.sh
@@ -95,6 +118,9 @@ plus the local-only concurrency-models lane):
                                       and deploy/**; YAML parse of .github/workflows
                                       (ruby or python3+PyYAML) + actionlint (local
                                       binary or docker rhysd/actionlint:latest);
+                                      python3 scripts/ci/test_workflow_matrix.py
+                                      workflow drift/guard checks (toolchains,
+                                      digest images, required jobs/lanes/gaps);
                                       python3 -m py_compile on all tracked *.py
   script-dry-runs    [gate]           --help on scripts/ops/*.sh and
                                       scripts/replication/*.sh; offline self-tests
@@ -147,6 +173,10 @@ plus the local-only concurrency-models lane):
                                       linux_container_soak); --plan on bench;
                                       bench_gate --check/--dry-run + offline
                                       benchmark gate self-tests (W189);
+                                      W204 self-tests test_workspace_tests_full.sh
+                                      (43), test_sanitizers.sh (60),
+                                      test_live_drill_matrix.sh (59),
+                                      test_live_crash_fuzz_wiring.sh (56);
                                       --help on release/healthcheck/supervisor and
                                       container smoke/SBOM scripts;
                                       scripts/release/test_build_container_image.sh
@@ -184,9 +214,15 @@ Not wired here (see docs/production/verification-gaps.md):
     scripts/ops/supervisor_live_drill.sh live run);
     experimental gated pgrust self-PITR / replication / HA drills run only in
     .github/workflows/experimental-live-drills.yml (postgres:18 + built artifact)
-  - full 943-member workspace test suite and sanitizer runs
-  - Miri/sanitizer lanes (available via scripts/ci/concurrency-quality-gates.sh
-    and .github/workflows/quality-gates.yml, not in the nightly script)
+  - full 943-member workspace test/sanitizer execution is wired as the
+    `workspace-tests-full` and `sanitizers` lanes (scripts/ci/*) plus nightly
+    jobs, but not executed by quick script-dry-runs and not executed on hosted
+    Actions (Actions disabled HTTP 422; local dry-run/check only)
+  - Miri/sanitizer lanes (available via scripts/ci/sanitizers.sh and
+    .github/workflows/quality-gates.yml; Miri requires pinned nightly)
+  - x86_64+arm64 live drill matrix execution for upgrade/backup/soak modes and
+    crash-simulator/fuzzgen live modes are explicit fail-closed GAPs
+    (scripts/ci/live-drill-matrix.sh, scripts/ci/live-crash-fuzz-modes.sh)
 EOF
 }
 
@@ -279,6 +315,27 @@ lane_workspace_tests() {
         -p mcx --lib --locked
 }
 
+lane_workspace_tests_full() {
+    require_cmd cargo workspace-tests-full
+    require_cmd python3 workspace-tests-full
+    [ -f scripts/ci/workspace-tests-full.sh ] || gap "scripts/ci/workspace-tests-full.sh is missing"
+    local kind shard timeout
+    kind="${PGRUST_WORKSPACE_FULL_KIND:-check}"
+    shard="${PGRUST_WORKSPACE_FULL_SHARD:-1/1}"
+    timeout="${PGRUST_WORKSPACE_FULL_TIMEOUT:-7200}"
+    bash scripts/ci/workspace-tests-full.sh --check --kind "$kind" --shard "$shard" --timeout "$timeout"
+    bash scripts/ci/workspace-tests-full.sh --kind "$kind" --shard "$shard" --timeout "$timeout"
+}
+
+lane_sanitizers() {
+    require_cmd bash sanitizers
+    [ -f scripts/ci/sanitizers.sh ] || gap "scripts/ci/sanitizers.sh is missing"
+    local lanes
+    lanes="${PGRUST_SANITIZER_LANES:-asan,tsan,pagepool-tsan}"
+    bash scripts/ci/sanitizers.sh --check --lanes "$lanes"
+    bash scripts/ci/sanitizers.sh --lanes "$lanes"
+}
+
 lane_script_lint() {
     require_cmd bash script-lint
     require_cmd shellcheck script-lint
@@ -365,6 +422,18 @@ for path in sys.argv[1:]:
     else
         echo "script-lint: SKIP actionlint (no local binary and no usable docker daemon; workflow YAML parse still enforced)"
     fi
+
+    # 3b. Workflow drift/guard tests (YAML structure, pinned toolchains/images,
+    #     required jobs/lanes/gaps; actionlint inside test skips explicitly if
+    #     unavailable).
+    [ -f scripts/ci/test_workflow_matrix.py ] || gap "scripts/ci/test_workflow_matrix.py is missing"
+    if ! out="$(python3 scripts/ci/test_workflow_matrix.py 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_workflow_matrix.py failed" >&2
+        exit 1
+    fi
+    printf '%s\n' "$out"
+    echo "script-lint: workflow drift/guard tests OK (test_workflow_matrix.py)"
 
     # 4. Compile every tracked Python script to bytecode (cache redirected to
     #    a temp prefix so the worktree stays clean).
@@ -739,6 +808,54 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/ci/test_linux_full_regress.sh offline tests OK"
 
+    if ! out="$(bash scripts/ci/test_workspace_tests_full.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_workspace_tests_full.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_workspace_tests_full\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_workspace_tests_full.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ci/test_workspace_tests_full.sh offline tests OK"
+
+    if ! out="$(bash scripts/ci/test_sanitizers.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_sanitizers.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_sanitizers\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_sanitizers.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ci/test_sanitizers.sh offline tests OK"
+
+    if ! out="$(bash scripts/ci/test_live_drill_matrix.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_live_drill_matrix.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_live_drill_matrix\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_live_drill_matrix.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ci/test_live_drill_matrix.sh offline tests OK"
+
+    if ! out="$(bash scripts/ci/test_live_crash_fuzz_wiring.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_live_crash_fuzz_wiring.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_live_crash_fuzz_wiring\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_live_crash_fuzz_wiring.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ci/test_live_crash_fuzz_wiring.sh offline tests OK"
+
     out="$(bash scripts/bench/reproducible_bench.sh --plan --database bench_test --schema w11_bench)"
     if ! grep -q 'no server contacted and no files written' <<< "$out"; then
         echo "FAIL: reproducible_bench.sh --plan did not report offline plan mode" >&2
@@ -918,7 +1035,11 @@ lane_gaps() {
         "script-lint" \
         "script-dry-runs" \
         "doc-paths" \
-        "live pgrust drills"; do
+        "live pgrust drills" \
+        "workspace-tests-full" \
+        "sanitizers.sh" \
+        "live-drill-matrix.sh" \
+        "crash-simulator/fuzzgen live"; do
         if ! grep -Fq -- "$token" "$doc"; then
             echo "FAIL: $doc does not mention required gap token: $token" >&2
             missing=1
@@ -931,7 +1052,8 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs ledger completeness: repaired (0 duplicates / 0 unexplained extras); gate via --lane proofs-ledger
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
-  - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
+  - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run; explicit live GAP job scripts/ci/live-crash-fuzz-modes.sh exits 78
+  - W204 workspace-tests-full + sanitizers lanes/nightly shard+matrix jobs are locally dry-run/actionlint-validated only; hosted Actions disabled (HTTP 422), and x86_64+arm64 live drill matrix upgrade/backup/soak execution remains explicit GAP
   - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh/test_ha_quorum_report.py/test_netns_partition_report.py/test_ha_auto_failover_report.py/test_walgen_fault_shim.sh/test_walgen_fault_repair_drill.sh/test_filesystem_fault_drill.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA/WALGEN fault+repair drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending); the W161 privileged loop/dm/ext4 filesystem fault drill is locally validated in privileged Docker, its offline tests are wired here and in the experimental walgen job, and its live privileged-Docker job is not wired
   - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
   - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
@@ -962,6 +1084,8 @@ case "$1" in
             fuzzgen)           lane_fuzzgen ;;
             workspace-hygiene) lane_workspace_hygiene ;;
             workspace-tests)   lane_workspace_tests ;;
+            workspace-tests-full) lane_workspace_tests_full ;;
+            sanitizers)        lane_sanitizers ;;
             isolation-overlay) lane_isolation_overlay ;;
             gaps)              lane_gaps ;;
             script-lint)       lane_script_lint ;;

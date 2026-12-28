@@ -337,6 +337,19 @@ for the full-feature Linux SQL/isolation lane; hosted Actions remain disabled
 (battery/clamshell preflight). See
 `docs/production/isolation-linux-results.md`.
 
+W204 extends local continuous-verification tooling (hosted Actions still
+disabled HTTP 422; no hosted run is claimed): sharded full-workspace
+check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,
+offline metadata enumeration, 8-shard nightly job), sanitizer/Miri wrapper
+(`scripts/ci/sanitizers.sh`, ASan/TSan/pagepool TSan plus pinned Miri nightly;
+UBSan explicit fail-closed GAP), x86_64+arm64 production/drill matrix
+(`scripts/ci/live-drill-matrix.sh`; build/smoke/sql/isolation delegated;
+upgrade/backup/soak live execution explicit GAPs), explicit crash-simulator/
+fuzzgen live-mode GAP scaffold (`scripts/ci/live-crash-fuzz-modes.sh`), and a
+workflow drift guard (`scripts/ci/test_workflow_matrix.py`). All additions are
+locally dry-run/unit/actionlint-validated only; full-workspace compile and
+sanitizer/live drills were not executed in this batch. See `docs/ci-matrix.md`.
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),

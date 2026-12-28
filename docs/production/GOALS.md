@@ -275,7 +275,7 @@ TLS options, and CI wiring remain open; see
 
 | Goal | Delivered artifacts/evidence | Remaining exit-gate gaps (not green) |
 |---|---|---|
-| **G0 — Reproducible verification foundation** | `.github/workflows/nightly.yml`; `scripts/ci/verify-all.sh`; `scripts/check.sh`; `docs/production/verification-gaps.md`; `proofs/LEDGER-REPAIR-NOTES.md`; `scripts/ci/security_ratchet.py`; `scripts/ci/check_doc_paths.py`; `scripts/ci/native-pg18-drills.sh`; `.github/workflows/experimental-live-drills.yml` (W134); `scripts/ci/experimental_report.py`. | Exit gate not met. `regress/isolation-overlay/` still has no runner (lane exits 78); full `proofs/run-suite.sh` tiers and `proofs/check-suite-names.py` not wired; crash-simulator/fuzzgen live modes not wired; full 943-member workspace tests and sanitizers not wired; native PG18 reference drills run in `postgres:18`, and W134 wires experimental gated self-PITR/replication/HA drills in a separate weekly workflow plus offline PITR/replication self-tests into `script-dry-runs` (local validation only; hosted dispatch pending; live server backup/restore, logical subscriber, upgrade, soak, bench still not wired); no GitHub Actions run pass/fail artifacts recorded in this checkout; headline perf claims unverified. |
+| **G0 — Reproducible verification foundation** | `.github/workflows/nightly.yml`; `scripts/ci/verify-all.sh`; `scripts/check.sh`; `docs/production/verification-gaps.md`; `proofs/LEDGER-REPAIR-NOTES.md`; `scripts/ci/security_ratchet.py`; `scripts/ci/check_doc_paths.py`; `scripts/ci/native-pg18-drills.sh`; `.github/workflows/experimental-live-drills.yml` (W134); `scripts/ci/experimental_report.py`; W204 `scripts/ci/workspace-tests-full.sh`, `scripts/ci/sanitizers.sh`, `scripts/ci/live-drill-matrix.sh`, `scripts/ci/live-crash-fuzz-modes.sh`, `scripts/ci/test_workflow_matrix.py`, `docs/ci-matrix.md`. | Exit gate not met. `regress/isolation-overlay/` still has no runner (lane exits 78); full `proofs/run-suite.sh` tiers and `proofs/check-suite-names.py` not wired; crash-simulator/fuzzgen live modes remain explicit fail-closed GAPs (exit 78; live DUT / absent `scripts/sitediff-cell.sh`); W204 adds sharded full 943-member workspace check/test tooling (8-shard nightly job, `fuzzgen` excluded), a sanitizer/Miri wrapper (ASan/TSan/pagepool TSan, pinned Miri nightly; UBSan explicit GAP), and a linux/amd64+linux/arm64 x mode drill matrix with explicit upgrade/backup/soak live GAPs; all W204 additions are locally dry-run/unit/actionlint-validated only because hosted Actions remain disabled (HTTP 422), with no local full-workspace compile/sanitizer/live-matrix execution and no hosted run pass/fail artifacts recorded in this checkout; native PG18 reference drills run in `postgres:18`, and W134 wires experimental gated self-PITR/replication/HA drills in a separate weekly workflow plus offline PITR/replication self-tests into `script-dry-runs` (local validation only; hosted dispatch pending; live server backup/restore, logical subscriber, upgrade, soak, bench still not wired); headline perf claims unverified. |
 **Automated TLS/SCRAM and gated split-brain/fencing characterization (W127):** added `--tls-scram` to `scripts/replication/physical_failover_drill.sh` (disposable self-signed cert with SAN `IP:127.0.0.1`, `hostssl` + `scram-sha-256` passfile mode 0600, `sslmode=verify-full`, `hostnossl` rejected, TLS verified on client/replica/walsender/post-promote; no secret in argv/logs/report; native behavior and pgrust promotion gate exit 3 preserved) and added gated `scripts/replication/ha_splitbrain_drill.sh` (live requires `--experimental-split-brain`, exit 3 otherwise; disposable native PG18 old primary + pgrust standby; promotes pgrust while old primary stays running/writable; records no fencing/split-brain resolution, timeline 1 vs 2 divergence with history, bounded RPO/RTO under small load with simulated replication gap, naive rejoin failure/rebuild requirement, rebuild from promoted pgrust via official `pg_basebackup`, and two-level native cascading standby) plus 13 offline cases in `scripts/replication/test_replication_drills.sh`. On the W125 Linux aarch64 artifact (official PG18.7) live runs PASSed: pgrust `--tls-scram --experimental-pgrust-promote` (TLSv1.3 everywhere, timeline 1 -> 2), gated default exit 3, native reference PASS, and split-brain/fencing PASS (old primary accepted diverged write id=1001, no automatic fencing/resolution; promoted timeline 2; naive rejoin failed with `End of WAL reached on timeline 1` / `new timeline 2 forked off ... before current recovery point`; RPO 20 rows/3048 bytes under injected gap; RTO ~126 ms; rebuilt native standby + cascade caught up; note native standby rebuilt from promoted pgrust must match `max_worker_processes=16` vs native default 8). No pgrust Rust bug was found and no Rust change was needed. Still experimental disposable-cluster characterization, **not** production failover/fencing: no quorum/STONITH/automatic failover/split-brain prevention, async RPO > 0 in that drill (W140 later live-validated sync mode below), one promo timeline chain only, pgrust cascading standby untested, no high-load/real-partition/soak, no release/x86_64 or CI wiring, and TLS rotation/mTLS/credential stores remain open; evidence outside repo under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w127-ha/`.
 
 **Synchronous replication live validation (W140):** added
@@ -3343,3 +3343,35 @@ TLS client options.
   (not WAL replay/recovery); official does not semantically decode pgrc/
   Storage extension payloads; not every RMGR/option; other PG minor
   versions, scale, x86_64/hosted remained open.
+
+### Item 5 follow-up W204 (2026-12-28)
+
+- **W204 continuous verification matrix tooling (code-completable):**
+  `scripts/ci/workspace-tests-full.sh` deterministic offline-metadata
+  enumeration + sorted round-robin `--shard N/M` + `fuzzgen` exclusion +
+  `--kind check|test` + `--plan`/`--dry-run`/`--check` + timeout; wired as
+  `verify-all.sh --lane workspace-tests-full` and an 8-shard nightly job pinned
+  to Rust 1.96.0. `scripts/ci/sanitizers.sh` unified `--plan`/`--check` matrix
+  over existing ASan/TSan/pagepool TSan/Miri gates with digest-pinned Docker
+  image validation and explicit fail-closed UBSan GAP; wired into
+  `quality-gates.yml` and `nightly.yml` sanitizer jobs. `scripts/ci/live-drill-matrix.sh`
+  code-defined `linux/amd64`+`linux/arm64` x
+  `build,smoke,sql,isolation,upgrade,backup,benchmark,soak,observability` plan
+  with delegated offline dry-runs and exit-78 gaps for unwired
+  upgrade/backup/soak live execution; wired into nightly offline plan and
+  experimental `full-matrix-plan` / opt-in `full-matrix`. `scripts/ci/live-crash-fuzz-modes.sh`
+  explicit live-mode GAP scaffold (exit 78) plus nightly `crash-fuzz-live-gap`
+  job; offline crash-simulator/fuzzgen lanes remain wired. Offline tests:
+  `test_workspace_tests_full.sh`, `test_sanitizers.sh`,
+  `test_live_drill_matrix.sh`, `test_live_crash_fuzz_wiring.sh` (all wired
+  into `verify-all.sh --lane script-dry-runs`) and `test_workflow_matrix.py`
+  (workflow YAML/pinning/jobs/gaps guard, wired into `script-lint`). Docs:
+  `docs/ci-matrix.md` plus README/GOALS/verification-gaps updates. Local
+  validation: lanes `script-lint`, `script-dry-runs`, `doc-paths`,
+  `security-ratchet`, new tests, local actionlint; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w204-ci-matrix/`. **Hosted
+  Actions remain disabled (HTTP 422); hosted runs of all new jobs are pending
+  and not claimed.** Not run locally: real full-workspace compile/test,
+  sanitizer/Miri/live matrix execution; remaining gaps: hosted CI evidence,
+  live crash/fuzz modes, live matrix upgrade/backup/soak orchestration, UBSan
+  (unsupported rustc 1.96.0), full-workspace Miri/sanitizer coverage.

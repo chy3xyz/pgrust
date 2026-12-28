@@ -24,6 +24,11 @@ name: Concurrency quality gates
 # non-loom/non-shuttle pagepool targets now pass by default. No secrets
 # are required; network access fetches cargo crates and the in-container
 # rust-src component.
+# W204: miri and sanitizers jobs now invoke scripts/ci/sanitizers.sh with
+# offline --check validation and a digest-pinned sanitizer Docker image; the
+# pinned nightly toolchain (nightly-2026-12-21) is installed explicitly and
+# UBSan remains an explicit fail-closed GAP. Local validation only; hosted
+# Actions remain disabled (HTTP 422) so no hosted run is claimed.
 
 on:
   schedule:
@@ -105,6 +110,12 @@ jobs:
           rustup toolchain install "$PGRUST_MIRI_TOOLCHAIN" --profile minimal \
             --component miri --component rust-src
           rustup run "$PGRUST_MIRI_TOOLCHAIN" cargo miri --version
+      - name: Validate sanitizer/Miri matrix script offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/sanitizers.sh
+          scripts/ci/sanitizers.sh --check --lanes miri --miri-toolchain "$PGRUST_MIRI_TOOLCHAIN"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: quality-gates-miri
@@ -114,7 +125,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/concurrency-quality"
-          scripts/ci/concurrency-quality-gates.sh --lanes miri 2>&1 \
+          scripts/ci/sanitizers.sh --lanes miri --miri-toolchain "$PGRUST_MIRI_TOOLCHAIN" 2>&1 \
             | tee "$RUNNER_TEMP/concurrency-quality/miri.log"
       - name: Upload Miri gate log
         if: always()
@@ -144,21 +155,27 @@ jobs:
     name: sanitizers (ASan pg_qsort + waiter, TSan waiter + pagepool, Docker)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      PGRUST_SANITIZER_DOCKER_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+      PGRUST_PAGEPOOL_TSAN_TIMEOUT: "300"
     steps:
       - uses: actions/checkout@v4
-      - name: Validate gate script (bash -n + self-test)
+      - name: Validate gate scripts (bash -n + self-test + sanitizers --check)
         shell: bash
         run: |
           set -euo pipefail
-          bash -n scripts/ci/concurrency-quality-gates.sh
+          bash -n scripts/ci/concurrency-quality-gates.sh scripts/ci/sanitizers.sh
           scripts/ci/concurrency-quality-gates.sh --self-test
+          scripts/ci/sanitizers.sh --check --lanes asan,tsan,pagepool-tsan \
+            --docker-image "$PGRUST_SANITIZER_DOCKER_IMAGE"
       - name: Run ASan, TSan, and pagepool TSan lanes in disposable Docker containers
         id: gates
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/concurrency-quality"
-          scripts/ci/concurrency-quality-gates.sh --lanes asan,tsan,pagepool-tsan 2>&1 \
+          scripts/ci/sanitizers.sh --lanes asan,tsan,pagepool-tsan \
+            --docker-image "$PGRUST_SANITIZER_DOCKER_IMAGE" 2>&1 \
             | tee "$RUNNER_TEMP/concurrency-quality/sanitizers.log"
       - name: Upload sanitizer gate log
         if: always()
@@ -177,7 +194,7 @@ jobs:
           {
             echo "### Concurrency quality gates: sanitizers (${OUTCOME:-unknown})"
             echo ""
-            echo "- Runner image: \`rust:1.96-bookworm\` Docker, pinned 1.96.0 via \`rust-toolchain.toml\`, \`RUSTC_BOOTSTRAP=1\`, \`-Zbuild-std\`; host packages are not modified."
+            echo "- Runner image: digest-pinned \`rust@sha256:a339...\` Docker (W204; \`scripts/ci/sanitizers.sh\`), pinned 1.96.0 via \`rust-toolchain.toml\`, \`RUSTC_BOOTSTRAP=1\`, \`-Zbuild-std\`; host packages are not modified."
             echo "- \`asan\`: \`-Zsanitizer=address cargo test -p pg_qsort --lib\` (6 tests) and \`-p waiter --lib\` (26 passed, 1 ignored), each in a fresh disposable container with leak detection enabled; W71 fixed the test-only \`waiter\` leak and both crates pass with no ASan/LSan report."
             echo "- \`tsan\`: \`-Zsanitizer=thread cargo test -p waiter --lib\` (26 passed, 1 ignored)."
             echo "- \`pagepool-tsan\`: \`scripts/pagepool-tsan.sh --docker\` (\`RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"--cfg pagepool_tsan -Zsanitizer=thread\" cargo test -p pagepool --features global ... -Zbuild-std\`; 34 default targets: lib + all non-loom/shuttle integration targets including W84-promoted \`pagepool_suite_a\` and \`global_alloc\`, ~126 s fresh container locally; W84 fixed W83-F1 \`os.rs::mapped_of\` PAGEMAP fd ordering and W83-F2 central stack stale \`next_batch\` reads; excludes \`realloc_guard\` (>120 s under TSan), the two mimalloc benchmarks, and the fault-count/fork tests ignored under \`cfg(pagepool_tsan)\`)."
