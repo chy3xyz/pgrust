@@ -404,6 +404,18 @@ plus the known baseline `create_index` prerequisite, with failures limited to
 output/plan-shape and unspecified-order fixtures and no new value bug (see
 `docs/production/sql-regression-extended-results.md`).
 
+W216 extends the same non-gating lane with a second curated batch and
+`--profile {all,batch1,batch2}` selection: 5 new batches / 32 additional
+upstream 18.6 tests (67 extended total, disjoint from the 112-test policy
+baseline and W212), offline tests 130 passing. Live arm64 Docker evidence for
+profile all: extended **53 PASS / 14 FAIL** (W212 29/6 + W216 24/8) plus
+prerequisite 9 PASS / 3 FAIL (accepted baseline `create_index`/`geometry`
+tie-order); new failures are plan/EXPLAIN shape, parallel/Gather carve,
+hash-batching stats, or unspecified-order MERGE/rowtypes output with no new
+value/error/unsupported bug (see
+`docs/production/sql-regression-extended-results.md`). 39 of 233 upstream SQL
+tests remain unselected.
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),

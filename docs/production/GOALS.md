@@ -3702,6 +3702,40 @@ TLS client options.
   (owner registry credentials/secrets/approval + GitHub Actions disabled on
   fork); no hosted run or published image claim.
 
+### Item 6 follow-up W216 (2026-12-28)
+
+- **W216 extended SQL batch2 + profiles:** extended
+  `scripts/regress/run-extended-sql-regression.sh` with `--profile
+  {all,batch1,batch2}` (default all), a second curated selection of 5 batches /
+  **32 additional upstream 18.6 tests** disjoint from the 112-test baseline and
+  W212's 35 (67 extended total), and reused baseline prerequisites across
+  fresh-cluster batches (`create_index` in `brin` + `catalog_xml`; 12
+  prerequisite runs, 79 requested; bounds 15..80 extended / 80 total,
+  duplicate-within-batch rejected). `catalog_xml` groups baseline fixture
+  prerequisites (`create_index line lseg box path polygon circle geometry
+  hash_index create_index_spgist brin`) and runs `stats_ext` before `stats`
+  (`check_estimated_rows()`); `amutils` now passes with full AM fixtures.
+  Offline tests `scripts/regress/test_extended_sql_regression.sh` **130 passed,
+  0 failed** (was 88; profiles/dry-run/live filtering, duplicate prerequisite
+  negative, updated counts). Live Linux aarch64 Docker `postgres:18` (same
+  W199/W168 full artifact, pinned PG18.7 tools/libpq, 186 hashed files) profile
+  all: harness OK, extended **53 PASS / 14 FAIL / 0 SKIP** (W212 29/6 + W216
+  batch2 24/8), prerequisites **9 PASS / 3 FAIL** (unchanged accepted baseline
+  `create_index` x2 + `geometry` tie-order), total **62 PASS / 17 FAIL / 0
+  SKIP**. New batch2 extended failures are plan/EXPLAIN shape
+  (`partition_aggregate`, `partition_join`, `partition_prune`, `explain`,
+  `memoize`, `rowtypes`), parallel/Gather carve + hash-batching stats
+  (`join_hash`, no query value mismatch), or unordered MERGE trigger/RETURNING
+  order + EXPLAIN instrumentation (`merge`); no new value/error/unsupported
+  failure, no Rust fix, no allowlist/register/SQL/expected changes. Docs
+  updated (extended-results, verification-gaps, divergence policy, README);
+  doc-paths/script-lint/security-ratchet clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w216-sql-extended-batch2/`.
+  Remaining gaps: 39 of 233 upstream SQL tests unselected; extended lane still
+  non-gating/not wired into `verify-all.sh` or workflows; planner/parallel
+  parity, EXPLAIN/hash-batching instrumentation follow-ups; local arm64 Docker
+  only (no x86_64 live run/hosted Actions).
+
 ### Item 6 follow-up W212 (2026-12-28)
 
 - **W212 extended upstream SQL regression coverage (non-gating lane):** added
