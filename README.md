@@ -543,6 +543,21 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   pgrust 0.4 live small fixtures; 148 offline tests); see
   [upgrade runbook](docs/runbooks/upgrade.md) and
   [upgrade live results](docs/production/upgrade-live-results.md).
+- Replication plan post-cutover cleanup (W233):
+  `scripts/ops/cleanup_replication_plan.sh` safely cleans target plan
+  subscriptions and stale publisher slots from the same redacted
+  `pgrust-migration-replication-plan-v1` plan: strict parser, explicit scope +
+  `--apply --confirm-cutover` destructive guard, preflight-before-mutation
+  active worker/transaction/wal-sender refusal with bounded
+  `--wait-timeout`, idempotent missing skips, DROP SUBSCRIPTION auto-slot
+  handling/recheck, post-mutation verification, `--check`/`--dry-run`
+  no-connection modes, atomic mode-0600 `--report-json`, and libpq
+  env/`PGPASSFILE`/TLS support with `psql -w` and no argv/conninfo secrets
+  (native PG18.7 TLS/SCRAM live small fixture + active/wrong-credential
+  negatives; 134 offline tests). No automatic resync, publication/target-slot/
+  WAL retention cleanup, or cutover; see
+  [upgrade runbook](docs/runbooks/upgrade.md) and
+  [upgrade live results](docs/production/upgrade-live-results.md) W233.
 - TLS/SCRAM migration/apply/backup validation (W228): live-validated
   `verify-full` TLS + SCRAM authentication across `logical_upgrade.sh`/
   `cutover_drill.sh`/`native_pg_migrate.sh` (native PG18.7 <-> pgrust 0.4),

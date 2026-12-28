@@ -4241,3 +4241,49 @@ remain open (pre-existing/unrelated to custom SQL); observability only —
 ≤1 MB/conn target still unmet (~1.08–1.26 MB/conn W123/W128), no
 per-connection live/stack reduction; `memctx` stack high-water and broker
 `thread_stacks`/`allocator_retained` gaps remain.
+
+## W233 update (2026-12-28): post-cutover replication plan cleanup
+
+- **Closed (code + offline + live small fixture):** new standalone
+  `scripts/ops/cleanup_replication_plan.sh` cleans target plan subscriptions
+  and stale publisher slots from the W191/W202/W224 redacted
+  `pgrust-migration-replication-plan-v1` plan. Destructive behavior requires
+  explicit scope (`--drop-slots`/`--drop-subscriptions`/`--mode
+  slots|subscriptions|all`) + `--apply` + `--confirm-cutover`; without
+  `--apply` it is dry-run only (`--check` validate only, no connection/files);
+  `--report-json` atomic mode 0600 status/counts/per-object/redacted errors
+  (no secrets/conninfo). Preflights all objects before first mutation:
+  target subscription attributes match plan (owner/slotname/publications/
+  binary/stream; enabled may be true/false, idle enabled disabled before DROP;
+  missing target DB fails closed), source publisher slot candidates are plan
+  slots plus subscription `slotname`s deduped. Missing objects skip
+  idempotently. Active subscription workers/active DB transactions/active
+  slots/wal senders refused without termination; bounded `--wait-timeout`
+  polls 0.2s and fails closed on timeout with last state; runtime temporary/
+  metadata-mismatched slots refused. `--mode all` drops subscriptions first,
+  handles/rechecks publisher slots auto-dropped by DROP SUBSCRIPTION, verifies
+  deletion. `psql -w`; passwords rejected in argv; libpq env/`PGPASSFILE`/
+  `PGSSLMODE=verify-full`/`PGSSLROOTCERT` passed through for source and target.
+- **Live arm64 `postgres:18 --network none` native PG18.7 TLS/SCRAM
+  source+target:** apply via existing `apply_replication_plan.sh` (synced,
+  rows=3, streamed id=4, TLSv1.3+SCRAM); cleanup check/dry-run PASS;
+  fail-closed negatives (no `--confirm-cutover`, active subscription, active
+  slot, bounded 1s wait timeout, wrong CA, wrong password, `sslmode=disable`,
+  source wrong CA) all exit 1 FAIL reports no mutation/termination; simulated
+  cutover disable + idle wait; cleanup all PASS (subscription dropped,
+  auto-dropped source slot recheck skipped, 2 plan slots dropped, target
+  subscriptions=0/source slots=0/rows=4 retained); idempotent rerun PASS
+  dropped=0 skipped=4; secret sweep clean; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w233-replication-plan-cleanup/`.
+  Offline `test_cleanup_replication_plan.sh` **134 passed, 0 failed** (also
+  inside container); `bash -n`/`shellcheck`, doc-paths/script-lint/
+  security-ratchet clean. `verify-all.sh` not edited (new test not wired into
+  `script-dry-runs` in this worktree; manual/container runs recorded).
+- **Remaining:** small single-container loopback fixture only; operator
+  `--confirm-cutover` guard required (tool cannot verify promotion/cutover);
+  no automatic subscriber resync, publication/target-side slot/WAL retention/
+  archive/old data dir cleanup, or backend termination; pgrust-target cleanup
+  not separately live-run; DROP SUBSCRIPTION depends on target catalog conninfo
+  reaching old publisher for auto slot drop (source slot phase then rechecks/
+  skips); no multi-host/DNS/service switch/production cutover certification,
+  large scale, x86_64, hosted CI.

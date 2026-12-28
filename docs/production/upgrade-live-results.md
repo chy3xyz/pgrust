@@ -2251,3 +2251,133 @@ argv/logs/evidence; public cert copies only; secret sweeps passed.
   WORM/remote transport), no AEAD/KMS/rotation, timer not fired; ephemeral
   certs/public cert copies only, no external PKI/CRL/mTLS or cert-rotation
   drill in W228.
+
+## W233 post-cutover replication plan cleanup (2026-12-28)
+
+Status: **live Linux arm64 validation** in disposable Docker
+`postgres:18 --network none` as non-root `postgres` (native PG18.7 TLS/SCRAM
+source publisher + target, ephemeral CA/server cert, `hostssl ... scram-sha-256`,
+`hostnossl ... reject`, mode-0600 `PGPASSFILE`, `verify-full`). Script/tests/
+docs only; no Rust changes. Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w233-replication-plan-cleanup/`
+(`README.md`, `sha256sums.txt`, `scripts/`, `fixtures/`, `logs/`, `reports/`).
+Closes the W202/W211/W224 open gap for safe publisher-side old slot and
+target-subscription cleanup; it does **not** implement automatic resync.
+
+### CLI and safety (`scripts/ops/cleanup_replication_plan.sh`)
+
+- `--plan FILE` consumes the same strict `pgrust-migration-replication-plan-v1`
+  mode-0600 plan as `apply_replication_plan.sh` (same parser/identifier/slot/
+  subscription validation; temporary/mismatched/unsafe entries refused).
+  `--drop-slots` selects publisher-side cleanup on source (plan slots plus
+  subscription `slotname`s, deduplicated); `--drop-subscriptions` selects
+  target-side cleanup; `--mode slots|subscriptions|all` is the equivalent
+  explicit selector (mutually exclusive with the drop flags).
+- Destructive runs require both explicit scope and `--apply
+  --confirm-cutover`; missing guard exits 1 before any connection/mutation and
+  writes a FAIL report if requested. Without `--apply` the tool is dry-run
+  only (prints planned SQL, no connection/mutation/files); `--check` validates
+  arguments/plan only; `--report-json` is allowed only with `--apply`, atomic
+  mode 0600, schema `pgrust-replication-plan-cleanup-report-v1` with
+  status/counts/per-object outcomes/errors and no secrets/conninfo.
+- Connection selection mirrors apply: target `--target-psql`/`--pg-bin`/
+  `--target-host|--target-socket`/`--target-port`/`--target-user`, source
+  `--source-psql`/`--source-host|--source-socket`/`--source-port`/
+  `--source-user`; standard libpq env (`PGHOST/PGPORT/PGUSER/PGPASSWORD/
+  PGPASSFILE/pgpass/PGSSLMODE/PGSSLROOTCERT/PGSSLROOTCERT`) applies to both,
+  `psql` runs with `-w`, passwords are rejected in argv, and the cleanup never
+  reads or prints subscription conninfo (DROP SUBSCRIPTION uses target catalog
+  state).
+- Fail-closed preflight runs for all subscriptions and slots before the first
+  mutation. Existing target subscriptions must match plan owner/slotname/
+  publications/binary/stream (enabled may be true/false; enabled idle
+  subscriptions are disabled before DROP); missing target database fails
+  closed; missing subscriptions/slots are skipped idempotently. Any active
+  subscription worker pid or other active transaction in the subscription DB,
+  or active publisher slot/wal sender (`active=true`/`active_pid`), is refused
+  without termination; `--wait-timeout SECONDS` (0-86400, default 0) polls
+  every 0.2s per object up to the bound and fails closed on timeout with last
+  state. Runtime temporary or metadata-mismatched source slots fail closed.
+- `--mode all` drops target subscriptions first, then source slot candidates.
+  DROP SUBSCRIPTION may auto-remove its publisher slot via stored conninfo;
+  the slot phase rechecks each slot and skips already-absent slots, then
+  post-mutation verification requires selected subscriptions/slots to be
+  gone. Idempotent rerun skips missing objects and exits 0.
+- Limits: no automatic resync/new subscriptions, no publication/target-slot/
+  WAL-archive/old-data-dir deletion, no backend termination, no cutover
+  execution. Cleanup after cutover only; operator must separately resync or
+  recreate subscribers (e.g. re-apply a fresh plan with health wait).
+
+### Live native PG18.7 TLS/SCRAM (`logs/*`, `reports/*`)
+
+Fixture: fresh source port 55561 and target port 55562 (`appdb.t` rows 1-3,
+`w233_pub`; source slots `w233_phys_slot`/`w233_log_slot`; target empty `t`;
+plan subscription `appdb.w233_sub`, slotname `w233_sub_slot`, mode 0600;
+conninfo only in mode-0600 file with generated test password, never copied).
+
+1. Existing `apply_replication_plan.sh --wait-sync-timeout 30
+   --require-worker-healthy --max-lag-bytes 104857600` PASS
+   (`reports/apply-plan.json`): target slots + subscription created, source
+   subscription slot active, initial rows=3, streamed row id=4 visible;
+   server logs confirm TLSv1.3 + SCRAM.
+2. `cleanup --check` / `--dry-run --mode all`: exit 0, no mutation, required
+   `DRY_RUN` subscription and 3 slot actions printed, no secret; destructive
+   `--apply` without `--confirm-cutover` exit 1 no mutation.
+3. Negatives (all exit 1, FAIL reports, **no mutation/no termination**):
+   active subscription with apply worker refused (`refusing to drop
+   active/busy subscription ... workers=...`); active publisher
+   `w233_sub_slot` refused (`active=true active_pid=...`); bounded
+   `--wait-timeout 1` on active subscription exited after 1s with timeout
+   diagnostic; TLS/SCRAM wrong CA, wrong password, `PGSSLMODE=disable`, and
+   source wrong CA all failed closed at connectivity with no mutation.
+4. Simulated cutover: source writes frozen, target `ALTER SUBSCRIPTION
+   w233_sub DISABLE`, waited until target worker pids=0 and source
+   `w233_sub_slot` `active=false` (`logs/cutover-disable.log`,
+   `logs/summary.txt`).
+5. Cleanup `--mode all --apply --confirm-cutover --wait-timeout 30` PASS
+   (`logs/apply-all.log`, `reports/apply-all.json`): disabled subscription
+   dropped (DROP SUBSCRIPTION auto-dropped its publisher slot via stored TLS
+   conninfo), plan slots `w233_phys_slot`/`w233_log_slot` dropped, derived
+   `w233_sub_slot` recheck skipped as already absent; final target
+   subscriptions=0, source slots=0, target rows=4 retained; report PASS with
+   `slots {planned:2,candidates:3,dropped:2,skipped:1}`, `subscriptions
+   {planned:1,dropped:1,skipped:0,disabled:0}`.
+6. Idempotent rerun same command PASS (`logs/rerun.log`,
+   `reports/rerun.json`): dropped=0 skipped=4 (`subscriptions_skipped=1
+   slots_skipped=3`), report PASS.
+7. Secret sweep clean across logs/reports/fixtures (generated passwords absent,
+   `password=REDACTED` only; raw server logs kept only in `/tmp`, copied as
+   password-redacted logs in evidence). Disposable container removed; no broad
+   prune/kill used.
+
+### Offline / gates
+
+- `bash scripts/ops/test_cleanup_replication_plan.sh` -> **134 passed, 0
+  failed** (also 134 passed inside the live container). Coverage includes
+  help/usage/option bounds, destructive guards, strict plan parser/identifiers/
+  injection refusal, plan file security, check/default dry-run no-connection/
+  no-files, stateful stub subscription/slot drop order and counters, idempotent
+  missing skip, DROP SUBSCRIPTION auto-drop + recheck, mismatch/active/temporary/
+  timeout/query/alter/drop/verify failures with redacted FAIL reports, report
+  path security and atomic 0600/no tmp, psql argv `-w`/explicit source+target
+  args, TLS/env pass-through, secret sweep.
+- `bash -n` and `shellcheck` clean on both new scripts; `verify-all.sh` lanes
+  `doc-paths`, `script-lint`, `security-ratchet` clean (recorded in W233
+  commit). `scripts/ci/verify-all.sh` was not edited; the new offline suite is
+  not wired into `script-dry-runs` in this worktree (manual run + live
+  container run recorded).
+
+### Remaining gaps / non-claims
+
+Single-container loopback small fixture only (`--network none`); explicit
+operator `--confirm-cutover` guard required (tool does not verify target
+promotion or application cutover); no automatic subscriber resync, no
+publication/target-side slot/WAL-retention/WAL-archive cleanup, no backend
+termination, no multi-host/DNS/service-switch/production cutover certification,
+no large-scale/x86_64/hosted CI. Live source/target were native PG18.7
+TLS/SCRAM; pgrust-target subscription cleanup is implemented against the same
+catalog columns but was not separately live-run in W233. DROP SUBSCRIPTION
+still depends on the target catalog conninfo reaching the old publisher to
+auto-drop its slot (followed by explicit source slot cleanup); the tool does
+not validate that source and target are distinct clusters beyond operator
+selection/guard.
