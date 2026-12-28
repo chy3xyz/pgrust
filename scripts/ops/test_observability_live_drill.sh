@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Offline self-tests for the W178 live observability drill and alert-rule
-# contract. No Docker, server, network, or writes outside a temp dir.
+# Offline self-tests for the W178/W195 live observability drill and
+# alert-rule contract. No Docker, server, external network, or writes
+# outside a temp dir (the webhook receiver test uses loopback only).
 
 set -euo pipefail
 
@@ -9,6 +10,8 @@ DRILL="$ROOT_DIR/deploy/monitoring/live_observability_drill.sh"
 HELPER="$ROOT_DIR/deploy/monitoring/live_observability_check.sh"
 ALERTS="$ROOT_DIR/deploy/monitoring/alerts.yml"
 TESTS="$ROOT_DIR/deploy/monitoring/tests/alerts_unit_tests.yml"
+RECEIVER="$ROOT_DIR/deploy/monitoring/alertmanager_webhook_receiver.py"
+WATCHER_PY="$ROOT_DIR/deploy/monitoring/pgrust_metrics_watcher.py"
 
 passed=0
 failed=0
@@ -43,6 +46,10 @@ fi
 
 if out="$(bash "$HELPER" --help 2>&1)" &&
    grep -q 'native' <<<"$out" &&
+   grep -q 'node-exporter' <<<"$out" &&
+   grep -q 'alertmanager-firing' <<<"$out" &&
+   grep -q 'alertmanager-resolved' <<<"$out" &&
+   grep -q 'standby' <<<"$out" &&
    grep -q 'prometheus-healthy' <<<"$out" &&
    grep -q 'prometheus-down' <<<"$out"; then
   pass "helper --help documents live phases"
@@ -55,6 +62,10 @@ ev="$TMP/should-not-exist"
 if out="$(bash "$DRILL" --dry-run --evidence-dir "$ev" \
   --artifact-dir "$TMP/no-such-artifact" 2>&1)" &&
    grep -q 'dry-run plan' <<<"$out" &&
+   grep -q 'node_exporter' <<<"$out" &&
+   grep -q 'alertmanager' <<<"$out" &&
+   grep -q 'TEST COPY' <<<"$out" &&
+   grep -q 'standby' <<<"$out" &&
    grep -q 'no containers started, no files written' <<<"$out" &&
    [[ ! -e "$ev" ]]; then
   pass "drill --dry-run prints plan and writes nothing"
@@ -164,6 +175,137 @@ if grep -q 'run_check native' "$DRILL" &&
   pass "drill invokes all live phases and digest-pinned image policy"
 else
   fail "drill invokes all live phases and digest-pinned image policy"
+fi
+
+# 7. W195: digest-pinned node_exporter/Alertmanager/pgtools images, real
+# phases wired in the drill, test-copy generation, standby best-effort.
+if grep -q 'prom/node-exporter@sha256:' "$DRILL" &&
+   grep -q 'prom/alertmanager@sha256:' "$DRILL" &&
+   grep -q 'postgres@sha256:' "$DRILL" &&
+   grep -q 'run_check node-exporter' "$DRILL" &&
+   grep -q 'run_check node-exporter-down' "$DRILL" &&
+   grep -q 'run_check standby' "$DRILL" &&
+   grep -q 'run_check alertmanager-firing' "$DRILL" &&
+   grep -q 'run_check alertmanager-resolved' "$DRILL" &&
+   grep -q 'alerts-live-test.yml' "$DRILL" &&
+   grep -q 'LIVE TEST COPY' "$DRILL" &&
+   grep -q 'collector.textfile.directory=/textfile' "$DRILL" &&
+   grep -q 'send_resolved: true' "$DRILL" &&
+   grep -q 'pg_basebackup' "$DRILL" &&
+   grep -q 'STANDBY_STATUS="SKIP' "$DRILL"; then
+  pass "W195 drill wires node_exporter/Alertmanager/webhook/standby with pinned digests"
+else
+  fail "W195 drill wires node_exporter/Alertmanager/webhook/standby with pinned digests"
+fi
+
+# 8. Production PgrustInstanceDown stays for: 2m (only the generated live
+# test copy may use for: 0s).
+if python3 - "$ALERTS" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"- alert: PgrustInstanceDown\n\s+expr:.*\n\s+for: (\S+)\n", text)
+assert m and m.group(1) == "2m", m.group(1) if m else "PgrustInstanceDown not found"
+assert "LIVE TEST COPY" not in text
+PY
+then
+  pass "production alerts.yml keeps PgrustInstanceDown for: 2m"
+else
+  fail "production alerts.yml keeps PgrustInstanceDown for: 2m"
+fi
+
+# 9. Watcher textfile atomic-write contract: output 0644 (readable by the
+# node_exporter user), state 0600, temp+rename via write_atomic.
+if grep -q 'write_atomic(self.output, text, mode=0o644)' "$WATCHER_PY" &&
+   grep -q 'write_atomic(self.state_file, state_text, mode=0o600)' "$WATCHER_PY" &&
+   grep -q 'os.replace(tmp_path, path)' "$WATCHER_PY" &&
+   grep -q 'mkstemp(prefix=".pgrust-watcher."' "$WATCHER_PY"; then
+  pass "watcher writes textfile atomically 0644 (state 0600)"
+else
+  fail "watcher writes textfile atomically 0644 (state 0600)"
+fi
+
+# 10. Webhook receiver: py_compile + live loopback POST appends one JSONL
+# record with the payload intact; /healthz answers; bad paths 404.
+if python3 - "$RECEIVER" "$TMP/webhook-payloads.jsonl" <<'PY'
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+receiver, output = sys.argv[1], Path(sys.argv[2])
+proc = subprocess.Popen(
+    [sys.executable, receiver, "--host", "127.0.0.1", "--port", "0",
+     "--output", str(output)],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    ready = proc.stdout.readline()
+    info = json.loads(ready)
+    assert info["ready"] is True and info["port"] > 0, info
+    base = "http://127.0.0.1:%d" % info["port"]
+    with urllib.request.urlopen(base + "/healthz", timeout=3) as resp:
+        assert resp.status == 200
+    payload = {
+        "receiver": "webhook", "status": "firing",
+        "alerts": [{"status": "firing",
+                    "labels": {"alertname": "PgrustInstanceDown",
+                               "severity": "critical", "service": "pgrust"},
+                    "annotations": {"summary": "pgrust scrape target is down"}}],
+    }
+    req = urllib.request.Request(
+        base + "/hook", data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        assert resp.status == 200
+    try:
+        urllib.request.urlopen(base + "/nope", timeout=3)
+        raise AssertionError("unknown path should 404")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404, exc.code
+    req = urllib.request.Request(base + "/hook", data=b"not-json", method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=3)
+        raise AssertionError("invalid json should 400")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400, exc.code
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1, lines
+    record = json.loads(lines[0])
+    assert record["payload"] == payload, record
+    assert isinstance(record["received_at"], int)
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+print("receiver ok")
+PY
+then
+  pass "webhook receiver appends Alertmanager payloads to JSONL (loopback)"
+else
+  fail "webhook receiver appends Alertmanager payloads to JSONL (loopback)"
+fi
+
+# 11. Helper implements the W195 phases.
+if grep -q 'phase_node_exporter()' "$HELPER" &&
+   grep -q 'phase_node_exporter_down()' "$HELPER" &&
+   grep -q 'phase_standby()' "$HELPER" &&
+   grep -q 'phase_alertmanager_firing()' "$HELPER" &&
+   grep -q 'phase_alertmanager_resolved()' "$HELPER" &&
+   grep -q 'pgrust_replication_streaming_standbys' "$HELPER" &&
+   grep -q 'node_textfile_scrape_error' "$HELPER"; then
+  pass "helper implements node-exporter/standby/alertmanager phases"
+else
+  fail "helper implements node-exporter/standby/alertmanager phases"
 fi
 
 printf 'test_observability_live_drill.sh: %d passed, %d failed\n' "$passed" "$failed"

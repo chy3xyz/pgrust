@@ -19,7 +19,8 @@ into the `pgrust_*` contract metrics referenced by
 | `pgrust_aux_bridge.sh` | Launcher for `pgrust_aux_bridge.py` (Python 3 stdlib). One-shot or daemon mTLS bridge scraping instance_aux `GET /v1/status` into Prometheus textfile metrics atomically (alternative to native `/metrics`). |
 | `pgrust_aux_bridge.py` | Implementation: HTTPS/mTLS `/v1/status` GET + JSON parse and `pgrust_instance_aux_*` metrics; fixture mode for offline validation. |
 | `live_observability_drill.sh` | Disposable Docker end-to-end drill (W178): default-off check, mTLS native `/metrics`/`/v1/status` + rejection paths, workload, live healthcheck/watcher/exporter/Prometheus, promtool config/rules/test-rules/metrics, and down-state alerts. Supports `--help`, `--check`, `--dry-run`, `--artifact-dir`, `--evidence-dir`, `--observe-seconds`, `--allow-pull`, `--keep`. |
-| `live_observability_check.sh` | In-container assertion phases used by the drill (mTLS HTTP, exporter, Prometheus API/query, down transitions). |
+| `live_observability_check.sh` | In-container assertion phases used by the drill (mTLS HTTP, exporter, node_exporter textfile, standby replication, Prometheus API/query, Alertmanager webhook, down/recovery transitions). |
+| `alertmanager_webhook_receiver.py` | Stdlib loopback webhook receiver used **only** by the live drill to capture Alertmanager payloads to a JSONL evidence file. Not a production receiver. |
 | `pgrust-watcher.service`, `pgrust-watcher.timer` | Example systemd oneshot service + 30s timer for the watcher. |
 | `pgrust-aux-bridge.service`, `pgrust-aux-bridge.timer` | Example systemd oneshot service + 15s timer for the mTLS aux bridge. |
 | `tests/test_monitoring.py` | Stdlib unittest regression suite (fixture + local mTLS mock HTTPS server + watcher fixture/log + healthcheck process-selection tests). |
@@ -321,6 +322,17 @@ Only `*.prom` files in that directory are scraped; the watcher's
 `.state.json`/`.journal-*.cursor` files are ignored. Keep the state file
 outside the textfile directory or with the default `.prom.state.json` suffix
 (not `.prom`).
+
+Atomicity/permissions (live-validated W195): the watcher writes a temp file
+(`.pgrust-watcher.*`, no `.prom` suffix) in the target directory, fsyncs,
+`fchmod`s it to **0644**, then `os.replace()`s it onto the `.prom` path and
+fsyncs the directory — node_exporter readers therefore never see a partial
+file. 0644 (not 0600) is deliberate: the node_exporter user must be able to
+read the file. The state file is written the same way with mode **0600**.
+If you run the watcher and node_exporter under different users, keep the
+textfile directory writable by the watcher user and readable/traversable
+by the node_exporter user, and verify with
+`stat -c %a <textfile>.prom` (expect 644) after a manual `--once` run.
 
 ### 3.2 Run modes
 
@@ -737,11 +749,17 @@ commands are in `docs/production/observability-live-results.md`.
   live-validated the exporter custom SQL, least-privilege `pgrust_monitor`
   role, watcher/healthcheck, opt-in `instance_aux` mTLS bridge and native
   `/metrics` scrape (26 gauges, 39 alert unit tests including firing/healthy
-  cases; see `docs/production/observability-live-results.md`). Still
-  unvalidated here: replication metrics on a real standby, Alertmanager
-  notification end-to-end, real node_exporter textfile scrape of the watcher
-  (watcher `.prom` was validated directly; exporter was scraped by live
-  Prometheus), dashboards, and x86_64/hosted CI. Confirm view
+  cases; see `docs/production/observability-live-results.md`). W195 then
+  live-validated a real node_exporter 1.13.1 textfile scrape of the watcher
+  (healthcheck exit_code 0/2 through node_exporter and Prometheus job
+  `node`), a real Alertmanager 0.35.1 firing+resolved webhook notification
+  for `PgrustInstanceDown` (labelled live test-copy `for: 0s`; production
+  `for: 2m` unchanged), and positive standby replication metrics from a
+  `pg_basebackup`-cloned pgrust hot standby (streaming=1, lag gauge,
+  WAL-receiver=1; the exporter role needs REPLICATION visibility for
+  `pg_stat_replication` rows). Still unvalidated here: dashboards,
+  multi-host/clean-host deployments, real notification receivers, and
+  x86_64/hosted CI. Confirm view
   population/privileges on your own scratch server.
   `postgres_exporter` custom-query support is version-dependent; pin a version
   that still honors `--extend.query-path` (tested 0.21.1; deprecated upstream —

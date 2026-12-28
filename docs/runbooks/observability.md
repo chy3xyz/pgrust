@@ -81,7 +81,14 @@ Owned elsewhere (handoff pointers, not duplicated here):
 > (`crates/backend/postmaster/instaux`); W178 additionally live-validated it
 > with a real Prometheus 3.17.0 mTLS scrape (26 gauges, stability window,
 > 39 rules loaded/unit-tested) in a disposable Docker drill. See §9/§10 and
-> the W178 section of the live results doc.
+> the W178 section of the live results doc. W195 additionally live-validated
+> a real `node_exporter` textfile scrape of the watcher output
+> (healthcheck exit_code 0 healthy / 2 stopped), a real Alertmanager
+> firing+resolved notification for `PgrustInstanceDown` (live test-copy
+> `for: 0s`; production `for: 2m` unchanged), and positive standby
+> replication metrics from a `pg_basebackup`-cloned hot standby
+> (streaming=1, lag gauge, WAL receiver streaming) — see the W195 section
+> of the live results doc.
 > Still run `deploy/monitoring/queries.sql`/`metrics_queries.sql` on your own
 > scratch server before depending on optional views/extensions or replication.
 
@@ -1392,7 +1399,11 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
    alerts/metrics; restrict `instance_aux_admin_identities` and do not expose
    mutating routes or the listener to untrusted networks. For a disposable
    end-to-end validation, run `deploy/monitoring/live_observability_drill.sh`
-   (W178 evidence in `docs/production/observability-live-results.md`).
+   (W178/W195 evidence in `docs/production/observability-live-results.md`;
+   W195 adds real node_exporter textfile scraping, Alertmanager
+   firing+resolved delivery to a loopback webhook receiver
+   (`deploy/monitoring/alertmanager_webhook_receiver.py` is drill-only —
+   configure a real receiver in production), and standby metrics).
 9. Schedule `psql -X -q -A -t -c 'pgrust: admission stats'` periodically into a
    watched log/journal for `pgrust_connection_queue_depth`/active-query gauges
    (`deploy/monitoring/README.md` §3.6); verify
