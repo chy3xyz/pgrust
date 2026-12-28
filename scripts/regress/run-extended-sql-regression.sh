@@ -11,9 +11,10 @@
 #   This lane is evidence/coverage only and never edits SQL or expected files.
 #
 # Design:
-#   - Selection is a deterministic, bounded (15-80 extended tests) plan of
+#   - Selection is a deterministic, bounded (15-100 extended tests) plan of
 #     batches across profiles: `batch1` (W212, 35 tests), `batch2` (W216, 32
-#     tests), or the default `all` (both, 67 tests). Each batch lists extended
+#     tests), `batch3` (W221, 21 tests), or the default `all` (all three, 88
+#     tests). Each batch lists extended
 #     tests plus optional prerequisite tests from the 112-test baseline (for
 #     server state such as create_index) and runs them in order in a fresh
 #     disposable pgrust cluster. A baseline prerequisite may be reused by
@@ -64,7 +65,7 @@ HOST_UID=$(id -u)
 HOST_GID=$(id -g)
 
 # ---------------------------------------------------------------------------
-# Curated extended selection (W212 batch1 + W216 batch2). Do not add these to
+# Curated extended selection (W212 batch1 + W216 batch2 + W221 batch3). Do not add these to
 # the 112 policy lane. Fields: batch|timeout_seconds|baseline_prerequisites|extended_tests
 # Prerequisite tests must come from the 112-test baseline and are counted
 # separately (per batch run; the same baseline prerequisite may be reused by
@@ -86,6 +87,13 @@ query_rules|300||rules rangefuncs plancache functional_deps polymorphism
 partition|420||hash_part partition_info partition_aggregate partition_join partition_prune indexing
 planner|300||explain memoize tuplesort join_hash
 catalog_xml|420|create_index,line,lseg,box,path,polygon,circle,geometry,hash_index,create_index_spgist,brin|stats_ext stats alter_operator amutils cluster collate object_address oidjoins reindex_catalog xml xmlmap sanity_check
+# W221 batch3
+numeric_window|420|numeric|numeric_big window temp matview compression
+queries_cte|420|create_misc|with insert foreign_key
+security|420||privileges rowsecurity
+alter_table|420|create_index|alter_table
+parallel|420|create_misc|select_parallel write_parallel vacuum_parallel maintain_every
+catalog_ts|420||stats_import tsearch tsdicts psql_crosstab psql_pipeline
 EOF
 }
 
@@ -103,6 +111,11 @@ batch_in_profile() {
                 dml|query_rules|partition|planner|catalog_xml) return 0 ;;
             esac
             ;;
+        batch3)
+            case "$bname" in
+                numeric_window|queries_cte|security|alter_table|parallel|catalog_ts) return 0 ;;
+            esac
+            ;;
     esac
     return 1
 }
@@ -112,8 +125,8 @@ usage() {
 Usage: run-extended-sql-regression.sh [options]
 
 Run the curated extended upstream SQL regression coverage lane (W212 batch1
-35 tests + W216 batch2 32 tests = 67 additional upstream 18.6 tests outside
-the 112-test policy baseline) using the existing
+35 tests + W216 batch2 32 tests + W221 batch3 20 tests = 87 additional
+upstream 18.6 tests outside the 112-test policy baseline) using the existing
 scripts/regress/run-sql-regression.sh harness.
 
 Modes:
@@ -150,8 +163,9 @@ Live options:
                           Per-batch pg_regress timeouts are fixed by the plan.
   --only-batch NAME       Run only one named planned batch (live/dry-run).
   --profile NAME          Curated selection profile: all (default: batch1 +
-                          batch2, 67 extended tests), batch1 (W212, 35 tests),
-                          or batch2 (W216, 32 tests).
+                          batch2 + batch3, 87 extended tests), batch1 (W212,
+                          35 tests), batch2 (W216, 32 tests), or batch3
+                          (W221, 20 tests).
   --strict                Exit 1 when any extended/prerequisite test fails
                           (default: non-gating; test failures are reported but
                           only harness errors/timeouts fail closed).
@@ -322,8 +336,8 @@ done
 # Selection validation (offline; no Docker, no writes)
 # ---------------------------------------------------------------------------
 case "$PROFILE" in
-    all|batch1|batch2) ;;
-    *) usage_error "--profile must be one of all, batch1, batch2 (got '$PROFILE')" ;;
+    all|batch1|batch2|batch3) ;;
+    *) usage_error "--profile must be one of all, batch1, batch2, batch3 (got '$PROFILE')" ;;
 esac
 BASELINE_SPACE=""
 BASELINE_COUNT=0
@@ -490,11 +504,11 @@ EOF
     if [ "$BATCH_COUNT" -lt 1 ]; then
         validation_error "profile '$PROFILE' selected no batches"
     fi
-    if [ "$EXTENDED_COUNT" -lt 15 ] || [ "$EXTENDED_COUNT" -gt 80 ]; then
-        validation_error "extended test count $EXTENDED_COUNT outside bounded range 15..80"
+    if [ "$EXTENDED_COUNT" -lt 15 ] || [ "$EXTENDED_COUNT" -gt 100 ]; then
+        validation_error "extended test count $EXTENDED_COUNT outside bounded range 15..100"
     fi
-    if [ "$TOTAL_REQUESTED" -gt 80 ]; then
-        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 80"
+    if [ "$TOTAL_REQUESTED" -gt 120 ]; then
+        validation_error "total requested tests $TOTAL_REQUESTED exceeds bound 120"
     fi
     if [ -n "$ONLY_BATCH" ] && ! in_space_list "$ONLY_BATCH" "$selected_batches"; then
         validation_error "--only-batch '$ONLY_BATCH' is not a planned batch in profile '$PROFILE'"
@@ -509,7 +523,7 @@ print_plan() {
     printf 'extended_tests=%s\n' "$EXTENDED_COUNT"
     printf 'prerequisite_tests=%s\n' "$PREREQ_COUNT"
     printf 'total_requested_tests=%s\n' "$TOTAL_REQUESTED"
-    printf 'extended_count_bounds=15..80\n'
+    printf 'extended_count_bounds=15..100\n'
     printf 'corpus=%s\n' "$REGRESS_DIR"
     if [ -n "$ONLY_BATCH" ]; then
         printf 'selected_batch=%s\n' "$ONLY_BATCH"
