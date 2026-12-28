@@ -1005,3 +1005,39 @@ clears on this 7.2.12-orbstack kernel (reattach fake-handshakes with
 fail honestly there. Experimental modelled-cache evidence only
 (`true_power_loss=false`, `production_supported=false`); evidence
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/`.
+
+## W199 follow-up (2026-12-28): NBD power-cut rerun with W194-fixed pg_checksums (zero-WAL workaround removed)
+
+Rebuilt current-main `pg_checksums` Linux arm64 in the existing
+`w168-arm64-builder:rust1.96` image (SHA-256
+`bd1ca3fdc7ef3d7e3641203c51e33f6612810eb95ef2d630b36c2cdcdba6a5b2`) and
+reran `scripts/ops/powerloss_nbd_drill.sh` on the W168 arm64 artifact
+(tarball SHA-256 `97b6218d...825ae`) in the disposable `w199-nbd-lab:local`
+image (privileged OrbStack container, `/dev/nbd0`). The drill now leaves
+`pg_wal` untouched and requires the fixed `pg_checksums` to skip/count
+trailing all-zero WAL segments directly (`Columnar WAL zero segments
+skipped: N` + diagnostic); the W192 delete-the-zero-segment workaround is
+gone (`os.remove` no longer in the drill; offline test asserts its absence),
+and a read-only corrupt-WAL copy negative control must fail closed. Offline
+`test_powerloss_nbd_drill.sh`: **18 PASS / 0 FAIL** (14 bash cases incl.
+stale-stub refusal and fixed-binary requirement + 21 in-process NBD Store
+checks; shellcheck/bash -n/py_compile clean).
+
+Live per-scenario results (fresh container, `--only`; all PASS):
+- `powercut-drop-uncommitted`: pending/dropped **524288 B** (flush 1495);
+  committed survive, uncommitted 9001 absent; zero segment 2 retained
+  (`080acf35...`), `Columnar WAL zero segments skipped: 1`, corrupt-WAL
+  copy rejected `invalid WAL page magic 0xD1AA`; e2fsck -fn clean.
+- `powercut-torn-reorder-uncommitted`: pending **2086912 B**, **3072 B**
+  torn from the last 4 KiB page, 2083840 B persisted reversed; same
+  outcomes, zero skipped=1, negative rc=1.
+- `powercut-acked-commits-reorder`: **141 acknowledged commits survived**
+  (sum 10011) across 532480 B reversed pending writes; uncommitted 9001
+  and baseline rows preserved, zero skipped=1, negative rc=1.
+- All: WALGEN == CURRENT, retry publish OK, offline `pg_checksums
+  --check --wal-dir` rc=0 with 0 bad checksums/columnar/WAL generations.
+- Honest boundaries unchanged: `true_power_loss=false`,
+  `production_supported=false`, userspace-NBD modelled volatile cache,
+  OrbStack kernel leaves crashed NBD pid stuck (`--only` fresh containers);
+  VM-reset/dm-flakey/x86_64 still open. Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`.
