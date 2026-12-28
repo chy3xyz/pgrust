@@ -1041,3 +1041,14 @@ see [`container-signing.md`](container-signing.md). Remaining: real registry
 publish + cosign signing in the release workflow requires registry/owner
 credentials; workflows still need action tags pinned to SHAs (the audit
 script currently reports them); hosted Dependabot/Actions runs are owner-gated.
+
+## W209: workflow action SHA pinning + strict supply-chain gate
+
+All 155 `uses:` references in `.github/workflows/*.yml` are pinned to full
+40-hex commit SHAs with readable tag comments (actions/checkout,
+upload/download-artifact, cache, dtolnay/rust-toolchain, Swatinem/rust-cache);
+`scripts/release/check_action_pins.sh --strict --check` now runs in
+`scripts/ci/verify-all.sh --lane script-lint` and fails on any unpinned
+reference. `.github/dependabot.yml` updates Cargo and GitHub Actions pins
+weekly. Hosted workflow execution still depends on the owner restoring
+Actions (currently HTTP 422 on the fork).

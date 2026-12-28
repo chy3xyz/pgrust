@@ -152,11 +152,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: experimental-live-drills
 
@@ -247,7 +247,7 @@ jobs:
           chmod a+r "$stage/walgen_fault_shim.so"
 
       - name: Upload fast-profile full-feature artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-fast-profile-artifact
@@ -261,9 +261,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -414,7 +414,7 @@ jobs:
 
       - name: Upload WALGEN experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-walgen-report
           path: ${{ runner.temp }}/walgen-out
@@ -428,9 +428,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -571,7 +571,7 @@ jobs:
 
       - name: Upload self-PITR experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-self-pitr-report
           path: ${{ runner.temp }}/self-pitr-out
@@ -585,9 +585,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -739,7 +739,7 @@ jobs:
 
       - name: Upload replication experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-replication-report
           path: ${{ runner.temp }}/replication-out
@@ -753,9 +753,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -1147,7 +1147,7 @@ jobs:
 
       - name: Upload sync-rep experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-sync-rep-report
           path: ${{ runner.temp }}/sync-rep-out
@@ -1161,9 +1161,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -1273,7 +1273,7 @@ jobs:
 
       - name: Upload ha-quorum experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-ha-quorum-report
           path: ${{ runner.temp }}/ha-quorum-out
@@ -1287,9 +1287,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -1402,7 +1402,7 @@ jobs:
 
       - name: Upload ha-auto-failover experimental reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-ha-auto-failover-report
           path: ${{ runner.temp }}/ha-auto-failover-out
@@ -1416,9 +1416,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -1527,7 +1527,7 @@ jobs:
 
       - name: Upload netns-partition experimental report and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-netns-partition-report
           path: ${{ runner.temp }}/netns-partition-out
@@ -1541,9 +1541,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pgrust-fast-profile-experimental
           path: ${{ runner.temp }}/pgrust-artifact
@@ -1623,7 +1623,7 @@ jobs:
 
       - name: Upload split-brain experimental report and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: experimental-split-brain-report
           path: ${{ runner.temp }}/split-brain-out
@@ -1638,7 +1638,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate matrix tests and offline plans (no Docker)
         shell: bash
         run: |
@@ -1664,7 +1664,7 @@ jobs:
       PGRUST_LINUX_BUILD_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
       PGRUST_LINUX_POSTGRES_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Prepare disposable artifacts directory
         shell: bash
         run: mkdir -p "$RUNNER_TEMP/live-drill-matrix-artifacts"
@@ -1678,7 +1678,7 @@ jobs:
             --timeout 7200
       - name: Upload matrix reports and artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: live-drill-matrix-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
           path: |

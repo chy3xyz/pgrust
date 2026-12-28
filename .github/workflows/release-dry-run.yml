@@ -80,7 +80,7 @@ jobs:
       source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
       include_macos: ${{ steps.meta.outputs.include_macos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Validate clean tree and dry-run metadata
@@ -170,8 +170,8 @@ jobs:
     timeout-minutes: 40
     needs: preflight
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Ensure C toolchain/OpenSSL headers for cargo install
         run: |
           sudo apt-get update
@@ -254,7 +254,7 @@ jobs:
             echo "- sha256: \`$hash\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload source SBOM workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: source-sbom
           path: target/sbom/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
@@ -281,7 +281,7 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
       PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Install system dependencies (Debian 12 container)
@@ -313,7 +313,7 @@ jobs:
               exit 1
               ;;
           esac
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-dry-run-linux-x86_64
       - name: Build release binaries (dist profile, main_main/full)
@@ -402,7 +402,7 @@ jobs:
             --platform "$PLATFORM" \
             --build-id "${PGRUST_BUILD_ID:-}"
       - name: Upload platform dry-run artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-x86_64
           path: |
@@ -426,14 +426,14 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
       PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Install Rust 1.96.0 (pinned)
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           targets: ${{ env.TARGET }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-dry-run-macos-arm64
       - name: Install system dependencies (macOS)
@@ -514,7 +514,7 @@ jobs:
             --platform "$PLATFORM" \
             --build-id "${PGRUST_BUILD_ID:-}"
       - name: Upload platform dry-run artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos-arm64
           path: |
@@ -539,15 +539,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download platform dry-run artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist/release
           pattern: release-*
           merge-multiple: true
       - name: Download validated source SBOM
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: source-sbom
           path: dist/sbom
@@ -729,14 +729,14 @@ jobs:
             echo "- artifacts: \`release-dry-run-bundle\` (assembled files), \`release-dry-run-report\` (this report/metadata)"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload assembled dry-run bundle (workflow artifact, NOT a GitHub Release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dry-run-bundle
           path: dist/release
           if-no-files-found: error
           retention-days: 14
       - name: Upload dry-run report (workflow artifact)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dry-run-report
           path: ${{ runner.temp }}/release-dry-run
