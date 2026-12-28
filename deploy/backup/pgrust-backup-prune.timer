@@ -1,0 +1,21 @@
+# /etc/systemd/system/pgrust-backup-prune.timer
+#
+# Weekly local encrypted basebackup/WAL retention pruning (Sunday 05:15 local
+# time by default, after the daily backup/PITR cadence timers). Persistent=true
+# runs a missed prune once after boot/maintenance. RandomizedDelaySec spreads
+# load; adjust OnCalendar/timezone and PRUNE_* retention policy to the
+# approved recovery window. Only local mutable stores are pruned; immutable/
+# offsite copies remain operator-managed and are never touched.
+[Unit]
+Description=Weekly pgrust local encrypted basebackup/WAL retention pruning
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+
+[Timer]
+OnCalendar=Sun *-*-* 05:15:00
+RandomizedDelaySec=15m
+AccuracySec=1m
+Persistent=true
+Unit=pgrust-backup-prune.service
+
+[Install]
+WantedBy=timers.target

@@ -610,6 +610,34 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   WAL retention cleanup, or cutover; see
   [upgrade runbook](docs/runbooks/upgrade.md) and
   [upgrade live results](docs/production/upgrade-live-results.md) W233.
+- Scheduled local encrypted backup/WAL retention prune (W238): hardened
+  `deploy/backup/pgrust-backup-prune.service` + `.timer` (weekly
+  `OnCalendar=Sun *-*-* 05:15:00`, `Persistent=true`, `User=postgres`,
+  `ProtectSystem=strict`, `PrivateTmp/PrivateDevices/NoNewPrivileges`,
+  `RestrictAddressFamilies=AF_UNIX`, `ReadWritePaths` limited to local store
+  dirs + report dir) invoke `scripts/ops/prune_backup_stores_systemd.sh`,
+  which validates non-secret `PRUNE_*` env knobs
+  (`PRUNE_BASEBACKUP_DIR`/`PRUNE_WAL_ARCHIVE_DIR`/`PRUNE_KEEP_LAST`/
+  `PRUNE_MAX_AGE_SECONDS`/`PRUNE_WAL_SAFETY_MARGIN_SECONDS`/
+  `PRUNE_PROTECT_LABEL(S)`/`PRUNE_REPORT_JSON`) and execs
+  `prune_backup_stores.sh` with fixed `--apply --confirm-retention` (no
+  eval/secret/env-expanded ExecStart; rejects `PRUNE_EXTRA_ARGS`/offsite/
+  immutable/clock-override knobs fail closed). `PRUNE_BASEBACKUP_DIR`/
+  `PRUNE_KEEP_LAST`/`PRUNE_REPORT_JSON` required; WAL dir empty = basebackup
+  only. New `scripts/ops/test_prune_backup_systemd_units.sh` **203 passed**
+  (host, incl. shellcheck; 202 in container without shellcheck), W236 suite
+  still 121; live-fire in disposable privileged arm64 `postgres:18` real
+  systemd 257 PID1 (0 failed units, container-only rapid-fire timer drop-in):
+  timer-triggered unset/invalid env and immutable-offsite failures exited
+  2/1 with service `failed`, timer `active/waiting`, no store mutation;
+  valid timer pass pruned b1 + 4 old WAL, mode-0600 report, idempotent auto
+  rerun `pruned=0`, retained verify + restore/PITR timeline 2 + secret sweep
+  PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w238-systemd-prune-timer/`),
+  see [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.4.
+  Limits: disposable privileged container/systemd not real host/VM,
+  container-only rapid-fire drop-in, local mutable stores only, no cloud
+  WORM/remote transport/immutable retention/automatic key rotation, single
+  arm64 fixture, no x86_64/hosted/multi-host CI.
 - Local encrypted backup retention/prune (W236): new
   `scripts/ops/prune_backup_stores.sh` safely prunes local mutable
   `basebackup_crypt.sh` encrypted basebackups and `wal_archive_crypt.sh`

@@ -1,0 +1,113 @@
+# /etc/systemd/system/pgrust-backup-prune.service
+#
+# Scheduled local encrypted basebackup/WAL retention pruning (W238). Runs
+# scripts/ops/prune_backup_stores_systemd.sh, which validates the non-secret
+# PRUNE_* knobs from /etc/pgrust/backup.env and executes
+# scripts/ops/prune_backup_stores.sh with FIXED flags
+# --apply --confirm-retention. The prune tool validates every local mutable
+# basebackup/WAL v2/v3 manifest and ciphertext SHA-256/byte size before any
+# mutation, protects the newest PRUNE_KEEP_LAST basebackups plus optional
+# protected labels, derives the WAL restore boundary from the oldest retained
+# basebackup minus PRUNE_WAL_SAFETY_MARGIN_SECONDS, and atomically writes a
+# mode-0600 JSON report to PRUNE_REPORT_JSON.
+#
+# Scope is LOCAL MUTABLE stores only. Immutable/offsite stores
+# (immutable-manifest.tsv, 0444/read-only objects, cloud WORM/object-store
+# lifecycle, remote transport) are NEVER accepted or modified; offsite
+# retention stays operator-managed. No database connection, network access,
+# passphrase, or MAC key is used or accepted by this service (run
+# basebackup_crypt.sh verify / wal_archive_crypt.sh verify separately with
+# key material to authenticate MACs).
+#
+# Install from deploy/backup/ (see pgrust-backup.env.example):
+#   install -m 0644 deploy/backup/pgrust-backup-prune.service /etc/systemd/system/
+#   install -m 0644 deploy/backup/pgrust-backup-prune.timer /etc/systemd/system/
+#   install -m 0755 scripts/ops/prune_backup_stores_systemd.sh /opt/pgrust/scripts/ops/
+#   install -m 0755 scripts/ops/prune_backup_stores.sh /opt/pgrust/scripts/ops/
+#   install -d -m 0750 -o root -g postgres /etc/pgrust
+#   install -m 0640 -o root -g postgres deploy/backup/pgrust-backup.env.example /etc/pgrust/backup.env
+#   $EDITOR /etc/pgrust/backup.env   # set PRUNE_BASEBACKUP_DIR/PRUNE_WAL_ARCHIVE_DIR and policy
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-backup-prune.timer
+#   systemctl list-timers pgrust-backup-prune.timer
+#
+# Always dry-run manually before enabling: run scripts/ops/prune_backup_stores.sh
+# without --apply (default dry-run/--check) using the same paths/policy from
+# /etc/pgrust/backup.env; see docs/runbooks/backup-restore-pitr.md §5.1.4.
+#
+# Rollback: systemctl disable --now pgrust-backup-prune.timer; optionally
+# systemctl reset-failed pgrust-backup-prune.service and remove the unit
+# files; store data already pruned manually is not restored by disabling
+# (restore from immutable/offsite copies per runbook).
+
+[Unit]
+Description=pgrust scheduled local encrypted basebackup/WAL retention pruning
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+After=local-fs.target
+RequiresMountsFor=/var/backups/pgrust /var/lib/pgrust-backup
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# Non-secret defaults; /etc/pgrust/backup.env overrides them. Values are
+# paths/options only, never passphrases/keys/passwords. The wrapper refuses a
+# missing/empty PRUNE_BASEBACKUP_DIR, PRUNE_KEEP_LAST, or PRUNE_REPORT_JSON
+# and refuses offsite/immutable/extra-arg overrides fail closed.
+Environment=PRUNE_BASEBACKUP_DIR=/var/backups/pgrust/basebackup
+Environment=PRUNE_WAL_ARCHIVE_DIR=/var/backups/pgrust/wal-archive-crypt
+Environment=PRUNE_KEEP_LAST=14
+Environment=PRUNE_MAX_AGE_SECONDS=1209600
+Environment=PRUNE_WAL_SAFETY_MARGIN_SECONDS=3600
+Environment=PRUNE_PROTECT_LABEL=
+Environment=PRUNE_PROTECT_LABELS=
+Environment=PRUNE_REPORT_JSON=/var/lib/pgrust-backup/prune-latest.json
+EnvironmentFile=-/etc/pgrust/backup.env
+
+# StateDirectory creates /var/lib/pgrust-backup (0700) for the atomic 0600
+# JSON report; ReadWritePaths below are limited to the local mutable stores
+# and report directory documented for the default paths. If stores are
+# relocated, keep RequiresMountsFor and ReadWritePaths aligned.
+StateDirectory=pgrust-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pgrust-backup
+UMask=0077
+
+# Fixed destructive invocation is owned by the wrapper; no env-expanded
+# ExecStart arguments and no network/offsite handling.
+ExecStart=/opt/pgrust/scripts/ops/prune_backup_stores_systemd.sh
+
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust-backup-prune
+
+# Hardening baseline. No network is needed (RestrictAddressFamilies=AF_UNIX),
+# no privileged capabilities, and PrivateTmp is safe (the prune tool executes
+# nothing from /tmp; it only rewrites/quarantines files under the stores).
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/backups/pgrust/basebackup /var/backups/pgrust/wal-archive-crypt /var/lib/pgrust-backup
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
