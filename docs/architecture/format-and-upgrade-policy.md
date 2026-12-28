@@ -1088,9 +1088,17 @@ General rules:
     add a pgrust/native WAL cross-verification or replay drill and columnar
     data-integrity verification beyond the format CRCs.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
-    not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
-    replication slots/subscriptions, or cross-database snapshot consistency.
-    Decide whether to build a cluster-level driver or keep these manual.
+    not by itself restore roles/globals, tablespaces, database-level
+    owners/ACLs/settings, replication slots/subscriptions, or cross-database
+    snapshot consistency. The drivers now offer explicit opt-ins: `--globals`
+    (roles incl. password hashes, verified live by W197 `--test-role-login`),
+    `--metadata`, `--tablespace-map/--tablespace-dir` (W191), slot/subscription
+    manifest plans (W191, manual recreate), extension default-mismatch
+    preflight warnings + `--update-extensions` (W197; `pg_restore` normally
+    creates extensions at the target default), and W197
+    `--pre-dump-check`/`--require-quiesced` per-database snapshot recording /
+    quiescence gate (still not atomic). Decide whether to build a
+    cluster-level driver or keep these manual.
 12. **Production auth/config during upgrade:** the logical upgrade tool starts
     the new cluster with temporary trust auth on a private Unix socket and does
     not copy production `pg_hba.conf`/`postgresql.conf`; document/automate a

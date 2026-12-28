@@ -1501,3 +1501,117 @@ bash /work/art/scripts/ops/native_pg_migrate.sh \
   live-validated on arm64 Docker small fixtures only (no x86_64/release,
   large-scale/perf, crash/power-loss during target creation, Windows/macOS
   bash live validation); no Rust changes or engine fixes were needed.
+
+## W197 migration fidelity tail: role password login, extension updates, cross-DB checks (2026-12-24)
+
+Status: **live Linux aarch64 validation** in a disposable Docker
+`postgres:18 --network none` container as non-root `postgres` (uid 999,
+official PG18.7 tools `/usr/lib/postgresql/18/bin`) using the reused W168
+pgrust 0.4-beta arm64 artifact (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`).
+Builds on W191 (tablespace/slot mapping); script/docs only, no Rust changes.
+Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w197-migration-extupdate/`
+(`README.md`, `fixtures/` live drill driver, `logs/`, `dumps/`, `run/`).
+
+### Options added to both migration scripts
+
+- `--test-role-login USER:PASSFILE` (repeatable, requires `--globals`):
+  after globals restore, for each non-bootstrap-superuser role the scripts
+  compare `pg_authid.rolpassword` source vs target (hashes never printed,
+  both must be non-empty), require `rolcanlogin=true`, then temporarily
+  rewrite target `pg_hba.conf` (bootstrap superuser `trust` first-match,
+  tested roles `scram-sha-256`, original rules after), reload, log in live
+  via psql with `PGPASSWORD` from the passfile first line (env only, never
+  argv/logged), prove a wrong password is rejected, restore the original
+  `pg_hba.conf`, and reload. Malformed specs, duplicate users, the bootstrap
+  superuser, missing/unreadable/empty passfiles fail closed (exit 2/1)
+  before any dump/target write. Fixes found live: PG18
+  `pg_stat_activity` has no `xmin` column (see below), and a killed
+  `pg_sleep` client leaves its backend in an open transaction until
+  terminated server-side.
+- `--update-extensions`: preflight (both scripts, always) now warns
+  `extension default_version mismatch (preflight): db:ext source=X
+  target_default=Y` when a source extension version differs from the target
+  control `default_version` (native previously only checked availability;
+  logical previously had no ext preflight loop). After restore, for each
+  restored extension not at the target default the scripts run
+  `ALTER EXTENSION "<name>" UPDATE` in deterministic name order,
+  fail-closed, and re-check the version equals the target default;
+  extensions already at default are reported and skipped. Honest mechanics:
+  `pg_dump` emits `CREATE EXTENSION ... WITH SCHEMA ...` with no `VERSION`
+  (evidence `logs/dump-create-extension.txt`), so `pg_restore` normally
+  creates extensions directly at the target default and `ALTER` runs 0
+  times (`extensions_updated=0`, `extensions_upgraded=2` in the drills);
+  the flag guards any restore path that lands below default. A genuine
+  `ALTER EXTENSION UPDATE` drill (below) proves the update path itself.
+- `--pre-dump-check` / `--require-quiesced`: before dumping, per database
+  record `pg_current_xact_id()`, `pg_snapshot_xmin(pg_current_snapshot())`,
+  other client backends with open transactions (`xact_start IS NOT NULL`)
+  and active backends (`pg_stat_activity`, own backend excluded), warn when
+  recorded xids differ across databases, and (with `--require-quiesced`,
+  which implies `--pre-dump-check`) fail closed before any dump/target
+  write when another client transaction is open/active. This is sequential
+  per-database recording only — explicitly **not** an atomic cross-database
+  snapshot guarantee (differing xids are expected even with no writers);
+  freeze writes/final dump remains the procedure. Final OK lines carry
+  `pre_dump_check=`, `require_quiesced=`, `pre_dump_snapshot_mismatch_warn=`,
+  `extensions_updated=`, `role_logins_tested=`.
+
+### Live results (`logs/drill-console.log`, `logs/drill-summary.txt`)
+
+1. **Native PG18.7 -> pgrust 0.4** (`logical_upgrade.sh --globals
+   --test-role-login app_owner:PASS --test-role-login app_ro:PASS
+   --update-extensions --pre-dump-check`, DBs `appdb`+`analytics`): exit 0,
+   `LOGICAL_UPGRADE_OK ... tables=4 checksums=4 extensions_upgraded=2
+   extensions_updated=0 role_logins_tested=2 pre_dump_check=1
+   require_quiesced=0 pre_dump_snapshot_mismatch_warn=1 globals=1`.
+   Fixture: `pgcrypto` at 1.3 and `hstore` at 1.4 (target defaults 1.4/1.8),
+   preflight WARN listed both; both SCRAM logins passed with wrong-password
+   rejection; per-extension "already at target default_version" reported.
+2. **pgrust 0.4 -> native PG18.7** (`native_pg_migrate.sh --globals
+   --test-role-login x2 --update-extensions --require-quiesced`): exit 0,
+   `NATIVE_PG_MIGRATE_OK ... tables=3 checksums=3 extensions_upgraded=2
+   extensions_updated=0 role_logins_tested=2 pre_dump_check=1
+   require_quiesced=1 pre_dump_snapshot_mismatch_warn=0 globals=1`
+   (single DB, quiesced clean). Independent target inspections
+   (`logs/inspect-*.txt`) confirmed both targets `pgcrypto=1.4`,
+   `hstore=1.8`, identical crypto/hstore row hashes, `plain_t` count 3,
+   and both roles `canlogin=true|has_hash=true` (hash presence only).
+3. **Genuine ALTER EXTENSION UPDATE drill** (`logs/alter-extension-drill.log`):
+   native scratch DB with `pgcrypto` 1.3 + `hstore` 1.4;
+   `ALTER EXTENSION pgcrypto UPDATE TO '1.4'` and `hstore UPDATE TO '1.8'`
+   succeeded with the pgcrypto data md5 unchanged
+   (`81e20f296f718ecf34a7c0b48a82ae1a` before/after) and hstore row intact.
+4. **Negatives:** `--require-quiesced` with a `pg_sleep` open transaction
+   exited 1 (`appdb(open_txns=1,active=1)`...) with no target created;
+   wrong-password `--test-role-login` exited 1 at live login (hash equality
+   passed first) and left no temporary `local all app_owner scram-sha-256`
+   line in the target `pg_hba.conf`. Test passwords were generated inside
+   the container, kept in mode-0600 passfiles, never printed, and deleted
+   at drill end; log scan found no SCRAM verifier in `logs/` (hashes only
+   in mode-0600 `dumps/*/globals_*.sql`, documented sensitive artifacts).
+
+### Validation and remaining gaps
+
+- Offline: `bash scripts/ops/test_native_pg_migrate.sh` **86 passed,
+  0 failed** (was 68; new cases cover help, role-login guards
+  requires-globals/malformed/bad-user/duplicate/bootstrap-superuser/
+  missing/empty passfile/no-password-leak dry-runs both scripts,
+  extension preflight mismatch warn/no-warn both scripts, and
+  `--pre-dump-check`/`--require-quiesced` clean/violation/multi-DB
+  mismatch-warn dry-runs both scripts; stubs gained `STUB_PRE_DUMP` and
+  logical `pg_extension` handling). `bash -n`/`shellcheck` clean on all
+  three scripts.
+- Remaining: `--update-extensions` ALTER branch is not triggered by the
+  normal `pg_restore` path (restore creates at target default; drill
+  evidence above) — it guards non-default landings and is fail-closed code
+  covered by dry-run/offline guards plus the standalone ALTER drill, not a
+  live script-level ALTER; cross-database atomicity is still **not**
+  provided (`--pre-dump-check`/`--require-quiesced` only record/prove
+  quiescence at check time — writers after the check/during dumps are not
+  fenced); role-login verification uses the `postgres` database for the
+  live login (requires default PUBLIC CONNECT there) and reads
+  `pg_authid.rolpassword` (source superuser needed); slots/subscriptions,
+  LSN reset, tablespace-dir preservation, production cutover/TLS,
+  large-scale/x86_64/hosted CI remain as in W191.

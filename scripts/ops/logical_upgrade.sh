@@ -55,6 +55,20 @@ DRY_RUN=0
 KEEP=0
 GLOBALS=0
 METADATA=0
+UPDATE_EXTENSIONS=0
+PRE_DUMP_CHECK=0
+REQUIRE_QUIESCED=0
+TEST_ROLE_LOGIN_USERS=()
+TEST_ROLE_LOGIN_FILES=()
+TEST_ROLE_LOGIN_COUNT=0
+ROLE_LOGINS_TESTED=0
+EXT_UPDATE_RAN=0
+EXT_DEFAULT_MISMATCH=""
+EXT_DEFAULT_MISMATCH_COUNT=0
+PRE_DUMP_SNAPSHOT_KEYS=""
+PRE_DUMP_WARN_MISMATCH=0
+QUIESCED_VIOLATIONS=""
+EXT_TOTAL=0
 SLOT_MODE=refuse
 SUBSCRIPTION_MODE=refuse
 REPLICATION_PLAN=""
@@ -211,6 +225,40 @@ Target cluster / output:
                             Without --metadata restore keeps --no-owner
                             --no-privileges and a warning says database-level
                             owners/ACLs/comments/settings were not migrated.
+  --test-role-login USER:PASSFILE
+                            Repeatable. After --globals restore, verify this
+                            non-bootstrap-superuser role has the same password
+                            hash (pg_authid.rolpassword, never printed) on
+                            source and target, then log in live via psql with
+                            PGPASSWORD taken from the first line of PASSFILE
+                            (env only, never argv/logged), prove a wrong
+                            password is rejected under a temporary
+                            scram-sha-256 pg_hba rule, and restore the original
+                            target pg_hba.conf. Requires --globals; PASSFILE
+                            must be a readable regular file with a non-empty
+                            first line. Duplicate users and the bootstrap
+                            superuser are refused.
+  --update-extensions       After restore, for each restored extension whose
+                            installed version differs from the target control
+                            default_version, run ALTER EXTENSION <name> UPDATE
+                            (deterministic name order, fail-closed on error)
+                            and re-check the version. Extensions already at
+                            the target default (the usual pg_restore result)
+                            are reported and skipped. Preflight always warns
+                            when a source extension version differs from the
+                            target default_version.
+  --pre-dump-check          Before dumping, record per-database
+                            pg_current_xact_id, snapshot xmin, other
+                            client backends with open transactions and active
+                            backends, and warn when recorded xids differ
+                            across databases. Sequential per-database
+                            recording only: NOT an atomic cross-database
+                            snapshot guarantee.
+  --require-quiesced        Implies --pre-dump-check and fails closed before
+                            any dump/target write when another client backend
+                            has an open transaction or is active on any source
+                            database. Freeze writes/stop clients first; this
+                            proves quiescence at check time, not during dumps.
   --tablespace-map OLD=NEW  Repeatable. Explicitly map a source non-default
                             tablespace (pg_tablespace.oid >= 16384) to a NEW
                             target tablespace name; every source non-default
@@ -309,7 +357,11 @@ Prerequisites and gaps (read before production use):
     never auto-copied; slot LSN state resets and subscribers must resync).
     Publications are included by pg_dump and verified with --metadata.
     Cross-database snapshot consistency is not provided (per-database dumps use
-    separate snapshots); quiesce writes or take a maintenance window.
+    separate snapshots); --pre-dump-check records per-database
+    current_xid/oldest xmin/open-transaction counts and warns on differing
+    xids (sequential recording only, not atomicity), and --require-quiesced
+    fails closed when other client transactions are open at check time;
+    freeze writes/final dump or take a maintenance window regardless.
   - Default restore runs with --exit-on-error --no-owner --no-privileges
     --no-tablespaces. Database-level owners/ACLs/comments/settings are NOT
     migrated unless --metadata (requires --globals) is passed. Without
@@ -378,6 +430,32 @@ is_valid_table_name() {
 is_valid_db_name() {
     local re='^[A-Za-z_][A-Za-z0-9_]*$'
     [[ "$1" =~ $re ]]
+}
+
+add_test_role_login() {
+    local spec=$1 user file i=0
+    case "$spec" in
+        *:* ) ;;
+        *) usage_error "--test-role-login expects USER:PASSFILE: '$spec'" ;;
+    esac
+    user=${spec%%:*}
+    file=${spec#*:}
+    if ! is_valid_db_name "$user"; then
+        usage_error "invalid --test-role-login user '$user' (expected simple identifier)"
+    fi
+    if [ -z "$file" ]; then
+        usage_error "--test-role-login passfile must not be empty: '$spec'"
+    fi
+    i=0
+    while [ "$i" -lt "$TEST_ROLE_LOGIN_COUNT" ]; do
+        if [ "${TEST_ROLE_LOGIN_USERS[$i]}" = "$user" ]; then
+            usage_error "duplicate --test-role-login user '$user'"
+        fi
+        i=$((i + 1))
+    done
+    TEST_ROLE_LOGIN_USERS[TEST_ROLE_LOGIN_COUNT]=$user
+    TEST_ROLE_LOGIN_FILES[TEST_ROLE_LOGIN_COUNT]=$file
+    TEST_ROLE_LOGIN_COUNT=$((TEST_ROLE_LOGIN_COUNT + 1))
 }
 
 is_safe_source_db_name() {
@@ -766,6 +844,28 @@ while [ $# -gt 0 ]; do
             METADATA=1
             shift
             ;;
+        --test-role-login)
+            need_value "$1" "$#"
+            add_test_role_login "$2"
+            shift 2
+            ;;
+        --test-role-login=*)
+            add_test_role_login "${1#*=}"
+            shift
+            ;;
+        --update-extensions)
+            UPDATE_EXTENSIONS=1
+            shift
+            ;;
+        --pre-dump-check)
+            PRE_DUMP_CHECK=1
+            shift
+            ;;
+        --require-quiesced)
+            REQUIRE_QUIESCED=1
+            PRE_DUMP_CHECK=1
+            shift
+            ;;
         --tablespace-map)
             need_value "$1" "$#"
             add_tablespace_map "$2"
@@ -1027,6 +1127,29 @@ fi
 if [ "$METADATA" -eq 1 ] && [ "$GLOBALS" -eq 0 ]; then
     usage_error "--metadata requires --globals (roles must be restored before database/object owners and ACLs)"
 fi
+if [ "$TEST_ROLE_LOGIN_COUNT" -gt 0 ] && [ "$GLOBALS" -eq 0 ]; then
+    usage_error "--test-role-login requires --globals (roles/password hashes must be restored before login verification)"
+fi
+if [ "$REQUIRE_QUIESCED" -eq 1 ]; then
+    PRE_DUMP_CHECK=1
+fi
+if [ "$TEST_ROLE_LOGIN_COUNT" -gt 0 ]; then
+    i=0
+    while [ "$i" -lt "$TEST_ROLE_LOGIN_COUNT" ]; do
+        if [ "${TEST_ROLE_LOGIN_USERS[$i]}" = "$SUPERUSER" ]; then
+            usage_error "--test-role-login user '${TEST_ROLE_LOGIN_USERS[$i]}' is the bootstrap superuser; its CREATE/ALTER ROLE password is skipped during globals restore, so password login for it cannot be verified this way"
+        fi
+        tfile=${TEST_ROLE_LOGIN_FILES[$i]}
+        [ -f "$tfile" ] || die "--test-role-login passfile is not a regular file: $tfile"
+        [ -r "$tfile" ] || die "--test-role-login passfile is not readable: $tfile"
+        IFS= read -r tpass_first < "$tfile" || true
+        if [ -z "${tpass_first:-}" ]; then
+            die "--test-role-login passfile first line is empty: $tfile"
+        fi
+        unset tpass_first
+        i=$((i + 1))
+    done
+fi
 case "$SLOT_MODE" in
     refuse|manifest) ;;
     *) usage_error "--slot-mode must be refuse or manifest (got '$SLOT_MODE')" ;;
@@ -1233,6 +1356,10 @@ control_default_version() {
 $CONTROL_FILES
 EOF
     return 1
+}
+
+target_control_default_version() {
+    control_default_version "$1"
 }
 
 sha256_file() {
@@ -1725,6 +1852,87 @@ EOF
     sub_idx=$((sub_idx + 1))
 done
 
+# Preflight extension inventory (report-only): record target-default mismatches.
+ext_idx=0
+while [ "$ext_idx" -lt "$DB_COUNT" ]; do
+    ext_db=${DBS[$ext_idx]}
+    if ! ext_out=$(source_psql "$ext_db" -c "SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname" 2>&1); then
+        die "failed to list source extensions in database '$ext_db': $(first_line "$ext_out")"
+    fi
+    while IFS= read -r extrow; do
+        [ -n "$extrow" ] || continue
+        extname=${extrow%%|*}
+        extver=${extrow#*|}
+        [ -n "$extname" ] || continue
+        EXT_TOTAL=$((EXT_TOTAL + 1))
+        if [ "$extname" = "plpgsql" ]; then
+            continue
+        fi
+        if defver=$(target_control_default_version "$extname"); then
+            if [ "$defver" != "$extver" ]; then
+                EXT_DEFAULT_MISMATCH_COUNT=$((EXT_DEFAULT_MISMATCH_COUNT + 1))
+                EXT_DEFAULT_MISMATCH="$EXT_DEFAULT_MISMATCH $ext_db:$extname source=$extver target_default=$defver"
+            fi
+        fi
+    done <<EOF
+$ext_out
+EOF
+    ext_idx=$((ext_idx + 1))
+done
+if [ "$EXT_DEFAULT_MISMATCH_COUNT" -gt 0 ]; then
+    warn "extension default_version mismatch (preflight):$EXT_DEFAULT_MISMATCH; restored extensions are created at the target default_version by pg_restore; pass --update-extensions to explicitly ALTER EXTENSION UPDATE any restored extension not at the target default (fail-closed)"
+fi
+
+# --- Pre-dump snapshot/quiescence check (--pre-dump-check/--require-quiesced) ---
+PRE_DUMP_SQL="SELECT pg_current_xact_id()::text || '|' || pg_snapshot_xmin(pg_current_snapshot())::text || '|' || (SELECT count(*)::text FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND xact_start IS NOT NULL) || '|' || (SELECT count(*)::text FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND state = 'active')"
+if [ "$PRE_DUMP_CHECK" -eq 1 ]; then
+    pd_idx=0
+    while [ "$pd_idx" -lt "$DB_COUNT" ]; do
+        pd_db=${DBS[$pd_idx]}
+        if ! pd_raw=$(source_psql "$pd_db" -c "$PRE_DUMP_SQL" 2>&1); then
+            die "pre-dump check query failed for database '$pd_db': $(first_line "$pd_raw")"
+        fi
+        pd_raw=$(printf '%s' "$pd_raw" | tr -d '\r' | sed -n '1p')
+        IFS='|' read -r pd_xid pd_xmin pd_open pd_active <<EOF
+$pd_raw
+EOF
+        case "$pd_xid" in
+            ''|*[!0-9]*) die "pre-dump check returned unexpected current_xid '$pd_xid' for database '$pd_db'" ;;
+        esac
+        case "$pd_open" in
+            ''|*[!0-9]*) die "pre-dump check returned unexpected open-transaction count '$pd_open' for database '$pd_db'" ;;
+        esac
+        case "$pd_active" in
+            ''|*[!0-9]*) die "pre-dump check returned unexpected active-backend count '$pd_active' for database '$pd_db'" ;;
+        esac
+        if [ -z "${pd_xmin:-}" ]; then
+            pd_xmin=none
+        fi
+        info "pre-dump-check: database '$pd_db' current_xid=$pd_xid snapshot_xmin=$pd_xmin other_open_txns=$pd_open other_active_backends=$pd_active (sequential per-database record; not an atomic cross-database snapshot)"
+        if [ -n "$PRE_DUMP_SNAPSHOT_KEYS" ]; then
+            PRE_DUMP_SNAPSHOT_KEYS="$PRE_DUMP_SNAPSHOT_KEYS $pd_xid"
+        else
+            PRE_DUMP_SNAPSHOT_KEYS="$pd_xid"
+        fi
+        if [ "$REQUIRE_QUIESCED" -eq 1 ]; then
+            if [ "$pd_open" -ne 0 ] || [ "$pd_active" -ne 0 ]; then
+                QUIESCED_VIOLATIONS="$QUIESCED_VIOLATIONS $pd_db(open_txns=$pd_open,active=$pd_active)"
+            fi
+        fi
+        pd_idx=$((pd_idx + 1))
+    done
+    if [ "$DB_COUNT" -gt 1 ]; then
+        pd_distinct=$(printf '%s\n' "$PRE_DUMP_SNAPSHOT_KEYS" | tr ' ' '\n' | sort -u | awk 'NF { n++ } END { print n + 0 }')
+        if [ "$pd_distinct" -gt 1 ]; then
+            PRE_DUMP_WARN_MISMATCH=1
+            warn "pre-dump-check: recorded current_xid differs across databases ($PRE_DUMP_SNAPSHOT_KEYS); checks are sequential per-database queries and xids differ naturally, so this neither proves nor disproves consistency - it is NOT an atomic cross-database snapshot. Freeze writes and take a final dump (or use --require-quiesced in a maintenance window) for a quiesced migration."
+        fi
+    fi
+    if [ "$REQUIRE_QUIESCED" -eq 1 ] && [ -n "$QUIESCED_VIOLATIONS" ]; then
+        die "refusing migration: --require-quiesced found open/active client transaction(s) on source:$QUIESCED_VIOLATIONS; freeze writes/stop clients and rerun; no dump or target was created"
+    fi
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
     info "dry-run: pg_bin=$PG_BIN pg_dump=$PG_DUMP_BIN pg_restore=$PG_RESTORE_BIN"
@@ -1742,6 +1950,21 @@ if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: metadata=enabled (database owner/ACL/comment/settings + object owners/privileges/comments/publications restored and verified)"
     else
         info "dry-run: metadata=disabled (per-database owners/ACLs/comments/settings will NOT be migrated; pass --globals --metadata to include them)"
+    fi
+    if [ "$UPDATE_EXTENSIONS" -eq 1 ]; then
+        info "dry-run: update-extensions=enabled (ALTER EXTENSION UPDATE any restored extension not at target default; fail-closed; preflight mismatches=$EXT_DEFAULT_MISMATCH_COUNT)"
+    else
+        info "dry-run: update-extensions=disabled (extensions restored at target default_version are reported during verification; preflight mismatches=$EXT_DEFAULT_MISMATCH_COUNT)"
+    fi
+    if [ "$TEST_ROLE_LOGIN_COUNT" -gt 0 ]; then
+        info "dry-run: test-role-login=enabled roles=$(printf '%s ' "${TEST_ROLE_LOGIN_USERS[@]}") (passfiles validated; passwords never printed; live hash-equality + scram login + wrong-password rejection after globals restore)"
+    else
+        info "dry-run: test-role-login=disabled"
+    fi
+    if [ "$PRE_DUMP_CHECK" -eq 1 ]; then
+        info "dry-run: pre-dump-check=enabled require-quiesced=$REQUIRE_QUIESCED snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH (sequential per-database record; not atomic)"
+    else
+        info "dry-run: pre-dump-check=disabled require-quiesced=0"
     fi
     if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
         info "dry-run: tablespace-map=enabled maps=$TABLESPACE_MAP_COUNT (target tablespaces created from --tablespace-dir; placement/owner verified)"
@@ -2364,6 +2587,94 @@ if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
 fi
 fi
 
+# --- Role password login verification (--test-role-login, optional) ----------
+if [ "$TEST_ROLE_LOGIN_COUNT" -gt 0 ]; then
+    hba_file="$NEW_DATADIR_CANON/pg_hba.conf"
+    [ -f "$hba_file" ] || die "--test-role-login: target pg_hba.conf not found: $hba_file"
+    hba_backup="$RUN_DIR/pg_hba.before-role-login-test.conf"
+    cp -- "$hba_file" "$hba_backup" || die "--test-role-login: cannot back up target pg_hba.conf"
+    role_login_restore_hba() {
+        cp -- "$hba_backup" "$hba_file" 2>/dev/null || true
+        target_psql postgres -c "SELECT pg_reload_conf()" >/dev/null 2>&1 || true
+    }
+    t=0
+    while [ "$t" -lt "$TEST_ROLE_LOGIN_COUNT" ]; do
+        tuser=${TEST_ROLE_LOGIN_USERS[$t]}
+        if ! src_hash=$(source_psql postgres -c "SELECT coalesce(rolpassword, '') FROM pg_authid WHERE rolname = '$tuser'" 2>&1); then
+            die "--test-role-login: cannot read source password hash for role '$tuser' (source superuser required): $(first_line "$src_hash")"
+        fi
+        src_hash=$(printf '%s' "$src_hash" | tr -d '[:space:]')
+        if ! tgt_hash=$(target_psql postgres -c "SELECT coalesce(rolpassword, '') FROM pg_authid WHERE rolname = '$tuser'" 2>&1); then
+            die "--test-role-login: cannot read target password hash for role '$tuser': $(first_line "$tgt_hash")"
+        fi
+        tgt_hash=$(printf '%s' "$tgt_hash" | tr -d '[:space:]')
+        if [ -z "$src_hash" ]; then
+            die "--test-role-login: role '$tuser' has no password on the source; refusing to claim password-login verification"
+        fi
+        if [ -z "$tgt_hash" ]; then
+            die "--test-role-login: role '$tuser' has no password hash on the target after globals restore; password was not preserved"
+        fi
+        if [ "$src_hash" != "$tgt_hash" ]; then
+            die "--test-role-login: password hash mismatch source vs target for role '$tuser' (globals restore did not preserve the credential; hashes never printed)"
+        fi
+        if ! tgt_login=$(target_psql postgres -c "SELECT rolcanlogin::text FROM pg_authid WHERE rolname = '$tuser'" 2>&1); then
+            die "--test-role-login: cannot read rolcanlogin for role '$tuser': $(first_line "$tgt_login")"
+        fi
+        tgt_login=$(printf '%s' "$tgt_login" | tr -d '[:space:]')
+        if [ "$tgt_login" != "true" ] && [ "$tgt_login" != "t" ]; then
+            die "--test-role-login: role '$tuser' has rolcanlogin=$tgt_login on the target; login verification requires a login role"
+        fi
+        info "role-login-test: role '$tuser' password hash preserved source->target and rolcanlogin=true (hash never printed)"
+        t=$((t + 1))
+    done
+    role_hba_tmp="$RUN_DIR/pg_hba.role-login-test.conf"
+    {
+        printf '# temporary role-login verification rules (original pg_hba.conf restored after test)\n'
+        printf 'local all %s trust\n' "$SUPERUSER"
+        t=0
+        while [ "$t" -lt "$TEST_ROLE_LOGIN_COUNT" ]; do
+            printf 'local all %s scram-sha-256\n' "${TEST_ROLE_LOGIN_USERS[$t]}"
+            t=$((t + 1))
+        done
+        cat "$hba_backup"
+    } > "$role_hba_tmp" || die "--test-role-login: cannot build temporary pg_hba.conf"
+    cp -- "$role_hba_tmp" "$hba_file" || die "--test-role-login: cannot install temporary pg_hba.conf"
+    if ! target_psql postgres -c "SELECT pg_reload_conf()" >/dev/null 2>&1; then
+        role_login_restore_hba
+        die "--test-role-login: failed to reload target pg_hba.conf with temporary scram rule"
+    fi
+    t=0
+    while [ "$t" -lt "$TEST_ROLE_LOGIN_COUNT" ]; do
+        tuser=${TEST_ROLE_LOGIN_USERS[$t]}
+        tfile=${TEST_ROLE_LOGIN_FILES[$t]}
+        IFS= read -r tpass < "$tfile" || true
+        if [ -z "${tpass:-}" ]; then
+            role_login_restore_hba
+            die "--test-role-login: passfile first line is empty: $tfile"
+        fi
+        if ! login_out=$(PGPASSWORD="$tpass" "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -At -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$tuser" -d postgres -c "SELECT current_user" 2>&1); then
+            unset tpass
+            role_login_restore_hba
+            die "--test-role-login: password login failed for role '$tuser' on the target (supplied password rejected after globals restore; password never printed)"
+        fi
+        unset tpass
+        login_out=$(printf '%s' "$login_out" | tr -d '[:space:]')
+        if [ "$login_out" != "$tuser" ]; then
+            role_login_restore_hba
+            die "--test-role-login: login for role '$tuser' returned current_user='$login_out'"
+        fi
+        if PGPASSWORD="w197-wrong-password-not-the-real-one" "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -At -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$tuser" -d postgres -c "SELECT 1" >/dev/null 2>&1; then
+            role_login_restore_hba
+            die "--test-role-login: wrong password was ACCEPTED for role '$tuser' (scram-sha-256 not enforced on target; refusing to claim verification)"
+        fi
+        ROLE_LOGINS_TESTED=$((ROLE_LOGINS_TESTED + 1))
+        info "role-login-test: role '$tuser' logged in with supplied password (scram enforced; wrong password rejected; password never printed/logged)"
+        t=$((t + 1))
+    done
+    role_login_restore_hba
+    info "role-login verification complete: roles_tested=$ROLE_LOGINS_TESTED (target pg_hba.conf restored and reloaded; install production pg_hba.conf before cutover)"
+fi
+
 # --- Per-database metadata capture/apply/verify (--metadata) ----------------
 
 DB_OWNER_SQL="SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()"
@@ -2635,6 +2946,51 @@ show_list_diff() {
     printf '%s\n' "$SCRIPT_NAME: $label mismatch (left/source vs right/target)" >&2
 }
 
+
+# --- Extension updates (--update-extensions, optional) ------------------------
+if [ "$UPDATE_EXTENSIONS" -eq 1 ]; then
+    upd_idx=0
+    while [ "$upd_idx" -lt "$RESTORE_COUNT" ]; do
+        upd_db=${RESTORE_TGT_DBS[$upd_idx]}
+        if ! upd_exts=$(target_psql "$upd_db" -c "$EXT_SQL" 2>&1); then
+            die "--update-extensions: failed to list target extensions in database '$upd_db': $(first_line "$upd_exts")"
+        fi
+        while IFS='|' read -r upd_ext upd_ver; do
+            [ -n "$upd_ext" ] || continue
+            if [ "$upd_ext" = "plpgsql" ]; then
+                continue
+            fi
+            case "$upd_ext" in
+                ''|*[!A-Za-z0-9_-]*) die "--update-extensions: refusing ALTER EXTENSION UPDATE for extension with unsupported name '$upd_ext' in database '$upd_db'" ;;
+            esac
+            if ! upd_def=$(control_default_version "$upd_ext"); then
+                die "--update-extensions: no target control file/default_version for extension '$upd_ext' in database '$upd_db'; cannot update safely"
+            fi
+            if [ "$upd_ver" = "$upd_def" ]; then
+                info "extension '$upd_ext' in database '$upd_db' already at target default_version $upd_def (ALTER EXTENSION UPDATE not needed)"
+                continue
+            fi
+            info "updating extension '$upd_ext' in database '$upd_db' from $upd_ver to target default $upd_def (ALTER EXTENSION UPDATE)"
+            if ! upd_out=$(target_psql "$upd_db" -c "ALTER EXTENSION \"$upd_ext\" UPDATE" 2>&1); then
+                die "--update-extensions: ALTER EXTENSION '$upd_ext' UPDATE failed in database '$upd_db': $(first_line "$upd_out")"
+            fi
+            if ! new_ver=$(target_psql "$upd_db" -c "SELECT extversion FROM pg_extension WHERE extname = '$upd_ext'" 2>&1); then
+                die "--update-extensions: cannot re-read extension '$upd_ext' version in database '$upd_db' after UPDATE: $(first_line "$new_ver")"
+            fi
+            new_ver=$(printf '%s' "$new_ver" | tr -d '[:space:]')
+            if [ "$new_ver" != "$upd_def" ]; then
+                die "--update-extensions: extension '$upd_ext' in database '$upd_db' is still at version $new_ver after ALTER EXTENSION UPDATE (expected target default $upd_def)"
+            fi
+            EXT_UPDATE_RAN=$((EXT_UPDATE_RAN + 1))
+            info "extension '$upd_ext' updated in database '$upd_db': $upd_ver -> $new_ver"
+        done <<EOF
+$upd_exts
+EOF
+        upd_idx=$((upd_idx + 1))
+    done
+    info "extension updates complete: alterations_run=$EXT_UPDATE_RAN (extensions already at target default are reported per-extension above; source->target version changes are counted as extensions_upgraded during verification)"
+fi
+
 verify_idx=0
 while [ "$verify_idx" -lt "$RESTORE_COUNT" ]; do
     src_db=${RESTORE_SRC_DBS[$verify_idx]}
@@ -2875,7 +3231,7 @@ if [ "$GLOBALS_RESTORED" -eq 1 ]; then
     info "verified globals/roles: source and target role names/attributes/settings match"
 fi
 
-info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
+info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
 
 expected_ts_list=""
 i=0
@@ -2973,7 +3329,7 @@ if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
 fi
 
 printf '\n'
-info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA tablespaces_mapped=$TABLESPACE_MAP_COUNT replication_plan=$plan_report replication_source_slots=$SLOTS_COUNT replication_source_subscriptions=$SUBS_COUNT"
+info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA tablespaces_mapped=$TABLESPACE_MAP_COUNT replication_plan=$plan_report replication_source_slots=$SLOTS_COUNT replication_source_subscriptions=$SUBS_COUNT"
 info "switchover was NOT performed; the source data directory and any old binaries were not modified."
 printf '%s: next manual steps (cutover):\n' "$SCRIPT_NAME"
 printf '  1. Freeze writes on the source and stop old clients/jobs; if writes occurred after the dump snapshot,\n'
