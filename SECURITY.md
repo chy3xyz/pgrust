@@ -15,7 +15,9 @@ expectations for reporting security issues in this repository.
 
 There is no LTS branch, fixed backport window, bug bounty, or response SLA.
 Security fixes are made on a best-effort basis on the current development
-line. The threat model and known limitations are documented in
+line. The general support/lifecycle policy (platforms, GA/LTS prerequisites,
+deprecation) is in [`SUPPORT.md`](SUPPORT.md) and
+[`docs/release/support-policy.md`](docs/release/support-policy.md). The threat model and known limitations are documented in
 [`docs/security/threat-model.md`](docs/security/threat-model.md), and operator
 guidance is in [`docs/security/hardening.md`](docs/security/hardening.md).
 

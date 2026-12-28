@@ -33,7 +33,6 @@ FLEET-SOLVING.md	proofs/FLEET-SOLVING.md cited by bare name in proofs/README.md;
 TESTING-STRATEGY.md	proofs/TESTING-STRATEGY.md cited by bare name in verification-gaps.md; absent
 #
 # --- Missing design/reference docs referenced by stale or explicitly pending docs ---
-SUPPORT.md	docs/production/ecosystem-gap-analysis.md states SUPPORT.md is absent
 docs/design/lanev3-m3-chunks.md	absent design doc; format-and-upgrade-policy.md notes repo lacks it
 docs/design/pgrc-format.md	absent design doc; format-and-upgrade-policy.md lists it as missing/to add
 docs/design/pgrcolumnar-impl.md	absent design doc; format-and-upgrade-policy.md notes repo lacks it
