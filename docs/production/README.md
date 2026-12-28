@@ -99,8 +99,9 @@ NEEDS-VERIFICATION.
   `target_session_attrs=any|read-write|read-only|primary|standby|prefer-standby`;
   validated **61/61** new checks + **4/4** pty checks + **45/45** W183 regression
   on both servers (127 unit + 116 integration psql tests). Remaining gaps
-  (`require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth, `load_balance_hosts=random`,
-  real streaming-standby live fixture, x86_64/release artifact) and
+  (GSSAPI/SSPI/OAuth, `load_balance_hosts=random`, real streaming-standby
+  live fixture, x86_64/release artifact; W198 adds `require_auth`/`requirepeer`)
+  and
   unsupported formats/meta-commands and remaining client gaps documented in
   `docs/production/psql-pset-compat.md`.
 
@@ -362,6 +363,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W180 | Clean-host/systemd/supervisor containment live drill on 0.4-beta arm64 artifact: hardening templates live TLSv1.3+SCRAM/root refusal/permissions; 37/37 supervisor checks (SIGHUP, SIGTERM/SIGINT, SIGKILL crash JSON/JSONL backoff 1/2/2 + budget exit 1 + data recovery, stale/duplicate PID, timeout descendant SIGKILL, secret scan); real systemd 255 verify/security 4.1 OK/reload/kill-9 restart/StartLimit reset/clean stop; fixed duplicate-PID clobber and stop-timeout descendant/timer-sleep leaks; new `supervisor_live_drill.sh` + 20 offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w180-supervisor/`; local single-container arm64 only (no real host/VM/OOM/power-loss/HA/fencing/extension isolation/x86_64/hosted CI) |
 | W183 | Bundled psql client TLS/sslmode/conninfo/URI support: new `secure.rs` (safe rust-openssl `SslStream`, SSLRequest/direct ALPN, CA/CRL/cert/key/SNI, verify-full host/hostaddr name checks), `conninfo.rs` (libpq keyword/URI/service/env defaults + validation), SCRAM-SHA-256-PLUS/channel binding and sslcertmode=require; 4 new TLS integration tests + 123 unit/109 integration psql tests; Linux arm64 fast-profile psql validated **45/45** against W168 pgrust arm64 TLS server and **45/45** against official PG18.7 in `postgres:18 --network none` (COPY/pipeline/\dt/\d/\c reconnect, negatives); security ratchet clean; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`; gaps `.pgpass`, GSSAPI/require_auth/multi-host, x86_64/release |
 | W187 | Bundled psql client completeness: `.pgpass`/`passfile`/`PGPASSFILE` lookup with escapes/wildcards/0600 perms/precedence/`\c`; `-W`/server-request/`-w` prompting (pty echo-off), encrypted-key `sslpassword` prompt/fail-closed; CRL revocation live negative; `sslkeylogfile` 0600 NSS output; `\conninfo` TLS detail rows; multi-host lists/`connect_timeout`/keepalives/`target_session_attrs`; 127 unit + 116 integration psql tests; Linux arm64 fast-profile psql validated **61/61** new checks + **4/4** pty checks + W183 **45/45** against W168 pgrust arm64 TLS server and official PG18.7 in `postgres:18 --network none`; security ratchet clean; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`; gaps require_auth/requirepeer/GSSAPI/OAuth, load_balance_hosts=random, real standby live fixture, x86_64/release |
+| W198 | Bundled psql `require_auth`/`requirepeer` (libpq-compatible `AuthPolicy` parsing/validation/enforcement, Unix-socket peer uid check, URI/env support): 135 unit + 117 integration tests; live Linux arm64 bundled psql **37/37 cases identical** to official PG18.7 psql on both official PG18.7 and W168 pgrust 0.4-beta servers; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`; gaps GSSAPI/SSPI/OAuth/pass-through SCRAM keys, x86_64/hosted |
 | W184 | Systemd cgroup-v2 OOM memory-pressure + core-capture live drill on 0.4-beta arm64 artifact: private cgroupns writable delegated memory controller; MemoryMax=384M/MemorySwapMax=0 (MemoryHigh<max rejected after observing kernel throttling + pgrust warning); default 90% cancel guard rejected 512MB query in 0.67s with no OOM; forced child-generation kernel OOM (oom/oom_kill 0->1, peak 402,644,992/402,653,184) recovered via postmaster reinit in 0.92s with committed rows and no uncommitted row; fixed unit OOMPolicy=continue (default stop caused 90s TimeoutStopSec outage); forced memory.oom.group=1 whole-unit OOM restarted via systemd in 5.8s/NRestarts 0->1 with bounded cgroup + WAL recovery; file core `core.8413` mode 0600 sparse 99,483,385,856/12,120 KiB ELF removed after metadata, secret sentinel absent, pg_checksums 0 bad, healthcheck healthy, baseline restored; kernel `systemd-coredump` pipe blocked by container namespace (`core_pattern handlers not supported in namespaces`; sysctls restored/proved); new `oom_coredump_drill.sh` + 55 offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w184-oom-coredump/`; remaining real host/VM/non-privileged systemd/AppArmor/SELinux, pipe systemd-coredump, x86_64/hosted CI, HA/fencing/extension isolation/power-loss/long soak |
 | W192 | Userspace-NBD volatile-cache power-cut drill (`powerloss_nbd_drill.sh` + `nbd_powerloss_server.py`): real kernel NBD + ext4 + pgrust (W168 arm64) with FLUSH/FUA-honouring volatile cache; drop/tear/reorder single-scenario PASS (214 acked commits survived reorder), committed survive/uncommitted absent/WALGEN==CURRENT/offline pg_checksums 0 bad/e2fsck clean; modelled cache only, not physical/VM power loss; no KVM/qemu/dm-flakey, crashed-NBD-pid-not-freed and pg_checksums zero-segment gaps recorded; offline `test_powerloss_nbd_drill.sh` wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/` |
 | W194 | `pg_checksums` all-zero future WAL segment discovery fix (W192 gap): trailing all-zero segments per timeline skipped/counted with diagnostic in FILE_REF/XACT/WALGEN scan and `--repair-walgen`; zero segment before initialized same-timeline segment = fatal `missing_records` gap; partially zero/nonzero bad-magic/wrong-length segments keep typed failures; W154 recycled stale-page resume unchanged; 72 CLI + 25 unit tests, fmt/clippy `-D warnings` clean; live Docker `postgres:18 --network none` native checksummed cluster normal `--wal-dir` PASS + synthetic trailing zero segment skipped rc=0; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w194-zero-wal/`; W192 NBD rerun with fixed binary/x86_64/hosted open |
@@ -1419,3 +1421,27 @@ Offline `test_powerloss_nbd_drill.sh` **18 PASS**. Still modelled volatile
 cache (`true_power_loss=false`, `production_supported=false`); VM-reset/
 dm-flakey/x86_64 open. Evidence
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`.
+
+## W198 bundled psql `require_auth`/`requirepeer` (2026-12-28)
+
+`crates/bin/psql/src/auth.rs` adds a libpq-compatible `AuthPolicy`:
+`require_auth` parsing/validation in connectOptions2 order (password, md5,
+gss, sspi, scram-sha-256, oauth, none; comma lists; all-negated `!method`;
+duplicate/mixed/invalid errors before dial; explicit empty accepted but arms
+an empty allowed set), enforced at each server AuthRequest / SASL mechanism
+selection / channel-binding check with libpq's exact error text and before
+credentials are sent. `main.rs` adds `requirepeer` on Unix-domain sockets
+only via `pgclient::check_requirepeer_fd` (reusing pgclient's existing
+SO_PEERCRED/getpeereid + getpwuid_r code; zero new `unsafe`, security
+ratchet unchanged; TCP ignores it like libpq).
+Options work via conninfo/URI/env. Tests: **135 unit + 117 integration**
+(`cargo test -p psql`). Live Linux arm64 fast-profile bundled psql
+(SHA-256 `a6715bd4...74e1`) in disposable `postgres:18 --network none`:
+**37/37 cases identical** (rc/stdout/stderr) to official PG18.7 `psql` on
+both official PG18.7 and W168 pgrust 0.4-beta servers, covering
+allow/deny policies for SCRAM/md5/trust, negated/list/none mixes, empty
+value, invalid tokens, duplicates, URI/env, Unix-socket requirepeer
+match/mismatch/missing/empty and TCP ignore. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`. Remaining:
+GSSAPI/SSPI/OAuth exchanges and SCRAM pass-through keys fail closed;
+x86_64/release artifact and hosted CI not run.

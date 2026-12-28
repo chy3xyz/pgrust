@@ -746,12 +746,7 @@ fn check_gssencmode(opts: &[(String, String)]) -> Result<(), String> {
 /// but does not implement are refused when explicitly requested rather than
 /// silently ignored, especially security-relevant ones.
 fn check_supported_options(opts: &[(String, String)]) -> Result<(), String> {
-    for key in [
-        "require_auth",
-        "requirepeer",
-        "scram_client_key",
-        "scram_server_key",
-    ] {
+    for key in ["scram_client_key", "scram_server_key"] {
         if opt(opts, key).is_some_and(|v| !v.is_empty()) {
             return Err(format!(
                 "connection option \"{key}\" is not supported by this psql port"
@@ -816,6 +811,7 @@ pub(crate) fn parse_int_param(value: &str, context: &str) -> Result<i32, String>
 
 /// connectOptions2's transport-security validation in libpq's order.
 pub(crate) fn check_transport_options(opts: &[(String, String)]) -> Result<ChannelBinding, String> {
+    crate::auth::AuthPolicy::parse(opt(opts, "require_auth"))?;
     let channel_binding = check_channel_binding(opts)?;
     check_sslmode(opts)?;
     check_sslnegotiation(opts)?;
@@ -951,12 +947,42 @@ mod tests {
             Ok(ChannelBinding::Require)
         );
         assert_eq!(
-            check_transport_options(&o("require_auth", "scram-sha-256")).unwrap_err(),
-            "connection option \"require_auth\" is not supported by this psql port"
+            check_transport_options(&o("require_auth", "scram-sha-256")),
+            Ok(ChannelBinding::Prefer)
         );
         assert_eq!(
-            check_transport_options(&o("requirepeer", "postgres")).unwrap_err(),
-            "connection option \"requirepeer\" is not supported by this psql port"
+            check_transport_options(&o("require_auth", "")),
+            Ok(ChannelBinding::Prefer)
+        );
+        assert_eq!(
+            check_transport_options(&o("require_auth", "bogus")).unwrap_err(),
+            "invalid require_auth value: \"bogus\""
+        );
+        assert_eq!(
+            check_transport_options(&o("require_auth", "password,!md5")).unwrap_err(),
+            "negative require_auth method \"!md5\" cannot be mixed with non-negative methods"
+        );
+        assert_eq!(
+            check_transport_options(&o("require_auth", "!password,md5")).unwrap_err(),
+            "require_auth method \"md5\" cannot be mixed with negative methods"
+        );
+        assert_eq!(
+            check_transport_options(&o("require_auth", "password,password")).unwrap_err(),
+            "require_auth method \"password\" is specified more than once"
+        );
+        // require_auth is validated before channel_binding (libpq order).
+        assert_eq!(
+            check_transport_options(&two("require_auth", "bogus", "channel_binding", "bogus"))
+                .unwrap_err(),
+            "invalid require_auth value: \"bogus\""
+        );
+        assert_eq!(
+            check_transport_options(&o("requirepeer", "postgres")),
+            Ok(ChannelBinding::Prefer)
+        );
+        assert_eq!(
+            check_transport_options(&o("requirepeer", "")),
+            Ok(ChannelBinding::Prefer)
         );
         assert_eq!(
             check_transport_options(&o("host", "a,b")),

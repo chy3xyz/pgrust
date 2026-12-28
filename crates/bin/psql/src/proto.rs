@@ -590,8 +590,7 @@ impl Conn {
         params: &[(&str, &str)],
         user: &str,
         password: Option<&str>,
-        channel_binding: crate::conninfo::ChannelBinding,
-        sslcertmode_require: bool,
+        policy: &crate::auth::AuthPolicy,
     ) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&PG_PROTOCOL_3_0.to_be_bytes());
@@ -606,7 +605,7 @@ impl Conn {
         pkt.extend_from_slice(&((body.len() as u32 + 4).to_be_bytes()));
         pkt.extend_from_slice(&body);
         self.send_all(&pkt)?;
-        crate::auth::handshake(self, user, password, channel_binding, sslcertmode_require)
+        crate::auth::handshake(self, user, password, policy)
     }
 
     // -------------------------------------------------------- simple query

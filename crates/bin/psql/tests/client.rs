@@ -119,6 +119,7 @@ fn handle_conn(
     cfg: &ServerConfig,
     auth_ok: &AtomicUsize,
     auth_fail: &AtomicUsize,
+    password_messages: &AtomicUsize,
 ) {
     let _ = stream.set_nodelay(true);
     let mut first = [0u8; 4];
@@ -145,7 +146,7 @@ fn handle_conn(
                 return;
             }
             let mut s2 = stream;
-            let _ = handle_after_startup(&mut s2, cfg, auth_ok, auth_fail, body);
+            let _ = handle_after_startup(&mut s2, cfg, auth_ok, auth_fail, password_messages, body);
         }
     } else {
         let mut body = vec![0u8; len.saturating_sub(4)];
@@ -157,7 +158,7 @@ fn handle_conn(
         // handle_proto reads a startup packet; emulate by writing it into a
         // local wrapper stream is awkward, so call a helper that starts after
         // startup.
-        let _ = handle_after_startup(&mut s2, cfg, auth_ok, auth_fail, body);
+        let _ = handle_after_startup(&mut s2, cfg, auth_ok, auth_fail, password_messages, body);
     }
 }
 
@@ -166,6 +167,7 @@ fn handle_after_startup<S: Read + Write>(
     cfg: &ServerConfig,
     auth_ok: &AtomicUsize,
     auth_fail: &AtomicUsize,
+    password_messages: &AtomicUsize,
     _startup: Vec<u8>,
 ) -> std::io::Result<()> {
     if let Some(want) = cfg.password {
@@ -174,6 +176,7 @@ fn handle_after_startup<S: Read + Write>(
         if t != b'p' {
             return Ok(());
         }
+        password_messages.fetch_add(1, Ordering::Relaxed);
         let got = pbody.strip_suffix(&[0]).unwrap_or(&pbody);
         if got == want.as_bytes() {
             auth_ok.fetch_add(1, Ordering::Relaxed);
@@ -241,6 +244,7 @@ fn handle_after_startup<S: Read + Write>(
 struct FakeServer {
     port: u16,
     auth_ok: Arc<AtomicUsize>,
+    password_messages: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -260,9 +264,11 @@ fn start_server(cfg: ServerConfig) -> std::io::Result<FakeServer> {
     listener.set_nonblocking(true)?;
     let auth_ok = Arc::new(AtomicUsize::new(0));
     let auth_fail = Arc::new(AtomicUsize::new(0));
+    let password_messages = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let ok2 = Arc::clone(&auth_ok);
     let fail2 = Arc::clone(&auth_fail);
+    let pw2 = Arc::clone(&password_messages);
     let stop2 = Arc::clone(&stop);
     let cfg = Arc::new(cfg);
     let handle = std::thread::spawn(move || {
@@ -274,7 +280,8 @@ fn start_server(cfg: ServerConfig) -> std::io::Result<FakeServer> {
                     let cfg = Arc::clone(&cfg);
                     let ok = Arc::clone(&ok2);
                     let fail = Arc::clone(&fail2);
-                    std::thread::spawn(move || handle_conn(stream, &cfg, &ok, &fail));
+                    let pw = Arc::clone(&pw2);
+                    std::thread::spawn(move || handle_conn(stream, &cfg, &ok, &fail, &pw));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -286,6 +293,7 @@ fn start_server(cfg: ServerConfig) -> std::io::Result<FakeServer> {
     Ok(FakeServer {
         port,
         auth_ok,
+        password_messages,
         stop,
         handle: Some(handle),
     })
@@ -1187,5 +1195,143 @@ fn multihost_timeout_keepalive_and_target_session_attrs() {
     drop(a);
     drop(b);
     drop(s);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn require_auth_policy_accepts_and_refuses_before_password() {
+    let work = work_dir("require-auth");
+    let home = work.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let srv = start_server(ServerConfig {
+        password: Some("reqpw"),
+        server_name: "A",
+        read_only: false,
+        in_recovery: false,
+    })
+    .unwrap();
+    let p = srv.port;
+
+    // Allowed policies connect and authenticate normally.
+    for extra in [
+        "require_auth=password",
+        "require_auth=password,md5",
+        "require_auth=!scram-sha-256",
+        "require_auth=none,password",
+    ] {
+        let r = query(
+            &conninfo(p, &format!("password=reqpw {extra}")),
+            &[],
+            &home,
+            "select 1",
+        );
+        assert_eq!(r.rc, 0, "{extra}: {}", r.err);
+        assert_eq!(r.out, "1\n", "{extra}: {}", r.out);
+    }
+    // PGREQUIREAUTH is honoured like other connection parameters.
+    let pw_ci = format!(
+        "host=127.0.0.1 port={p} user=alice dbname=postgres sslmode=disable password=reqpw"
+    );
+    let r = query(&pw_ci, &[("PGREQUIREAUTH", "password")], &home, "select 1");
+    assert_eq!(r.rc, 0, "PGREQUIREAUTH: {}", r.err);
+
+    // Disallowed policies fail with libpq's message and must not send the
+    // password to a server whose auth method is not allowed.
+    for extra in [
+        "require_auth=scram-sha-256",
+        "require_auth=md5",
+        "require_auth=!password",
+        "require_auth=none",
+        "require_auth=oauth",
+    ] {
+        let before_pw = srv.password_messages.load(Ordering::Relaxed);
+        let r = query(
+            &conninfo(p, &format!("password=reqpw {extra}")),
+            &[],
+            &home,
+            "select 1",
+        );
+        assert_eq!(r.rc, 2, "{extra}: {}", r.err);
+        assert!(
+            r.err.contains(&format!(
+                "authentication method requirement \"{}\" failed: server requested a cleartext password",
+                extra.trim_start_matches("require_auth=")
+            )),
+            "{extra}: {}",
+            r.err
+        );
+        assert_eq!(
+            srv.password_messages.load(Ordering::Relaxed),
+            before_pw,
+            "{extra} sent a password despite disallowed auth method"
+        );
+    }
+
+    // An explicit empty value arms the checks with an empty allowed set:
+    // only servers that issue no auth challenge (trust/none) are accepted.
+    let r = query(
+        &conninfo(p, "password=reqpw require_auth="),
+        &[],
+        &home,
+        "select 1",
+    );
+    assert_eq!(r.rc, 2, "empty require_auth: {}", r.err);
+    assert!(
+        r.err.contains(
+            "authentication method requirement \"\" failed: server requested a cleartext password"
+        ),
+        "{}",
+        r.err
+    );
+
+    // Invalid/duplicate require_auth values fail before dialing (libpq
+    // connectOptions2 validation), including via URI.
+    let before_pw = srv.password_messages.load(Ordering::Relaxed);
+    for (extra, want) in [
+        (
+            "require_auth=trust",
+            "invalid require_auth value: \"trust\"",
+        ),
+        (
+            "require_auth=password,password",
+            "require_auth method \"password\" is specified more than once",
+        ),
+        (
+            "require_auth=password,!md5",
+            "negative require_auth method \"!md5\" cannot be mixed with non-negative methods",
+        ),
+    ] {
+        let r = query(
+            &conninfo(p, &format!("password=reqpw {extra}")),
+            &[],
+            &home,
+            "select 1",
+        );
+        assert_eq!(r.rc, 2, "{extra}: {}", r.err);
+        assert!(r.err.contains(want), "{extra}: {}", r.err);
+    }
+    let uri = format!(
+        "postgresql://alice:reqpw@127.0.0.1:{p}/postgres?sslmode=disable&require_auth=trust"
+    );
+    let r = query(&uri, &[], &home, "select 1");
+    assert_eq!(r.rc, 2, "{uri}: {}", r.err);
+    assert!(
+        r.err.contains("invalid require_auth value: \"trust\""),
+        "{}",
+        r.err
+    );
+
+    // requirepeer is a Unix-socket-only check in libpq: on TCP it is ignored
+    // (live Unix-socket match/mismatch is covered by the container drill).
+    let r = query(
+        &conninfo(p, "password=reqpw requirepeer=definitely-not-a-local-user"),
+        &[],
+        &home,
+        "select 1",
+    );
+    assert_eq!(r.rc, 0, "requirepeer on TCP should be ignored: {}", r.err);
+    // The invalid policy and TCP requirepeer checks never reached the server.
+    assert_eq!(srv.password_messages.load(Ordering::Relaxed), before_pw + 1);
+    drop(srv);
     let _ = std::fs::remove_dir_all(&work);
 }

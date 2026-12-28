@@ -3136,8 +3136,9 @@ TLS client options.
   `validate_pty_in_container.sh`, `host_pty_validate.py`, `pty_driver.c`,
   `validate_w183_compat.sh`, `logs/`, `build/out/psql`,
   `build/out/pty_driver`); containers removed, no host `~/.cargo` mounted.
-- **Remaining gaps:** `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
-  pass-through SCRAM keys remain fail-closed unimplemented;
+- **Remaining gaps:** `require_auth`/`requirepeer` (closed by W198 below),
+  GSSAPI/SSPI/OAuth and pass-through SCRAM keys remain fail-closed
+  unimplemented;
   `load_balance_hosts=random` rejected; live two-server fixture is primary +
   read-only-session server (real streaming standby positive not live-started;
   standby positive in fake-server tests, standby rejection live);
@@ -3254,3 +3255,27 @@ TLS client options.
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`; details
   `docs/production/fault-injection-pgrust-results.md` (W199) and
   `fault-injection-lab.md` §9.
+
+### Item 6 follow-up W198 (2026-12-28)
+
+- **W198 bundled psql `require_auth`/`requirepeer`:** `crates/bin/psql/src/auth.rs`
+  adds `AuthPolicy` (libpq `connectOptions2` parsing/validation for
+  `require_auth`: password, md5, gss, sspi, scram-sha-256, oauth, none,
+  lists, negated `!method`, duplicate/mixed/invalid pre-dial errors; explicit
+  empty arms empty allowed set) and enforces per-AuthRequest/SASL-mechanism/
+  channel-binding checks with libpq messages, refusing before sending
+  credentials. `main.rs` adds Unix-socket-only `requirepeer`
+  via `pgclient::check_requirepeer_fd` (reusing pgclient's existing
+  SO_PEERCRED/getpeereid + getpwuid_r implementation; zero new `unsafe`,
+  security ratchet unchanged; TCP ignored as libpq does);
+  `conninfo.rs` accepts the options; URI/env (`PGREQUIREAUTH`/`PGREQUIREPEER`)
+  work. Tests: `cargo test -p psql` **135 unit + 117 integration** (8 new
+  auth unit tests, 1 new integration test), fmt clean, no new clippy errors
+  in added code. Live Linux arm64 bundled psql (SHA-256
+  `a6715bd46fb23928734d4f3dc770da11b624aa5f49850acc541af213796374e1`) in
+  disposable `postgres:18 --network none`: **37/37 cases identical**
+  (rc/stdout/stderr) to official PG18.7 psql on both official PG18.7 and
+  W168 pgrust 0.4-beta servers; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`. Remaining:
+  GSSAPI/SSPI/OAuth and SCRAM pass-through keys fail-closed; x86_64/release
+  and hosted CI not run.

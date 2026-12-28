@@ -3063,8 +3063,9 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   `validate_pty_in_container.sh`, `host_pty_validate.py`, `pty_driver.c`,
   `validate_w183_compat.sh`, `logs/`, `build/out/psql`,
   `build/out/pty_driver`); containers removed, no host `~/.cargo` mounted.
-- **Remaining gaps:** `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
-  pass-through SCRAM keys remain fail-closed unimplemented;
+- **Remaining gaps:** `require_auth`/`requirepeer` (closed by W198 below),
+  GSSAPI/SSPI/OAuth and pass-through SCRAM keys remain fail-closed
+  unimplemented;
   `load_balance_hosts=random` rejected; live two-server fixture is primary +
   read-only-session server (real streaming standby positive not live-started;
   standby positive in fake-server tests, standby rejection live);
@@ -3139,3 +3140,32 @@ retry publish/e2fsck clean/`pg_checksums --check --wal-dir` rc=0. Evidence
 modelled volatile cache (`true_power_loss=false`,
 `production_supported=false`); VM-reset/KVM/dm-flakey, x86_64, crashed-NBD
 pid kernel limitation remain open.
+
+- W198 update: bundled psql `require_auth` and `requirepeer` implemented
+  libpq-compatibly. `auth.rs` `AuthPolicy` parses/validates `require_auth`
+  (password, md5, gss, sspi, scram-sha-256, oauth, none; negated `!method`
+  forms; duplicate/mixed/invalid rejection in connectOptions2 order before
+  dial, explicit empty arms an empty allowed set) and enforces
+  `check_expected_areq`/SASL mechanism/channel-binding checks against the
+  actual server auth request, failing before sending credentials. `main.rs`
+  implements `requirepeer` on Unix sockets only via
+  `pgclient::check_requirepeer_fd` (reusing pgclient's existing
+  SO_PEERCRED/getpeereid + getpwuid_r implementation; zero new `unsafe`,
+  security-ratchet unchanged); TCP ignores it as libpq does. Options accepted via conninfo/URI/env
+  (`PGREQUIREAUTH`/`PGREQUIREPEER`). Tests: 8 new auth.rs unit tests + 1
+  new integration test (`require_auth_policy_accepts_and_refuses_before_password`:
+  matching policies connect, mismatches fail with libpq message and send no
+  password, invalid/duplicate/mixed values fail before dial, TCP
+  requirepeer ignored); `cargo test -p psql` **135 unit + 117 integration**
+  pass; fmt clean; no new clippy errors in added code (pre-existing psql
+  lints unchanged). Live Linux arm64 fast-profile bundled psql (SHA-256
+  `a6715bd4...74e1`, built in `w168-arm64-builder:rust1.96`) in disposable
+  `postgres:18 --network none`: **37/37 cases identical** (rc, stdout,
+  stderr) to official PG18 psql on **both** official PG18.7 and W168 pgrust
+  0.4-beta servers (`validate_require_auth.sh` logs live-pg18/live-pgrust):
+  SCRAM/md5/trust allow+deny, negated/list/none mixes, empty value, invalid
+  tokens, duplicates, URI/env params, Unix-socket `requirepeer` match/
+  mismatch/missing/empty, TCP ignored. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`. Remaining:
+  GSSAPI/SSPI/OAuth and pass-through SCRAM keys still fail-closed
+  unimplemented; x86_64/release artifact and hosted CI not run.
