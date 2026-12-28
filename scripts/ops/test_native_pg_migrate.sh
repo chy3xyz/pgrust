@@ -1013,6 +1013,7 @@ out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\npostgis|3.4\nplp
     --extension-dir "$EXTDIR" --extension-preflight --dry-run 2>&1 || true)
 case "$out" in *"refusing migration: source extension(s) are not available"*) ;; *) fail "w205-native-missing-ext" "missing fail-closed message: $out" ;; esac
 case "$out" in *"appdb:postgis=3.4"*"appdb:plpython3u=1.0"*) ;; *) fail "w205-native-missing-ext" "missing unsupported names: $out" ;; esac
+case "$out" in *"extensions_preflight_missing=2"*) ;; *) fail "w205-native-missing-ext" "missing extensions_preflight_missing counter: $out" ;; esac
 case "$out" in *"no C ABI/dlopen"*) ;; *) fail "w205-native-missing-ext" "missing boundary wording: $out" ;; esac
 pass "w205-native-missing-ext"
 assert_no_path "w205-native-missing-ext" "$NEWDATA" "$DUMPDIR"
@@ -1055,6 +1056,7 @@ out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npostgis|3.4\nplpython3u|1.0')"
     --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --extension-preflight --dry-run 2>&1 || true)
 case "$out" in *"refusing migration: source extension(s) are not available in the pgrust target"*) ;; *) fail "w205-logical-missing-ext" "missing fail-closed message: $out" ;; esac
 case "$out" in *"appdb:postgis=3.4"*"appdb:plpython3u=1.0"*) ;; *) fail "w205-logical-missing-ext" "missing unsupported names: $out" ;; esac
+case "$out" in *"extensions_preflight_missing=2"*) ;; *) fail "w205-logical-missing-ext" "missing extensions_preflight_missing counter: $out" ;; esac
 case "$out" in *"no C ABI/dlopen"*) ;; *) fail "w205-logical-missing-ext" "missing boundary wording: $out" ;; esac
 pass "w205-logical-missing-ext"
 assert_no_path "w205-logical-missing-ext" "$NEWDATA" "$DUMPDIR"

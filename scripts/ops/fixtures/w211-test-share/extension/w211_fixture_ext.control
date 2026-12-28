@@ -1,0 +1,9 @@
+# W211 TEST FIXTURE ONLY - synthetic SQL-only extension control.
+# Not a real upstream PostgreSQL/contrib/PostGIS extension. Used only by the
+# disposable W211 live drill to exercise extension preflight refusal when a
+# source database has an extension whose control is absent from the target
+# share (the stock postgres:18 image has no extension control missing from
+# the pgrust 0.4 artifact; see docs/production/extension-support-boundary.md).
+comment = 'W211 synthetic SQL-only fixture extension (not a real upstream extension)'
+default_version = '1.0'
+relocatable = true

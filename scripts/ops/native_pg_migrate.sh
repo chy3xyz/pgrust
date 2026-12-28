@@ -1825,7 +1825,7 @@ if [ "$CONVERT_COLUMNAR" -eq 1 ] && [ -n "$CONVERSION_PROBLEMS" ]; then
     die "cannot safely convert pgrcolumnar table(s) with --convert-columnar-to-heap:$CONVERSION_PROBLEMS (only plain columnar tables without storage parameters/partitioning are supported); no dump or target was created; export those tables manually"
 fi
 if [ -n "$UNSUPPORTED_EXT_LIST" ]; then
-    die "refusing migration: source extension(s) are not available in the native PostgreSQL 18 target (extension dir: ${TARGET_EXTENSION_DIR:-<not found>}):$UNSUPPORTED_EXT_LIST; extension preflight is fail-closed (no C ABI/dlopen; bundled target controls only); install matching target extension controls or export those objects manually; no dump or target was created"
+    die "refusing migration: source extension(s) are not available in the native PostgreSQL 18 target (extension dir: ${TARGET_EXTENSION_DIR:-<not found>}):$UNSUPPORTED_EXT_LIST; extensions_preflight_missing=$EXT_PREFLIGHT_MISSING; extension preflight is fail-closed (no C ABI/dlopen; bundled target controls only); install matching target extension controls or export those objects manually; no dump or target was created"
 fi
 if [ "$EXT_DEFAULT_MISMATCH_COUNT" -gt 0 ]; then
     warn "extension default_version mismatch (preflight):$EXT_DEFAULT_MISMATCH; restored extensions are created at the target default_version by pg_restore; pass --update-extensions to explicitly ALTER EXTENSION UPDATE any restored extension not at the target default (fail-closed)"

@@ -54,6 +54,7 @@ SUPERUSER=$DEFAULT_SUPERUSER
 DRY_RUN=0
 KEEP=0
 SIMULATE_VERIFY_FAILURE=0
+CONVERT_COLUMNAR=0
 
 DBS=()
 DB_COUNT=0
@@ -160,6 +161,15 @@ Target/options:
   --rollback-probe-sql SQL    Repeatable read-only SQL executed on the source
                               (first --db) after the simulated switch to prove
                               the source is still serviceable for rollback.
+  --convert-columnar-to-heap  Explicitly forward to native_pg_migrate.sh
+                              (--target-mode native only): restore source
+                              pgrcolumnar tables as ordinary native heap
+                              tables (plain columnar tables only; reloptions/
+                              partitioned columnar tables still fail closed).
+                              Without it pgrcolumnar tables fail closed before
+                              dump/target creation. Never valid for a pgrust
+                              target (logical_upgrade.sh keeps its own columnar
+                              verification and has no conversion flag).
   --simulate-verification-failure
                               TEST/DEMO ONLY: after a real migration, force a
                               verification failure before switch to exercise
@@ -362,6 +372,8 @@ while [ $# -gt 0 ]; do
             need_value "$1" "$#"; add_rollback_probe "$2"; shift 2 ;;
         --rollback-probe-sql=*)
             add_rollback_probe "${1#*=}"; shift ;;
+        --convert-columnar-to-heap)
+            CONVERT_COLUMNAR=1; shift ;;
         --simulate-verification-failure)
             SIMULATE_VERIFY_FAILURE=1; shift ;;
         --dry-run|--check)
@@ -427,6 +439,9 @@ if [ -n "$PORT" ]; then
     if [ "$NEW_PORT" = "$PORT" ]; then
         usage_error "--new-port ($NEW_PORT) must differ from source --port ($PORT)"
     fi
+fi
+if [ "$CONVERT_COLUMNAR" -eq 1 ] && [ "$TARGET_MODE" != "native" ]; then
+    usage_error "--convert-columnar-to-heap is only valid with --target-mode native"
 fi
 if [ "$(id -u)" -eq 0 ]; then
     die "do not run as root; run as the service user (e.g. postgres)"
@@ -559,6 +574,9 @@ if [ "$TARGET_MODE" = "pgrust" ]; then
 else
     MIG_SCRIPT="$NATIVE_SCRIPT"
     MIG_TARGET_ARGS=(--new-pg-bin "$TARGET_BIN")
+    if [ "$CONVERT_COLUMNAR" -eq 1 ]; then
+        MIG_ARGS[${#MIG_ARGS[@]}]=--convert-columnar-to-heap
+    fi
 fi
 
 run_migration() { # mode: dry-run|live logfile
@@ -742,6 +760,7 @@ write_report() { # status
   "scope": "small-scale local cutover drill; procedural evidence only; not production certification",
   "source_mode": "${SOURCE_MODE}",
   "target_mode": "${TARGET_MODE}",
+  "convert_columnar_to_heap": ${CONVERT_COLUMNAR},
   "databases": [$(json_db_array)],
   "checks": {
     "preflight_ok": ${PREFLIGHT_OK},

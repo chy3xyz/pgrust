@@ -3727,3 +3727,36 @@ TLS client options.
   planner parity, 71 unselected upstream tests (heavy/extension/partition/
   ICU/stats etc.), no CI wiring for extended lane, no x86_64 live run/hosted
   Actions.
+
+### Item 6 follow-up W211 (2026-12-28)
+
+- **Upgrade completeness closure:** `scripts/ops/cutover_drill.sh` now
+  forwards `--convert-columnar-to-heap` to `native_pg_migrate.sh` for native
+  targets (report field `convert_columnar_to_heap`); extension-preflight
+  refusals include `extensions_preflight_missing=<N>`; added clearly labelled
+  SQL-only fixture `scripts/ops/fixtures/w211-test-share/extension/
+  w211_fixture_ext.{control,--1.0.sql}` for missing-target-control drills.
+- **Live (arm64 Docker `postgres:18 --network none`, pgrust 0.4 artifact
+  `f1f6ea6`):** pgrust 0.4 -> native PG18.7 clean cutover drill PASS with a
+  heap+`pgrcolumnar` fixture and `--convert-columnar-to-heap` (5
+  tables/checksums, events converted to heap, sequence/extensions/roles,
+  simulated switch write visible on target, source unchanged/serviceable,
+  RTO 5s, RPO 0 frozen) plus columnar-without-convert, active-writer and
+  simulated-verification-failure negatives; `apply_replication_plan.sh`
+  against a pgrust 0.4 target with a native PG18.7 publisher (physical +
+  logical slots, subscription options/owner, initial 3-row sync + streamed 4th
+  row, idempotent skip 3, 4 negatives, no secret leak); extension preflight
+  live: all 46 stock postgres:18 controls are present in pgrust (no real
+  missing stock control; synthetic fixture used), `pgcrypto`/`hstore`/
+  `uuid-ossp` supported preflight ok=4 and live logical upgrade passed, and
+  missing fixture refused by `logical_upgrade.sh` / `cutover_drill.sh`
+  (dry-run and live) with `extensions_preflight_missing=1`.
+- Offline: `test_cutover_drill.sh` **23 passed** (was 20),
+  `test_native_pg_migrate.sh` **97 passed**, `test_apply_replication_plan.sh`
+  **102 passed**; docs/script-lint/security-ratchet clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w211-upgrade-completeness/`;
+  details `docs/production/upgrade-live-results.md` W211. Remaining: large
+  scale, TLS/SCRAM, DNS/service switching, production cutover certification,
+  x86_64 and hosted CI; synthetic fixture is not PostGIS/plpython install
+  evidence; pgrust-target apply uses a superuser owner fixture and does not
+  validate worker health/lag.
