@@ -45,6 +45,8 @@ unset PITR_ENCRYPTED_BACKUP_DIR PITR_ENCRYPTED_BACKUP_LABEL
 unset PITR_ENCRYPTED_PGRUST_BIN PITR_ENCRYPTED_PGRUST_SHAREDIR
 unset PITR_ENCRYPTED_WAL_ARCHIVE_DIR PITR_ENCRYPTED_WAL_MANIFEST_DIR
 unset PITR_ENCRYPTED_PASSPHRASE_FILE PITR_ENCRYPTED_OFFSITE_DIR
+unset PITR_ENCRYPTED_MAC_KEY_FILE PITR_ENCRYPTED_MAC_KMS_UNWRAP_COMMAND
+unset PITR_ENCRYPTED_MAC_KMS_ENVELOPE_FILE PITR_ENCRYPTED_MAC_KEY_ID
 unset PITR_ENCRYPTED_OFFSITE_IMMUTABLE PITR_ENCRYPTED_BASEBACKUP_CRYPT
 unset PITR_ENCRYPTED_WAL_ARCHIVE_CRYPT PITR_ENCRYPTED_MAX_AGE_SECONDS
 unset PITR_ENCRYPTED_MAX_RPO_SECONDS PITR_ENCRYPTED_MAX_RTO_SECONDS
@@ -1465,6 +1467,57 @@ json_check "w230-pitr-v3-kms-report" "$V3_KMS_OUT/report.json" \
     'd["status"]=="PASS" and d["encryption"]["mac_kms_hook"] is True and d["encryption"]["mac_key_id"]=="pitr-mac-1"'
 assert_file_contains "w230-pitr-v3-kms-hook-id" "$STUB_ARGV_LOG" "--mac-kms-unwrap-command"
 assert_file_contains "w230-pitr-v3-kms-hook-key-id" "$STUB_ARGV_LOG" "pitr-mac-1"
+
+# W241: PITR_ENCRYPTED_MAC_* env propagation for verify-only and full drill.
+clear_state
+V3_ENV_OUT="$TMPROOT/out/v3-env"
+mkdir -p "$V3_ENV_OUT"
+run_cadence_env PITR_ENCRYPTED_MAC_KEY_FILE="$PITR_MAC_KEY" PITR_ENCRYPTED_MAC_KEY_ID=pitr-mac-1 -- \
+    --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --verify-only \
+    --report-json "$V3_ENV_OUT/report.json" --history-file "$V3_ENV_OUT/history.jsonl"
+expect_ok "w241-pitr-v3-env-mac-verify-only"
+json_check "w241-pitr-v3-env-report" "$V3_ENV_OUT/report.json" \
+    'd["status"]=="PASS" and d["encryption"]["mac_alg"]=="hmac-sha256" and d["encryption"]["mac_key_source"]=="independent" and d["encryption"]["mac_key_id"]=="pitr-mac-1" and d["encryption"]["authenticated"] is True and d["encryption"]["mac_kms_hook"] is False and any(c["name"]=="mac-key-auth" and c["status"]=="PASS" for c in d["checks"])'
+history_check "w241-pitr-v3-env-history" "$V3_ENV_OUT/history.jsonl" \
+    'd["status"]=="PASS" and d["mac_key_source"]=="independent" and d["mac_key_id"]=="pitr-mac-1" and d["authenticated"] is True'
+assert_file_contains "w241-pitr-v3-env-base-verify-args" "$STUB_ARGV_LOG" \
+    "basebackup_crypt verify --backup-dir $V3_BACKUP --label $LABEL --passphrase-file $PASS_FILE --mac-key-file $PITR_MAC_KEY --mac-key-id pitr-mac-1"
+assert_file_contains "w241-pitr-v3-env-wal-verify-args" "$STUB_ARGV_LOG" \
+    "wal_archive_crypt verify --archive-dir $V3_WAL --passphrase-file $PASS_FILE --mac-key-file $PITR_MAC_KEY --mac-key-id pitr-mac-1"
+assert_mode "w241-pitr-v3-env-report-mode" "$V3_ENV_OUT/report.json" 600
+assert_mode "w241-pitr-v3-env-history-mode" "$V3_ENV_OUT/history.jsonl" 600
+assert_no_secret "w241-pitr-v3-env-no-secret" "$ALL_LOG" "$V3_ENV_OUT"
+
+# Full gated pgrust drill with env independent MAC through restore + fetch.
+clear_state
+V3_FULL_OUT="$TMPROOT/out/v3-env-full"
+mkdir -p "$V3_FULL_OUT"
+run_cadence_env PITR_ENCRYPTED_MAC_KEY_FILE="$PITR_MAC_KEY" PITR_ENCRYPTED_MAC_KEY_ID=pitr-mac-1 -- \
+    --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" \
+    --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" \
+    --target-time "2026-12-28 12:00:00+00" --expect-timeline 2 \
+    --table public.marker --expect-rows public.marker=2 \
+    --expect-checksum "public.marker=$MARKER_CHECKSUM" \
+    --report-json "$V3_FULL_OUT/report.json" --history-file "$V3_FULL_OUT/history.jsonl" \
+    --work-dir "$V3_FULL_OUT/work"
+expect_ok "w241-pitr-v3-env-mac-full-drill"
+json_check "w241-pitr-v3-env-full-report" "$V3_FULL_OUT/report.json" \
+    'd["status"]=="PASS" and d["experimental"] is True and d["production_supported"] is False and d["source_flavor"]=="pgrust" and d["encryption"]["mac_key_source"]=="independent" and d["encryption"]["mac_key_id"]=="pitr-mac-1" and d["encryption"]["authenticated"] is True and d["encryption"]["mac_kms_hook"] is False and d["drill"]["performed"] is True and d["drill"]["verified"] is True and d["pgrust"]["checksum_verified"] is True and any(c["name"]=="mac-key-auth" and c["status"]=="PASS" for c in d["checks"])'
+history_check "w241-pitr-v3-env-full-history" "$V3_FULL_OUT/history.jsonl" \
+    'd["status"]=="PASS" and d["experimental"] is True and d["production_supported"] is False and d["source_flavor"]=="pgrust" and d["target_flavor"]=="pgrust" and d["mac_key_source"]=="independent" and d["mac_key_id"]=="pitr-mac-1" and d["authenticated"] is True and d["drill_verified"] is True and d["pg_checksums_verified"] is True'
+assert_file_contains "w241-pitr-v3-env-full-restore-args" "$STUB_ARGV_LOG" "--mac-key-file $PITR_MAC_KEY --mac-key-id pitr-mac-1"
+assert_file_contains "w241-pitr-v3-env-full-fetch-script" "$V3_FULL_OUT/work/restore_wal.sh" \
+    "--mac-key-file '$PITR_MAC_KEY'"
+assert_file_contains "w241-pitr-v3-env-full-fetch-script-id" "$V3_FULL_OUT/work/restore_wal.sh" \
+    "--mac-key-id 'pitr-mac-1'"
+assert_file_contains "w241-pitr-v3-env-full-fetch-script-no-secret" "$V3_FULL_OUT/work/restore_wal.sh" \
+    "--passphrase-file '$PASS_FILE'"
+if grep -a -R -Fq -- "$PITR_MAC_SECRET" "$ALL_LOG" "$V3_FULL_OUT" 2>/dev/null; then
+    fail "w241-pitr-v3-env-full-no-secret" "PITR MAC key leaked in full-drill outputs"
+fi
+pass "w241-pitr-v3-env-full-no-secret"
 
 # Missing/wrong/mismatched key source/id and tampered manifest metadata fail.
 run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \

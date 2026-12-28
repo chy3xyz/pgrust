@@ -39,6 +39,7 @@ fi
 
 unset WAL_ARCHIVE_DIR WAL_ARCHIVE_MANIFEST_DIR WAL_ARCHIVE_PASSPHRASE_FILE
 unset WAL_ARCHIVE_OFFSITE_DIR OPENSSL_BIN
+unset WAL_ARCHIVE_MAC_KEY_FILE WAL_ARCHIVE_MAC_KEY_ID WAL_ARCHIVE_MAC_KMS_UNWRAP_COMMAND WAL_ARCHIVE_MAC_KMS_ENVELOPE_FILE
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-wal-archive-crypt-test.XXXXXX")
 cleanup_tmp() {
@@ -878,6 +879,21 @@ run_cmd bash "$WAL" fetch --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE"
 expect_fail_substr "w230-fetch-wrong-independent-key" "ciphertext MAC verification failed"
 assert_no_path "w230-fetch-wrong-no-target" "$TMPROOT/out-mac/wrong-$SEG1"
 
+# W241: independent MAC key authenticates ciphertext independently of the
+# passphrase; verify does not decrypt, while fetch fails closed at decryption.
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --passphrase-file "$WRONG_PASS" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_ok "w241-wal-verify-wrong-passphrase-independent-mac-no-decrypt"
+run_cmd bash "$WAL" fetch --archive-dir "$ARCH_M" --passphrase-file "$WRONG_PASS" \
+    --filename "$SEG1" --target "$TMPROOT/out-mac/wrong-pass-$SEG1" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_fail_substr "w241-wal-fetch-wrong-passphrase-independent-mac" "OpenSSL decryption failed"
+assert_no_path "w241-wal-fetch-wrong-passphrase-no-target" "$TMPROOT/out-mac/wrong-pass-$SEG1"
+run_cmd bash "$WAL" fetch --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --filename "$SEG1" --target "$TMPROOT/out-mac/missing-key-$SEG1"
+expect_fail_substr "w241-wal-fetch-missing-independent-key" "MAC key source mismatch"
+assert_no_path "w241-wal-fetch-missing-key-no-target" "$TMPROOT/out-mac/missing-key-$SEG1"
+
 cp -R "$ARCH_M" "$TMPROOT/arch-mac-tamper-id"
 sed 's/\twal-mac-1$/\tother-id/' "$ARCH_M/wal-archive-manifest.tsv" > "$TMPROOT/arch-mac-tamper-id/wal-archive-manifest.tsv"
 run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-mac-tamper-id" \
@@ -898,6 +914,19 @@ awk -F '\t' -v OFS='\t' -v sha="$ncsha" '!/^#/ && NF { $6=sha } { print }' \
 run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-mac-tamper-mac" \
     --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
 expect_fail_substr "w230-verify-tampered-ciphertext" "ciphertext MAC verification failed"
+
+# W241: tampered immutable v3 offsite manifest fails cross-check while 0444
+# object modes are preserved.
+cp -a "$OFF_M" "$TMPROOT/off-mac-tamper-imm"
+chmod u+w "$TMPROOT/off-mac-tamper-imm/immutable-manifest.tsv"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $11="derived"; $12="none" } { print }' \
+    "$TMPROOT/off-mac-tamper-imm/immutable-manifest.tsv" > "$TMPROOT/off-mac-tamper-imm/immutable-manifest.tsv.tmp"
+mv "$TMPROOT/off-mac-tamper-imm/immutable-manifest.tsv.tmp" "$TMPROOT/off-mac-tamper-imm/immutable-manifest.tsv"
+assert_eq "w241-wal-tamper-imm-object-mode" "$(file_mode "$TMPROOT/off-mac-tamper-imm/$SEG1.enc")" "444"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1 \
+    --offsite-dir "$TMPROOT/off-mac-tamper-imm" --offsite-immutable
+expect_fail_substr "w241-wal-tampered-immutable-v3-manifest" "does not match offsite manifest"
 
 # Key-file policy validation.
 run_cmd bash "$WAL" push --archive-dir "$TMPROOT/arch-mac-badperm" --passphrase-file "$PASS_FILE" \

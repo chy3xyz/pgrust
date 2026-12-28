@@ -43,6 +43,7 @@ unset PG_BIN PGHOST PGPORT PGUSER PGPASSWORD PGPASSFILE PGDATABASE
 unset BASEBACKUP_DIR BASEBACKUP_LABEL BASEBACKUP_PASSPHRASE_FILE
 unset BASEBACKUP_OFFSITE_DIR BASEBACKUP_OFFSITE_IMMUTABLE BASEBACKUP_OFFSITE_CHATTR
 unset BASEBACKUP_CHECKPOINT BASEBACKUP_WAL_METHOD OPENSSL_BIN
+unset BASEBACKUP_MAC_KEY_FILE BASEBACKUP_MAC_KEY_ID BASEBACKUP_MAC_KMS_UNWRAP_COMMAND BASEBACKUP_MAC_KMS_ENVELOPE_FILE
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-basebackup-crypt-test.XXXXXX")
 cleanup_tmp() {
@@ -1369,6 +1370,28 @@ run_cmd bash "$BB" restore --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
 expect_ok "w230-bb-restore-independent-mac"
 assert_file "w230-bb-restore-target" "$TMPROOT/bb-mac-restored/PG_VERSION"
 
+# W241: independent MAC key separates ciphertext authentication from the
+# passphrase; verify does not decrypt, so verify still authenticates ciphertext
+# with a wrong passphrase, while restore fails closed at decryption.
+run_cmd env BASEBACKUP_MAC_KEY_FILE="$MAC_KEY" BASEBACKUP_MAC_KEY_ID=bb-mac-1 \
+    bash "$BB" verify --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --passphrase-file "$PASS_FILE" --offsite-dir "$MAC_OFFSITE" --offsite-immutable
+expect_ok "w241-bb-verify-independent-mac-env"
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --passphrase-file "$WRONG_PASS" --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1 \
+    --offsite-dir "$MAC_OFFSITE" --offsite-immutable
+expect_ok "w241-bb-verify-wrong-pass-independent-mac-no-decrypt"
+run_cmd bash "$BB" restore --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --target "$TMPROOT/bb-mac-wrong-pass-restored" --passphrase-file "$WRONG_PASS" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_fail_substr "w241-bb-restore-wrong-passphrase-independent-mac" "OpenSSL decryption failed"
+assert_no_path "w241-bb-restore-wrong-passphrase-no-target" "$TMPROOT/bb-mac-wrong-pass-restored"
+assert_no_workdirs "w241-bb-restore-wrong-passphrase-no-workdirs"
+run_cmd bash "$BB" restore --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --target "$TMPROOT/bb-mac-missing-key-restored" --passphrase-file "$PASS_FILE"
+expect_fail_substr "w241-bb-restore-missing-independent-key" "MAC key source mismatch"
+assert_no_path "w241-bb-restore-missing-key-no-target" "$TMPROOT/bb-mac-missing-key-restored"
+
 run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --passphrase-file "$PASS_FILE"
 expect_fail_substr "w230-bb-verify-missing-int-key" "MAC key source mismatch"
 run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --passphrase-file "$PASS_FILE" \
@@ -1407,6 +1430,19 @@ awk -F '\t' -v OFS='\t' -v sha="$nsha" -v bytes="$nbytes" '!/^#/ && NF { $7=sha;
 run_cmd bash "$BB" verify --backup-dir "$TMPROOT/bb-mac-tamper-cipher" --passphrase-file "$PASS_FILE" \
     --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
 expect_fail_substr "w230-bb-tampered-ciphertext" "ciphertext MAC verification failed"
+
+# W241: tampered immutable v3 manifest fails cross-check while preserving 0444.
+cp -a "$MAC_OFFSITE" "$TMPROOT/bb-mac-tamper-imm"
+chmod u+w "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/immutable-manifest.tsv"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $11="derived"; $12="none" } { print }' \
+    "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/immutable-manifest.tsv" > "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/immutable-manifest.tsv.tmp"
+mv "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/immutable-manifest.tsv.tmp" \
+    "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/immutable-manifest.tsv"
+assert_eq "w241-bb-tamper-imm-object-mode" "$(file_mode "$TMPROOT/bb-mac-tamper-imm/$MAC_LABEL/basebackup.tar.enc")" "444"
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1 \
+    --offsite-dir "$TMPROOT/bb-mac-tamper-imm" --offsite-immutable
+expect_fail_substr "w241-bb-tampered-immutable-v3-manifest" "does not match offsite manifest"
 
 # Key-file policy validation.
 run_cmd bash "$BB" backup --backup-dir "$TMPROOT/bb-mac-badperm" --label p --pg-bin "$PG_BIN" \

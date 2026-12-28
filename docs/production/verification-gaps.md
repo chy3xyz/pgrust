@@ -4515,3 +4515,59 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   allocator-internal retained stat; mimalloc committed-slice fallback excludes
   `allocarena::own` and `PGRUST_ALLOC_ARENAS=0` OS arenas and reports
   unavailable); no live Prometheus/Grafana/exporter scrape in W237.
+
+## W241 update (2026-12-28): independent MAC/KMS hook with pgrust 0.4 TLS/SCRAM source and gated PITR
+
+- **Closed (live loopback + offline regression tests; no script bug exposed):**
+  integration validation of W230 independent MAC key/KMS hook + W226 auth +
+  W228/W232 TLS/SCRAM + W227 gated pgrust PITR in a disposable arm64
+  `postgres:18 --network none --user postgres` container (official PG18.7,
+  OpenSSL 3.5.10, W199 pgrust 0.4-beta artifact). pgrust 0.4 TLS/SCRAM source
+  (`ssl=on`, `hostssl replication`/`hostssl all` `scram-sha-256`, `hostnossl
+  reject`, SCRAM roles, by-reference columnar settings) with random 64-byte raw
+  independent MAC key file (0600, `--mac-key-id w241-independent-mac-1`) and
+  KMS MAC-unwrap hook (envelope stdin, `MAC_KEY_ID` env, key bytes only on
+  stdout/private temp) produced encrypted basebackup 32,778,272 B (local 0600/
+  offsite immutable 0444, `pgrust-basebackup-manifest-v3` 15 fields + immutable
+  v3 12 fields) and 27 encrypted WAL entries at quiescence / 30 final (6
+  segments + 2 `.backup` + 22 `.pgrc` 95,450 B after the KMS basebackup leg,
+  WAL v3 14 fields + immutable v3 12 fields); local/offsite/
+  immutable verify, restore, fetch and offsite fallback PASS via CLI and
+  `BASEBACKUP_MAC_*`/`PITR_ENCRYPTED_MAC_*` env; KMS hook basebackup backup/
+  verify/restore and cadence verify-only (`mac_kms_hook=true`) PASS. Gated
+  `pitr_encrypted_cadence.sh --mode pgrust --experimental-pgrust-pitr` no-gate
+  rc3 + verify-only PASS + T1/T2 PASS with source TLS env inherited (markers
+  2/3, items=20, events 4000/5000 checksums match, timeline 2, pgrust target +
+  stopped `pg_checksums --check`, RTO 3s/recovery 2s T1 + 4s/3s T2;
+  reports/history 0600
+  `encryption.mac_key_source=independent`/`mac_key_id`/`authenticated=true`/
+  `mac_alg=hmac-sha256`/`pgrc_archive_parts=22`, `experimental=true`/
+  `production_supported=false`, history MAC fields). 58 fail-closed negatives:
+  missing/wrong/short/0644/loose MAC key, tampered `mac_key_source`/
+  `mac_key_id`/metadata/ciphertext/v3 header/v3 immutable manifest, wrong
+  CA/password/`sslmode=disable` backup no publish, wrong passphrase
+  restore/fetch/full cadence drill, KMS hook exit-1/short output, cadence
+  wrong/missing key and tamper, no target/partial publish, no workdir left;
+  secret sweep clean (MAC key/passphrase never argv/logs/reports; public server
+  log password-redacted). Offline regression tests added:
+  `test_basebackup_crypt.sh` **317** (was 308), `test_wal_archive_crypt.sh`
+  **182** (was 175), `test_pitr_encrypted_cadence.sh` **341** (was 325) covering
+  independent-MAC env propagation, verify-only no-decrypt observation, restore/
+  fetch wrong passphrase fail-closed target absent, tampered v3 immutable
+  manifest cross-check preserving 0444, and cadence env verify-only/full-drill
+  restore/fetch MAC arg propagation; bash -n/shellcheck/doc-paths/script-lint/
+  security-ratchet PASS. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w241-independent-mac-tls-pgrust/`;
+  docs `runbooks/backup-restore-pitr.md`, `production/pitr-pgrust-live-results.md`,
+  `production/{GOALS,README,verification-gaps}.md`, root `README.md`.
+- **Still open / honest limits:** small-scale arm64 single-container loopback
+  experimental gated pgrust (`production_supported=false`; pgrust beta; native
+  PG18 remains the production PITR path); passphrase-only AES-256-CBC/PBKDF2 +
+  W230 independent MAC/KMS operator hook (no AEAD/GCM, no built-in external
+  KMS/HSM/cloud client, no cloud WORM, no automatic rotation); temporary
+  restore target private Unix-socket trust auth; independent-MAC verify/
+  verify-only authenticates ciphertext with independent key and does not
+  decrypt, so wrong passphrase is not detected by verify-only and fails closed
+  at restore/fetch/full drill; no multi-host/DNS/x86_64/hosted CI/scale
+  RTO-RPO SLA; no promoted-target `--wal-dir` checksum binding; timer not
+  fired.
