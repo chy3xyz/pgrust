@@ -1,6 +1,6 @@
 # SQL regression divergence policy (W53)
 
-Status: W53 deliverable (2026-12-22), updated by W208 (2026-12-28).
+Status: W53 deliverable (2026-12-22), updated by W208 and W212 (2026-12-28).
 This is the policy of record for the 13 remaining upstream PostgreSQL 18.6 SQL
 regression failures on the Linux `fast-profile` + `main_main/full` build. It
 formalizes the W41 triage and the W49 Linux result without changing any test
@@ -323,6 +323,23 @@ under the moving `postgres:18` tag remain to be validated on the first run.
 The full 510 schedule also does not cover the 16 runnable `pgrc-*` add-on specs
 (only 2 are named in `regress/isolation-overlay/schedule.extra`); those remain
 explicit `--tests` runs per W50.
+
+### W212 extended non-gating coverage lane (112 policy baseline unchanged)
+
+`scripts/regress/run-extended-sql-regression.sh` adds a deterministic
+**non-gating** extended coverage lane for 35 additional upstream 18.6 SQL
+tests outside the 112-test baseline (5 batches + baseline prerequisite
+`create_index`; `--plan`/`--check`/`--dry-run`/live; reuse of
+`run-sql-regression.sh` in a disposable digest-pinned `postgres:18`). It does
+not alter this policy, the 112-test allowlist, `sql_divergence_register.json`,
+expected outputs, or test SQL; extended failures are reported honestly and are
+not added to any allowlist. Live arm64 result: extended 29 PASS / 6 FAIL (plus
+known baseline `create_index` prerequisite tie-order failure); six extended
+failures are result-neutral plan-shape/parallel carve (`generated_virtual`,
+`limit`, `incremental_sort`, `groupingsets`) or unspecified-order fixtures
+(`sqljson` window aggregate, `tsrf` `DISTINCT ON` without `ORDER BY`) — see
+[`sql-regression-extended-results.md`](sql-regression-extended-results.md).
+The 112-test baseline remains **99 PASS / 13 FAIL / 0 unexpected** (W175/W208).
 
 ## Non-goals and open items
 

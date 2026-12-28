@@ -3467,3 +3467,36 @@ commit SHAs (with tag comments); `check_action_pins.sh --strict --check` is
 enforced in `verify-all.sh --lane script-lint` and `supply-chain.yml` comment
 references the check. Dependabot config added previously updates pins weekly.
 Hosted Actions dispatch remains blocked (HTTP 422, owner action).
+
+## W212 update (2026-12-28): extended SQL regression coverage lane (non-gating)
+
+- Added `scripts/regress/run-extended-sql-regression.sh` with `--help`,
+  `--plan`, `--check`, `--dry-run` and live disposable-Docker mode using
+  existing `scripts/regress/run-sql-regression.sh`; curated 35 additional
+  upstream 18.6 tests in 5 batches plus baseline prerequisite `create_index`
+  (all extended tests disjoint from the 112-test policy baseline; no C
+  `regress.so` or `test_setup`; bounds 15-40). Raw `sql/<batch>/` results/diffs/
+  logs preserved; JSON/Markdown reports include per-test pass/fail/skip and
+  SHA-256 hashes; harness errors/timeouts/missing TAP/report fail closed.
+  Offline test `scripts/regress/test_extended_sql_regression.sh` **88 passed,
+  0 failed** (fake Docker stub, selection/bounds/overlap/unknown-test
+  negatives, report pass/fail/skip and fail-closed cases; no Docker daemon).
+- Live validation in disposable `postgres:18` (digest
+  `5bf055c7...fae579`, Debian 13 aarch64, `postgresql-server-dev-18=18.7-1.pgdg13+5`,
+  pinned `libpq5`/`libpq-dev=18.7-1.pgdg13+5`) against W199/W168 arm64
+  `main_main/full` artifact (`postgres` `f360a123...`): harness OK, extended
+  **29 PASS / 6 FAIL / 0 SKIP** + prerequisite 0/1 (`create_index` known
+  tie-order) = **29 PASS / 7 FAIL / 0 SKIP**. Failures: plan-shape
+  (`generated_virtual`, `limit`, `incremental_sort`, `groupingsets`) and
+  unspecified-order fixtures (`sqljson` window aggregate, `tsrf` `DISTINCT ON`
+  without `ORDER BY`); no new value bug/error/timeout/C-extension failure. No
+  fixes, no expected/SQL edits, no allowlist/register changes. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w212-sql-extended/`; doc
+  `docs/production/sql-regression-extended-results.md`.
+- Remaining gaps: extended lane is non-gating and not wired into
+  `verify-all.sh`/workflows; 71 of 233 upstream SQL tests remain unselected
+  (heavy load/copy/insert/plpgsql/window/with/alter_table/privileges/foreign
+  key, extensions/tablespace/largeobject/event_trigger/publication/
+  subscription, ICU/Windows collation, partition/stats/planner suites);
+  planner-parity follow-ups remain; local arm64 Docker only (no x86_64 live
+  run, no hosted Actions).
