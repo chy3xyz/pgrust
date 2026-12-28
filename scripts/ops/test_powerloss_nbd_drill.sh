@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2329
-# test_powerloss_nbd_drill.sh - offline self-test for the W192 NBD
+# test_powerloss_nbd_drill.sh - offline self-test for the W192/W199 NBD
 # volatile-cache power-loss drill (scripts/ops/powerloss_nbd_drill.sh +
 # scripts/ops/nbd_powerloss_server.py). No root, kernel NBD device, Docker,
 # or real pgrust artifact is required:
 #   - drill usage refusals (exit 2): unknown option, --port 5432, --port
 #     below 1024, --timeout 0, --only with an unknown scenario
-#   - drill --check with a stub artifact passes and creates no files
+#   - drill --check with a stub artifact passes and creates no files; a
+#     pg_checksums stub without --wal-dir is refused; --check reports the
+#     W194 fixed-binary zero-WAL-segment requirement
+#   - static regression guards: W192 delete-the-zero-segment workaround is
+#     gone, and retained-zero-segment skip diagnostic/count plus corrupt-WAL
+#     negative-control assertions are present
 #   - drill live mode refuses on a non-root/non-Linux host before creating
 #     any run/evidence/output files (exit 1)
 #   - NBD server Store semantics in-process: write-then-read overlay,
@@ -95,6 +100,50 @@ if [ "$before" = "$after" ] && [ ! -e "$tmp/evidence" ] && [ ! -e "$tmp/report.j
     ok "--check created no evidence/report files"
 else
     bad "--check created files: $(diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true)"
+fi
+
+art_nowal="$tmp/art-nowal"
+mkdir -p "$art_nowal/share"
+for b in postgres initdb psql; do
+    cp "$art/$b" "$art_nowal/$b"
+done
+cat > "$art_nowal/pg_checksums" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    --help) echo "usage: pg_checksums --check -D DIR" ;;
+    *) echo "pg_checksums (PostgreSQL) 18.6 (pgrust)" ;;
+esac
+EOF
+chmod +x "$art_nowal/pg_checksums"
+expect_rc 1 "pg_checksums without --wal-dir refused" \
+    bash "$drill" --check --artifact-dir "$art_nowal" --work-dir "$tmp" \
+    --only powercut-drop-uncommitted
+
+check_out=$(bash "$drill" --check --artifact-dir "$art" --work-dir "$tmp" \
+    --only powercut-drop-uncommitted 2>&1)
+check_rc=$?
+if [ "$check_rc" -eq 0 ] && grep -q 'W194 fixed binary' <<< "$check_out"; then
+    ok "--check reports W194 fixed-binary zero-WAL requirement"
+else
+    bad "--check did not report W194 fixed-binary requirement (rc=$check_rc): $check_out"
+fi
+
+if ! grep -q 'removed_future_zero_segments\|os\.remove' "$drill"; then
+    ok "drill contains no delete-the-zero-WAL-segment workaround"
+else
+    bad "drill still contains zero-future-WAL deletion workaround"
+fi
+
+missing_markers=""
+for marker in 'Columnar WAL zero segments skipped' 'skipped all-zero WAL segment' 'all_zero_trailing_future' 'invalid WAL page magic' 'checksums-corrupt-wal'; do
+    if ! grep -qF "$marker" "$drill"; then
+        missing_markers="$missing_markers $marker"
+    fi
+done
+if [ -z "$missing_markers" ]; then
+    ok "drill asserts retained zero-segment skips/count and corrupt-WAL negative"
+else
+    bad "drill missing fixed-pg_checksums markers:$missing_markers"
 fi
 
 if [ "$(id -u)" -ne 0 ] && [ "$(uname -s)" != "Linux" ]; then

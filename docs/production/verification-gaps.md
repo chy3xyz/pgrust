@@ -3122,3 +3122,20 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   x86_64/hosted CI and scheduled pgrust-mode timer firing; pgrust self-PITR
   remains gated experimental (`production_supported=false`), not production
   PITR evidence.
+
+## W199 update (2026-12-28): NBD power-cut rerun with W194-fixed pg_checksums
+
+`scripts/ops/powerloss_nbd_drill.sh` no longer deletes all-zero future WAL
+segments: with the W194-fixed `pg_checksums` (rebuilt from current main,
+SHA-256 `bd1ca3fd...ba6a5b2`) it asserts retained zero-segment skip
+diagnostics/count (`Columnar WAL zero segments skipped: 1`) and a
+corrupt-WAL copy negative (`invalid WAL page magic`). Offline
+`test_powerloss_nbd_drill.sh` 18 pass. Live on the W168 arm64 artifact in
+disposable `w199-nbd-lab:local` containers (`--only`): drop 524288 B,
+tear pending 2086912 B / 3072 B torn, reorder 532480 B with 141 acked
+commits survived; all committed survive/uncommitted absent/WALGEN==CURRENT/
+retry publish/e2fsck clean/`pg_checksums --check --wal-dir` rc=0. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`. Still
+modelled volatile cache (`true_power_loss=false`,
+`production_supported=false`); VM-reset/KVM/dm-flakey, x86_64, crashed-NBD
+pid kernel limitation remain open.

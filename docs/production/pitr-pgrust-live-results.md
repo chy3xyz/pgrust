@@ -2770,9 +2770,11 @@ last initialized segment (`invalid record length ... got 0`, rc=1); the
 offline binding scanner's clean-tail treatment is the declared pgrust
 semantics from W154, now extended to whole trailing zero segments.
 
-Remaining: W192-style NBD power-loss rerun with the fixed binary (the
-artifact drill used a delete-the-segment workaround) is not re-run here;
-x86_64/hosted CI and scale remain open as elsewhere in this document.
+Remaining: W192-style NBD power-loss rerun with the fixed binary was
+completed in W199 (retained zero segment skipped/counted, corrupt-WAL
+negative rejected; no delete-the-segment workaround; `test_powerloss_nbd_drill.sh`
+18 PASS); x86_64/hosted CI and scale remain open as elsewhere in this
+document.
 
 ## W196 by-reference `.pgrc` live self-PITR cadence (2026-12-24)
 

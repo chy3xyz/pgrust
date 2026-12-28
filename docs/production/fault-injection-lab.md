@@ -928,3 +928,23 @@ container; `--only`):**
    such a run fails rather than passing vacuously.
 4. No KVM/qemu/dm-flakey on this host: VM-reset power-loss, hardware
    torn-sector, and x86_64 lanes remain open (§6/§8 unchanged).
+
+**W199 rerun (2026-12-28) with W194-fixed `pg_checksums`:** rebuilt
+`pg_checksums` from current main in `w168-arm64-builder:rust1.96`
+(SHA-256 `bd1ca3fdc7ef3d7e3641203c51e33f6612810eb95ef2d630b36c2cdcdba6a5b2`),
+recreated the disposable lab image (`w199-nbd-lab:local`, python3 +
+nbd-client); all three single-scenario greedy runs passed on the same W168
+arm64 artifact (tarball SHA-256 `97b6218d...825ae`):
+drop (pending/dropped 524288 B, flush 1495), tear (pending 2086912 B,
+3072 B torn, 2083840 B persisted reversed), reorder (pending 532480 B
+reversed across 1 pending write; all 141 acknowledged commits survived,
+sum 10011). The W192 delete-the-zero-segment workaround is **removed**:
+`pg_wal` is left untouched (`sha256` of `...0002` all-zero segment still
+`080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e`),
+every run's read-only `pg_checksums --check --wal-dir` passed rc=0 with
+`Columnar WAL zero segments skipped: 1` and one `skipped all-zero WAL
+segment` diagnostic, plus a corrupt-WAL copy negative control rejected
+`invalid WAL page magic 0xD1AA`. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`.
+Still experimental modelled-cache evidence (`true_power_loss=false`,
+`production_supported=false`); VM-reset/dm-flakey/x86_64 remain open.

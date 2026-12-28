@@ -35,10 +35,15 @@
 # NBD volatile-cache model (server acks writes into memory, honors FLUSH/FUA,
 # drops/reorders/tears only pending unflushed writes on a simulated power
 # cut), with real ext4 crash recovery and pgrust restart on a new NBD device.
-# Before the offline check only, all-zero WAL segments strictly after the
-# last non-zero segment are recorded in evidence and removed (they carry no
-# records; pg_checksums segment-size discovery rejects zero files with
-# "invalid WAL page magic 0x0000" — recorded as a pg_checksums gap).
+# Offline checksum boundary: PGDATA/pg_wal is left untouched. Every WAL
+# segment is inventoried in evidence (name/size/sha256 + zero classification);
+# trailing all-zero future segments are retained in place and the fixed
+# pg_checksums (W194 semantics: trailing all-zero segments skipped, diagnosed
+# and counted as "Columnar WAL zero segments skipped") must pass directly on
+# PGDATA+pg_wal with rc=0. The W192 delete-the-zero-segment workaround was
+# removed in W199; old binaries that reject all-zero segments are unsupported.
+# A read-only negative control corrupts a copy of one initialized segment and
+# requires pg_checksums to reject it with "invalid WAL page magic".
 # It is NOT a physical disk, host filesystem power cut, VM reset/reboot, or
 # dm-flakey/hardware power-loss test; the host backing file is fsync'd when
 # the crash image is materialized. The pgrust process group is SIGKILLed and
@@ -48,8 +53,10 @@
 # Options:
 #   --artifact-dir DIR       pgrust artifact dir (postgres, initdb, psql,
 #                            share/) (or ARTIFACT_DIR/ART; default /art).
-#   --pg-checksums PATH      pgrust pg_checksums with --wal-dir support
-#                            (or PG_CHECKSUMS; default ARTIFACT_DIR/pg_checksums).
+#   --pg-checksums PATH      fixed pgrust pg_checksums with --wal-dir and W194
+#                            trailing all-zero WAL segment support (old
+#                            binaries unsupported; or PG_CHECKSUMS; default
+#                            ARTIFACT_DIR/pg_checksums).
 #   --work-dir DIR           Existing writable parent for disposable run dir
 #                            (or NBD_POWERLOSS_WORK_DIR; default TMPDIR or /tmp).
 #   --evidence-dir DIR       Keep logs/stats/summaries here (created at live
@@ -93,6 +100,7 @@ PGRUST_INITDB=""
 PGRUST_PSQL=""
 PGRUST_VERSION=""
 PG_CHECKSUMS_VERSION=""
+PG_CHECKSUMS_SHA256=""
 PG_TZDIR=""
 
 RUN_DIR=""
@@ -121,6 +129,7 @@ CUR_NAME=""
 CLIENT_PIDS=""
 LAST_JSON=""
 PASS_STAGES=0
+CHECKSUMS_ZERO_WAL_SKIPPED=0
 
 usage_error() {
     printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
@@ -168,11 +177,13 @@ Scenarios (experimental; not physical/VM power-loss evidence):
 Every crash scenario copies the crashed backing image to a second NBD device,
 mounts ext4 (journal recovery), restarts pgrust, checks committed rows survive,
 uncommitted rows are absent, WALGEN/CURRENT agree, retry publish works, offline
-`pg_checksums --check --wal-dir` passes read-only, and e2fsck -fn is clean.
+`pg_checksums --check --wal-dir` passes read-only directly on retained
+PGDATA+pg_wal (trailing all-zero future segments skipped/counted, no removal),
+a corrupt-WAL copy negative control fails closed, and e2fsck -fn is clean.
 
 Options:
   --artifact-dir DIR     pgrust artifact dir (or ARTIFACT_DIR/ART; default /art)
-  --pg-checksums PATH    pgrust pg_checksums with --wal-dir
+  --pg-checksums PATH    fixed pgrust pg_checksums with --wal-dir (W194+)
   --work-dir DIR         Existing writable parent dir for disposable run dir
   --evidence-dir DIR     Keep logs/stats/summaries here
   --json-report PATH     Write PASS JSON summary here (not created by --check)
@@ -355,6 +366,7 @@ if [ "$PGRUST_MAJOR" != "$REQUIRED_PG_MAJOR" ]; then
 fi
 
 check_executable "pg_checksums" "$PG_CHECKSUMS"
+PG_CHECKSUMS_SHA256=$(sha256sum "$PG_CHECKSUMS" | awk '{print $1}')
 if ! PG_CHECKSUMS_VERSION=$("$PG_CHECKSUMS" --version 2>/dev/null); then
     die "cannot run '$PG_CHECKSUMS --version'"
 fi
@@ -374,7 +386,8 @@ fi
 if [ "$CHECK_ONLY" -eq 1 ]; then
     info "check OK"
     info "artifact_dir=$ARTIFACT_DIR pgrust=$PGRUST_VERSION"
-    info "pg_checksums=$PG_CHECKSUMS ($PG_CHECKSUMS_VERSION)"
+    info "pg_checksums=$PG_CHECKSUMS ($PG_CHECKSUMS_VERSION sha256=$PG_CHECKSUMS_SHA256)"
+    info "pg_checksums_wal_requirement=W194 fixed binary: trailing all-zero future WAL segments retained and skipped/counted; W192 deletion workaround removed"
     info "port=$PORT timeout=$TIMEOUT work_dir=$WORK_DIR evidence_dir=${EVIDENCE_DIR:-<none>} json_report=${JSON_REPORT:-<none>}"
     info "scenarios: probe-prereqs powercut-drop-uncommitted powercut-torn-reorder-uncommitted powercut-acked-commits-reorder"
     info "live_requires=root in privileged Linux container with /dev/nbd0 /dev/nbd1, nbd-client, python3, e2fsprogs, util-linux, postgres user; kernel nbd client with FLUSH/FUA; userspace NBD volatile-cache power cut is modeled, not physical/VM power loss"
@@ -837,21 +850,22 @@ copy_recovered_logs() {
 
 check_offline_checksums() {
     local label=$1 data="$DATA_B" out="$EVID/$CUR_NAME-checksums.out"
-    local err="$EVID/$CUR_NAME-checksums.err" before after rc=0
-    # pg_checksums derives the WAL segment size from every file in
-    # --wal-dir and rejects an all-zero (preallocated future) segment
-    # ("invalid WAL page magic 0x0000"). A zero segment strictly after
-    # the last non-zero segment carries no WAL records. Record such
-    # segments (name/size/sha256) in evidence, remove only those, and
-    # fsync the directory; never remove a zero segment at or before a
-    # non-zero segment, and never touch non-zero segments. The offline
-    # check below is otherwise unchanged (read-only hash comparison).
-    python3 - "$data/pg_wal" "$EVID/$CUR_NAME-zero-future-wal-segments.txt" <<'PY'
+    local err="$EVID/$CUR_NAME-checksums.err"
+    local seg_record="$EVID/$CUR_NAME-wal-segments.txt"
+    local neg_out="$EVID/$CUR_NAME-checksums-corrupt-wal.out"
+    local neg_err="$EVID/$CUR_NAME-checksums-corrupt-wal.err"
+    local before after rc=0 expected_zero corrupt_seg corrupt_dir neg_rc=0
+    # Inventory every WAL segment (name/size/sha256/classification) in
+    # evidence WITHOUT modifying pg_wal. Trailing all-zero future segments
+    # are retained in place; the fixed pg_checksums (W194) must skip them
+    # with a diagnostic and "Columnar WAL zero segments skipped: N" count.
+    # The W192 delete-the-zero-segment workaround is intentionally gone.
+    expected_zero=$(python3 - "$data/pg_wal" "$seg_record" <<'PY'
 import hashlib, os, sys
 waldir, record = sys.argv[1], sys.argv[2]
 def key(name):
     try:
-        return (int(name[0:8],16), int(name[8:16],16), int(name[16:24],16))
+        return (int(name[0:8], 16), int(name[8:16], 16), int(name[16:24], 16))
     except Exception:
         return None
 segs = []
@@ -865,35 +879,42 @@ for name in sorted(os.listdir(waldir)):
     allzero = True
     with open(path, "rb") as fh:
         while True:
-            chunk = fh.read(1024*1024)
+            chunk = fh.read(1024 * 1024)
             if not chunk:
                 break
             h.update(chunk)
             if allzero and chunk.strip(b"\0"):
                 allzero = False
     segs.append((key(name), name, os.path.getsize(path), h.hexdigest(), allzero))
-nonzero = [s for s in segs if not s[4]]
-last = max((s[0] for s in nonzero), default=None)
-removed = []
+last_nonzero = {}
+for k, _, _, _, allzero in segs:
+    if not allzero:
+        tli = k[0]
+        if tli not in last_nonzero or k > last_nonzero[tli]:
+            last_nonzero[tli] = k
+skipped = []
+lines = []
 for k, name, size, digest, allzero in segs:
-    tag = "mixed_or_nonzero"
+    kind = "mixed_or_nonzero"
     if allzero:
-        tag = "all_zero"
-    lines = "%s size=%d sha256=%s %s\n" % (name, size, digest, tag)
-    with open(record, "a") as fh:
-        fh.write(lines)
-    if allzero and last is not None and k > last:
-        os.remove(os.path.join(waldir, name))
-        removed.append(name)
-if removed:
-    fd = os.open(waldir, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    with open(record, "a") as fh:
-        fh.write("removed_future_zero_segments=%s\n" % ",".join(removed))
+        tli = k[0]
+        if tli in last_nonzero:
+            if k > last_nonzero[tli]:
+                kind = "all_zero_trailing_future"
+                skipped.append(name)
+            else:
+                kind = "all_zero_before_initialized_gap"
+        else:
+            kind = "all_zero_only_timeline_future"
+            skipped.append(name)
+    lines.append("%s size=%d sha256=%s %s\n" % (name, size, digest, kind))
+with open(record, "w") as fh:
+    fh.writelines(lines)
+    fh.write("expected_zero_segments_skipped=%d\n" % len(skipped))
+    fh.write("retained_wal_segments=%d\n" % len(segs))
+print(len(skipped))
 PY
+)
     before=$(hash_tree "$data")
     set +e
     "$PG_CHECKSUMS" --check --wal-dir "$data/pg_wal" -D "$data" >"$out" 2>"$err"
@@ -903,15 +924,95 @@ PY
         cat "$out" "$err" >&2 || true
         die "$label: offline pg_checksums --check --wal-dir failed (rc=$rc)"
     fi
-    if [ -s "$err" ]; then
-        cat "$err" >&2
-        die "$label: pg_checksums --check emitted stderr"
+    if ! python3 - "$out" "$err" "$seg_record" "$expected_zero" "$data/pg_wal" "$label" <<'PY'
+import os, sys
+out_path, err_path, seg_record, expected_s, waldir, label = sys.argv[1:]
+expected = int(expected_s)
+out_lines = open(out_path).read().splitlines()
+err_lines = open(err_path).read().splitlines()
+def fail(msg):
+    sys.stderr.write("%s: %s\n" % (label, msg))
+    sys.stderr.write("--- pg_checksums stdout ---\n%s\n" % "\n".join(out_lines))
+    sys.stderr.write("--- pg_checksums stderr ---\n%s\n" % "\n".join(err_lines))
+    raise SystemExit(1)
+for needle in (
+    "Bad checksums:  0",
+    "Bad columnar files: 0",
+    "Bad columnar WAL generations: 0",
+):
+    if needle not in out_lines:
+        fail("missing expected summary line %r" % needle)
+expected_segs = []
+for line in open(seg_record).read().splitlines():
+    parts = line.split()
+    if len(parts) == 4 and parts[3] in (
+        "all_zero_trailing_future",
+        "all_zero_only_timeline_future",
+    ):
+        expected_segs.append(parts[0])
+if len(expected_segs) != expected:
+    fail("zero-segment inventory mismatch: expected=%d recorded=%r" % (expected, expected_segs))
+zero_summary = [
+    line for line in out_lines if line.startswith("Columnar WAL zero segments skipped:")
+]
+if expected > 0:
+    want = "Columnar WAL zero segments skipped: %d" % expected
+    if zero_summary != [want]:
+        fail("expected zero-segment summary %r, got %r" % (want, zero_summary))
+    expected_lines = []
+    for name in expected_segs:
+        tli = int(name[0:8], 16)
+        seg = int(name[16:24], 16)
+        path = os.path.join(waldir, name)
+        expected_lines.append(
+            'pg_checksums: skipped all-zero WAL segment "%s" (timeline %d, segment %d): '
+            "future/uninitialized segment with no WAL records" % (path, tli, seg)
+        )
+    seen_lines = sorted(line for line in err_lines if line)
+    if seen_lines != sorted(expected_lines):
+        fail(
+            "zero-skip diagnostics mismatch: seen=%r expected=%r"
+            % (seen_lines, sorted(expected_lines))
+        )
+else:
+    if zero_summary:
+        fail("unexpected zero-segment summary without zero segments: %r" % zero_summary)
+    if [line for line in err_lines if line]:
+        fail("unexpected pg_checksums stderr without zero segments")
+PY
+    then
+        die "$label: pg_checksums WAL zero-segment/diagnostic assertions failed"
     fi
-    grep -q 'Bad checksums:  0' "$out" || { cat "$out" >&2; die "$label: pg_checksums bad checksums"; }
-    grep -q 'Bad columnar files: 0' "$out" || { cat "$out" >&2; die "$label: pg_checksums bad columnar files"; }
-    grep -q 'Bad columnar WAL generations: 0' "$out" || { cat "$out" >&2; die "$label: pg_checksums bad columnar WAL generations"; }
     after=$(hash_tree "$data")
     [ "$before" = "$after" ] || die "$label: pg_checksums --check modified PGDATA"
+
+    # Read-only negative control: corrupt a copy of one initialized WAL
+    # segment's first magic byte; discovery must fail closed.
+    corrupt_seg=$(awk 'NF == 4 && $4 == "mixed_or_nonzero" {print $1; exit}' "$seg_record")
+    [ -n "$corrupt_seg" ] || die "$label: no initialized WAL segment for corrupt-WAL negative control"
+    corrupt_dir="$RUN_DIR/$CUR_NAME-corrupt-wal"
+    rm -rf "$corrupt_dir"
+    mkdir -p "$corrupt_dir"
+    cp "$data/pg_wal/$corrupt_seg" "$corrupt_dir/$corrupt_seg"
+    printf '\252' | dd of="$corrupt_dir/$corrupt_seg" bs=1 seek=0 conv=notrunc status=none
+    set +e
+    "$PG_CHECKSUMS" --check --wal-dir "$corrupt_dir" -D "$data" >"$neg_out" 2>"$neg_err"
+    neg_rc=$?
+    set -e
+    rm -rf "$corrupt_dir"
+    if [ "$neg_rc" -eq 0 ]; then
+        cat "$neg_out" "$neg_err" >&2 || true
+        die "$label: corrupt WAL negative control unexpectedly passed (rc=0)"
+    fi
+    if ! grep -q 'invalid WAL page magic' "$neg_err"; then
+        cat "$neg_out" "$neg_err" >&2 || true
+        die "$label: corrupt WAL negative control failed without invalid WAL page magic (rc=$neg_rc)"
+    fi
+    after=$(hash_tree "$data")
+    [ "$before" = "$after" ] || die "$label: corrupt WAL negative control modified PGDATA"
+    printf '%s pg_checksums_zero_wal_segments_skipped=%s corrupt_wal_negative_rc=%s\n' \
+        "$label" "$expected_zero" "$neg_rc" >> "$EVID/probe.txt"
+    CHECKSUMS_ZERO_WAL_SKIPPED=$expected_zero
 }
 
 stop_servers_best_effort() {
@@ -990,6 +1091,7 @@ record_probe() {
         printf 'nbd_client=%s\n' "$(nbd-client --version 2>&1 | head -n 1)"
         printf 'python3=%s\n' "$(python3 --version 2>&1)"
         printf 'pg_checksums_version=%s\n' "$PG_CHECKSUMS_VERSION"
+        printf 'pg_checksums_sha256=%s\n' "$PG_CHECKSUMS_SHA256"
         printf 'pgrust_version=%s\n' "$PGRUST_VERSION"
         printf 'kernel_cmdline_nbd=%s\n' "$(tr ' ' '\n' < /proc/cmdline | grep '^nbd\.' | tr '\n' ' ')"
     } >> "$EVID/probe.txt"
@@ -1136,6 +1238,11 @@ finish_common_recovery() {
     assert_walgen "$tdir_b" "$label recovered"
     cp "$tdir_b/WALGEN" "$EVID/$CUR_NAME-WALGEN-after-recovery.txt"
     check_offline_checksums "$label"
+    case "$label" in
+        drop) DROP_ZERO_WAL_SKIPPED=$CHECKSUMS_ZERO_WAL_SKIPPED ;;
+        tear) TEAR_ZERO_WAL_SKIPPED=$CHECKSUMS_ZERO_WAL_SKIPPED ;;
+        reorder) REORDER_ZERO_WAL_SKIPPED=$CHECKSUMS_ZERO_WAL_SKIPPED ;;
+    esac
     unmount_and_fsck_recovered "$label"
     nbd_disconnect_clean "$DEV_B" "$NBD_B_PID" "$STATS_B" "$LOGS/$CUR_NAME-nbd-b.log"
     NBD_B_PID=""
@@ -1201,7 +1308,7 @@ run_scenario_drop_uncommitted() {
     start_recovered_boot "drop recovery"
     verify_recovered_baseline "drop"
     finish_common_recovery "drop" "$rel"
-    pass_step "powercut-drop-uncommitted" "frozen NBD power cut (drop) discarded pending=${DROP_PENDING}B (dropped=${DROP_DROPPED}B; flush=$DROP_FLUSH, dropped bytes>0); ext4 journal mount recovered, committed t=$t_counts h=$h_counts survived, uncommitted 9001 absent; retry publish+clean restart+WALGEN/CURRENT agreement; offline pg_checksums --check --wal-dir passed read-only; e2fsck -fn clean"
+    pass_step "powercut-drop-uncommitted" "frozen NBD power cut (drop) discarded pending=${DROP_PENDING}B (dropped=${DROP_DROPPED}B; flush=$DROP_FLUSH, dropped bytes>0); ext4 journal mount recovered, committed t=$t_counts h=$h_counts survived, uncommitted 9001 absent; retry publish+clean restart+WALGEN/CURRENT agreement; offline pg_checksums --check --wal-dir passed read-only on retained pg_wal (zero WAL segments skipped=${DROP_ZERO_WAL_SKIPPED}, corrupt-WAL negative rejected); e2fsck -fn clean"
     cleanup_scenario powercut-drop-uncommitted
 }
 
@@ -1239,7 +1346,7 @@ run_scenario_torn_uncommitted() {
     start_recovered_boot "tear recovery"
     verify_recovered_baseline "tear"
     finish_common_recovery "tear" "$rel"
-    pass_step "powercut-torn-reorder-uncommitted" "frozen NBD power cut (tear: reverse-order pending writes + last 4KiB page torn, 3072B dropped; pending=${TEAR_PENDING}B torn=${TEAR_TORN}B persisted=${TEAR_PERSISTED}B); ext4 mount recovered, committed t=$t_counts h=$h_counts survived, uncommitted 9001 absent; retry publish+WALGEN/CURRENT agreement; offline pg_checksums read-only passed; e2fsck -fn clean"
+    pass_step "powercut-torn-reorder-uncommitted" "frozen NBD power cut (tear: reverse-order pending writes + last 4KiB page torn, 3072B dropped; pending=${TEAR_PENDING}B torn=${TEAR_TORN}B persisted=${TEAR_PERSISTED}B); ext4 mount recovered, committed t=$t_counts h=$h_counts survived, uncommitted 9001 absent; retry publish+WALGEN/CURRENT agreement; offline pg_checksums --check --wal-dir read-only passed on retained pg_wal (zero WAL segments skipped=${TEAR_ZERO_WAL_SKIPPED}, corrupt-WAL negative rejected); e2fsck -fn clean"
     cleanup_scenario powercut-torn-reorder-uncommitted
 }
 
@@ -1332,7 +1439,7 @@ run_scenario_acked_reorder() {
     [ "$uncommitted" = "0" ] || die "reorder: uncommitted row 9001 visible after recovery"
     INFLIGHT_MAX_ACK=$max_ack
     finish_common_recovery "reorder" "$rel"
-    pass_step "powercut-acked-commits-reorder" "frozen NBD power cut (reorder: pending=${REORDER_PENDING}B reversed across ${REORDERED} pending writes, persisted=${REORDER_PERSISTED}B); all $max_ack acknowledged commits survived (sum=$acked_sum), heap row data intact, uncommitted 9001 and baseline t=2:3 preserved; retry publish+WALGEN/CURRENT agreement; offline pg_checksums read-only passed; e2fsck -fn clean"
+    pass_step "powercut-acked-commits-reorder" "frozen NBD power cut (reorder: pending=${REORDER_PENDING}B reversed across ${REORDERED} pending writes, persisted=${REORDER_PERSISTED}B); all $max_ack acknowledged commits survived (sum=$acked_sum), heap row data intact, uncommitted 9001 and baseline t=2:3 preserved; retry publish+WALGEN/CURRENT agreement; offline pg_checksums --check --wal-dir read-only passed on retained pg_wal (zero WAL segments skipped=${REORDER_ZERO_WAL_SKIPPED}, corrupt-WAL negative rejected); e2fsck -fn clean"
     cleanup_scenario powercut-acked-commits-reorder
 }
 
@@ -1347,7 +1454,7 @@ fi
 if ! id postgres >/dev/null 2>&1; then
     die "live drill requires a postgres user to run pgrust"
 fi
-for tool in nbd-client python3 mkfs.ext4 mount umount e2fsck blockdev runuser setsid stdbuf timeout truncate sha256sum od awk sed grep find sort xargs cp date; do
+for tool in nbd-client python3 mkfs.ext4 mount umount e2fsck blockdev runuser setsid stdbuf timeout truncate sha256sum od awk sed grep find sort xargs cp date dd; do
     command -v "$tool" >/dev/null 2>&1 || die "missing privileged tool: $tool"
 done
 [ -b "$DEV_A" ] || die "missing NBD block device: $DEV_A (privileged container with kernel nbd client required)"
@@ -1390,12 +1497,15 @@ log "starting userspace-NBD volatile-cache power-cut drill (modeled block-cache 
 DROP_PENDING=0
 DROP_DROPPED=0
 DROP_FLUSH=0
+DROP_ZERO_WAL_SKIPPED=0
 TEAR_PENDING=0
 TEAR_TORN=0
 TEAR_PERSISTED=0
+TEAR_ZERO_WAL_SKIPPED=0
 REORDER_PENDING=0
 REORDERED=0
 REORDER_PERSISTED=0
+REORDER_ZERO_WAL_SKIPPED=0
 INFLIGHT_MAX_ACK=0
 
 case "$ONLY_SCENARIO" in
@@ -1438,6 +1548,8 @@ if [ -n "$JSON_REPORT" ]; then
     "ext4_crash_mount_recovery": true,
     "acked_commit_durability_check": true,
     "offline_pg_checksums_wal_dir": true,
+    "offline_pg_checksums_zero_wal_segments_retained": true,
+    "offline_pg_checksums_corrupt_wal_rejected": true,
     "e2fsck_clean": true,
     "physical_power_cut": false,
     "dm_flakey": false
@@ -1446,15 +1558,18 @@ if [ -n "$JSON_REPORT" ]; then
     "drop_pending_bytes": $DROP_PENDING,
     "drop_dropped_bytes": $DROP_DROPPED,
     "drop_flush_count": $DROP_FLUSH,
+    "drop_pg_checksums_zero_wal_segments_skipped": $DROP_ZERO_WAL_SKIPPED,
     "tear_pending_bytes": $TEAR_PENDING,
     "tear_torn_bytes": $TEAR_TORN,
     "tear_persisted_bytes": $TEAR_PERSISTED,
+    "tear_pg_checksums_zero_wal_segments_skipped": $TEAR_ZERO_WAL_SKIPPED,
     "reorder_pending_bytes": $REORDER_PENDING,
     "reorder_reordered_writes": $REORDERED,
     "reorder_persisted_bytes": $REORDER_PERSISTED,
-    "reorder_acked_commits_survived": $INFLIGHT_MAX_ACK
+    "reorder_acked_commits_survived": $INFLIGHT_MAX_ACK,
+    "reorder_pg_checksums_zero_wal_segments_skipped": $REORDER_ZERO_WAL_SKIPPED
   },
-  "scope": "experimental kernel NBD device with userspace volatile-write-cache server (FLUSH/FUA honored; unflushed writes dropped/reordered/torn on simulated power cut), real ext4 crash mount, pgrust restart, acked-commit and offline checksum verification; not hardware/VM power-loss evidence"
+  "scope": "experimental kernel NBD device with userspace volatile-write-cache server (FLUSH/FUA honored; unflushed writes dropped/reordered/torn on simulated power cut), real ext4 crash mount, pgrust restart, acked-commit and offline checksum verification on retained pg_wal with W194 fixed pg_checksums (trailing all-zero future WAL segments skipped/diagnosed/counted, corrupt-WAL negative rejected); not hardware/VM power-loss evidence"
 }
 EOF
     if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$JSON_REPORT" >/dev/null 2>&1; then

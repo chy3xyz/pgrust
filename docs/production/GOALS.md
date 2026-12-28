@@ -2140,7 +2140,7 @@ host `~/.cargo` not mounted writable):
   native PG18 checksummed cluster: normal PGDATA and `--wal-dir` PASS, plus
   synthetic trailing 16 MiB zero segment skipped rc=0 (evidence
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w194-zero-wal/`). Remaining:
-  W192 NBD rerun with fixed binary, x86_64/hosted/scale open.
+  W192 NBD rerun with fixed binary (closed by W199), x86_64/hosted/scale open.
 
 ### Item 6 follow-up W171 (2026-12-23)
 
@@ -3226,3 +3226,31 @@ TLS client options.
   (`production_supported=false`), not production PITR: scale RTO/RPO,
   immutable offsite/encryption, retention cadence, x86_64/hosted CI and
   scheduled timer firing open.
+
+### Item 6 follow-up W199 (2026-12-28)
+
+- **W199 NBD power-cut rerun with W194-fixed `pg_checksums`:** rebuilt
+  `pg_checksums` Linux arm64 in `w168-arm64-builder:rust1.96` (SHA-256
+  `bd1ca3fdc7ef3d7e3641203c51e33f6612810eb95ef2d630b36c2cdcdba6a5b2`),
+  recreated disposable `w199-nbd-lab:local` (python3 + nbd-client), and
+  reran `powerloss_nbd_drill.sh` in fresh privileged OrbStack containers
+  (`--only`) on the W168 arm64 artifact (tarball SHA-256 `97b6218d...825ae`).
+  Drill updated: `pg_wal` is untouched, W192's delete-the-zero-segment
+  workaround removed, all-zero trailing segments retained and required to be
+  skipped/counted (`Columnar WAL zero segments skipped: N` + diagnostic),
+  plus a read-only corrupt-WAL copy negative control (`invalid WAL page
+  magic`). Offline `test_powerloss_nbd_drill.sh` **18 PASS / 0 FAIL**
+  (shellcheck/bash -n/py_compile clean). Live: **drop** pending/dropped
+  524288 B (flush 1495); **tear** pending 2086912 B / 3072 B torn / 2083840 B
+  reversed; **reorder** 532480 B reversed, **141 acknowledged commits
+  survived** (sum 10011) — all committed survive, uncommitted 9001 absent,
+  WALGEN==CURRENT, retry publish OK, zero segment 2 retained
+  (`080acf35...`) with skipped=1, corrupt-WAL negative rc=1, e2fsck -fn
+  clean, `pg_checksums --check --wal-dir` rc=0 (0 bad checksums/columnar/
+  WAL generations). Honest boundaries unchanged: `true_power_loss=false`,
+  `production_supported=false`, userspace-NBD modelled volatile cache;
+  crashed-NBD pid kernel limitation (`--only` fresh containers);
+  VM-reset/dm-flakey/x86_64/hosted open. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/`; details
+  `docs/production/fault-injection-pgrust-results.md` (W199) and
+  `fault-injection-lab.md` §9.
