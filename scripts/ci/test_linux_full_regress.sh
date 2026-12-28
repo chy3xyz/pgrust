@@ -158,6 +158,10 @@ check_contains "$DRY_OUT" "libpq5=\${PG_LIBPQ_PIN}" "isolation container pins li
 check_contains "$DRY_OUT" "libpq-dev=\${PG_LIBPQ_PIN}" "isolation container pins libpq-dev"
 check_contains "$DRY_OUT" "CARGO_HOME=/usr/local/cargo rustup toolchain install 1.96.0" "build installs rustup with image CARGO_HOME"
 check_contains "$DRY_OUT" "isolation-full-510.md" "dry-run names full isolation report"
+check_contains "$DRY_OUT" "semantic SQL divergence hunk-level gate (enforced)" "dry-run prints enforced semantic gate plan"
+check_contains "$DRY_OUT" "analyze_sql_divergences.py" "dry-run references semantic classifier"
+check_contains "$DRY_OUT" "--register " "dry-run passes ratified divergence register"
+check_not_contains "$DRY_OUT" "report-only" "dry-run no longer labels semantic gate report-only"
 
 NO_PLATFORM_ARTIFACTS="$TMP_DIR/artifacts-native"
 expect_rc 0 "dry-run without platform" \

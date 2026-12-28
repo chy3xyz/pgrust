@@ -3575,3 +3575,27 @@ TLS client options.
   sanitizer/Miri/live matrix execution; remaining gaps: hosted CI evidence,
   live crash/fuzz modes, live matrix upgrade/backup/soak orchestration, UBSan
   (unsupported rustc 1.96.0), full-workspace Miri/sanitizer coverage.
+
+
+### Item 6 follow-up W208 (2026-12-28)
+
+- **W208 SQL divergence ratification record + always-on hunk-level semantic
+  gate:** recorded owner dispositions for all 13 remaining Linux SQL
+  regression divergences in `scripts/regress/sql_divergence_register.json`
+  (`pgrust-sql-divergence-register/v1`, 13 entries, 118 total hunk budget):
+  4 tie/unordered baseline rows countersigned (`inet`, `geometry`,
+  `create_index`, `updatable_views`), 7 result-neutral plan-shape entries
+  accepted with re-open triggers (non-blocking planner-parity follow-ups), and
+  architecture carves for `aggregates` (parallel/Gather + plan-dependent
+  `balk`) and `sysviews` (`Caller tuples`) added as
+  `docs/design/carve-ratifications.md` §12/§13. `analyze_sql_divergences.py`
+  now loads/validates the register (status/labels/hunk budget/coverage) and
+  reports register decisions/issues; `scripts/ci/linux-full-regress.sh` always
+  enforces the hunk-level semantic gate after the raw policy summary (legacy
+  `--semantic-report` no-op; raw 99 PASS / 13 FAIL remains separately
+  visible). Offline analyzer tests **30 pass** (was 23); updated analyzer on
+  the preserved W175 evidence (112 tests) exits 0 with
+  `register_issue_count=0`, 118 hunks classified, 0 real mismatches. Not a new
+  live `pg_regress` run; hosted CI remains disabled. Docs:
+  `regression-divergence-policy.md`, `sql-regression-linux-full-results.md`,
+  `carve-ratifications.md` §12/§13.

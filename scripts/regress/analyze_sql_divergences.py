@@ -90,6 +90,75 @@ STATUS_PLAN = "plan-shape"
 STATUS_ARCH = "plan-dependent-architectural"
 STATUS_MISMATCH = "mismatch"
 
+REGISTER_SCHEMA = "pgrust-sql-divergence-register/v1"
+VALID_STATUSES = (
+    STATUS_EQUIVALENT,
+    STATUS_TIE,
+    STATUS_PLAN,
+    STATUS_ARCH,
+    STATUS_MISMATCH,
+)
+VALID_ATOMIC_LABELS = frozenset(
+    {LABEL_EXPLAIN, LABEL_TIE, LABEL_UNORDERED, LABEL_BALK, LABEL_SYSVIEWS}
+)
+
+
+class RegisterError(Exception):
+    """Malformed or inconsistent SQL divergence register."""
+
+
+def load_register(path: Path) -> dict:
+    """Load and validate a pgrust-sql-divergence-register/v1 JSON file."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RegisterError(f"cannot read register {path}: {exc}") from exc
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise RegisterError(f"register {path} is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schema") != REGISTER_SCHEMA:
+        raise RegisterError(
+            f"register {path}: schema must be {REGISTER_SCHEMA!r}"
+        )
+    ratification = doc.get("ratification")
+    if not isinstance(ratification, dict):
+        raise RegisterError(f"register {path}: missing ratification object")
+    for key in ("date", "owner", "basis"):
+        if not isinstance(ratification.get(key), str) or not ratification[key].strip():
+            raise RegisterError(f"register {path}: ratification.{key} must be a non-empty string")
+    entries = doc.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise RegisterError(f"register {path}: entries must be a non-empty list")
+    seen = set()
+    for idx, entry in enumerate(entries):
+        where = f"register {path}: entries[{idx}]"
+        if not isinstance(entry, dict):
+            raise RegisterError(f"{where} must be an object")
+        for key in ("test", "category", "disposition", "expected_status", "scope", "reopen_trigger"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                raise RegisterError(f"{where}.{key} must be a non-empty string")
+        test = entry["test"]
+        if not re.fullmatch(r"[a-z0-9_]+", test):
+            raise RegisterError(f"{where}.test has invalid identifier {test!r}")
+        if test in seen:
+            raise RegisterError(f"{where}.test duplicate entry {test!r}")
+        seen.add(test)
+        if entry["expected_status"] not in VALID_STATUSES or entry["expected_status"] == STATUS_EQUIVALENT:
+            raise RegisterError(
+                f"{where}.expected_status must be a non-equivalent status, got {entry['expected_status']!r}"
+            )
+        labels = entry.get("allowed_labels")
+        if not isinstance(labels, list) or not labels:
+            raise RegisterError(f"{where}.allowed_labels must be a non-empty list")
+        for label in labels:
+            if not isinstance(label, str) or label not in VALID_ATOMIC_LABELS:
+                raise RegisterError(f"{where}.allowed_labels has invalid label {label!r}")
+        max_hunks = entry.get("max_hunks")
+        if not isinstance(max_hunks, int) or isinstance(max_hunks, bool) or max_hunks < 1:
+            raise RegisterError(f"{where}.max_hunks must be a positive integer")
+    return doc
+
 SEPARATOR_RE = re.compile(r"^[-+]+$")
 ROW_COUNT_RE = re.compile(r"^\((\d+) rows?\)\s*$")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
@@ -1561,6 +1630,8 @@ def analyze_artifacts(
     repo_dir: Path,
     known_divergences: Sequence[str] = KNOWN_DIVERGENCES,
     expected_total: Optional[int] = None,
+    register: Optional[dict] = None,
+    register_path: Optional[Path] = None,
 ) -> dict:
     artifacts_dir = artifacts_dir.resolve()
     repo_dir = repo_dir.resolve()
@@ -1824,6 +1895,93 @@ def analyze_artifacts(
             }
         )
 
+    register_issues: List[dict] = []
+    register_info: Optional[dict] = None
+    if register is not None:
+        entries = register["entries"]
+        entry_by_test = {e["test"]: e for e in entries}
+        reg_sha = (
+            sha256_file(register_path)
+            if register_path is not None and register_path.is_file()
+            else sha256_text(json.dumps(register, sort_keys=True))
+        )
+        # Register coverage: every declared known divergence must have an entry,
+        # and every register entry must be one of the declared divergences when
+        # a known-divergence set is being required.
+        for test in known_divergences:
+            if test not in entry_by_test:
+                register_issues.append(
+                    {
+                        "reason": "known divergence missing from register",
+                        "test": test,
+                    }
+                )
+        if known_divergences:
+            for test in entry_by_test:
+                if test not in known_divergences:
+                    register_issues.append(
+                        {
+                            "reason": "register entry is not a known divergence",
+                            "test": test,
+                        }
+                    )
+        for test, entry in sorted(entry_by_test.items()):
+            rep = test_reports.get(test)
+            if rep is None:
+                continue
+            if rep["status"] == STATUS_EQUIVALENT:
+                # An exact match is an improvement; never an error.
+                continue
+            if rep["status"] != entry["expected_status"]:
+                register_issues.append(
+                    {
+                        "reason": "register expected_status mismatch",
+                        "test": test,
+                        "expected_status": entry["expected_status"],
+                        "actual_status": rep["status"],
+                    }
+                )
+            allowed = set(entry["allowed_labels"])
+            bad_labels = sorted(
+                {
+                    atomic
+                    for h in rep["hunks"]
+                    for atomic in h["classification"].split("+")
+                    if atomic not in allowed
+                }
+            )
+            if bad_labels:
+                register_issues.append(
+                    {
+                        "reason": "register hunk label not allowed",
+                        "test": test,
+                        "allowed_labels": sorted(allowed),
+                        "actual_labels": bad_labels,
+                    }
+                )
+            if len(rep["hunks"]) > entry["max_hunks"]:
+                register_issues.append(
+                    {
+                        "reason": "register hunk budget exceeded",
+                        "test": test,
+                        "max_hunks": entry["max_hunks"],
+                        "actual_hunks": len(rep["hunks"]),
+                    }
+                )
+        decision_counts: Dict[str, int] = {}
+        for entry in entries:
+            key = f"{entry['category']}:{entry['disposition']}"
+            decision_counts[key] = decision_counts.get(key, 0) + 1
+        register_info = {
+            "path": str(register_path) if register_path is not None else "",
+            "sha256": reg_sha,
+            "schema": register["schema"],
+            "ratification": register["ratification"],
+            "entry_count": len(entries),
+            "decision_counts": decision_counts,
+            "issues": register_issues,
+        }
+
     unexpected_failing = [
         t
         for t, rep in test_reports.items()
@@ -1841,6 +1999,7 @@ def analyze_artifacts(
         and not missing_known
         and not unexpected_failing
         and not unclassified_hunks
+        and not register_issues
         and all(
             test_reports[t]["status"]
             in (
@@ -1872,6 +2031,13 @@ def analyze_artifacts(
             for t in test_reports
             if t in known_divergences
         ),
+        "register": {
+            "path": register_info["path"] if register_info else None,
+            "sha256": register_info["sha256"] if register_info else None,
+            "entry_count": register_info["entry_count"] if register_info else 0,
+            "issue_count": len(register_issues),
+        },
+        "register_issue_count": len(register_issues),
         "ok": passed,
     }
     return {
@@ -1880,6 +2046,8 @@ def analyze_artifacts(
         "issues": all_issues,
         "real_result_mismatches": real_result_mismatches,
         "unclassified_hunks": unclassified_hunks,
+        "register": register_info,
+        "register_issues": register_issues,
     }
 
 
@@ -1918,6 +2086,26 @@ def format_human_report(report: dict, verbose: bool = False) -> str:
             len(s["unexpected_failing_tests"]),
         )
     )
+    reg = report.get("register")
+    if reg is not None:
+        lines.append(
+            "register: path=%s sha256=%s entries=%d issues=%d"
+            % (
+                reg.get("path") or "(inline)",
+                reg["sha256"],
+                reg["entry_count"],
+                len(reg.get("issues", [])),
+            )
+        )
+        rat = reg.get("ratification", {})
+        lines.append(
+            "register_ratification: date=%s owner=%s basis=%s"
+            % (rat.get("date"), rat.get("owner"), rat.get("basis"))
+        )
+        for issue in reg.get("issues", []):
+            lines.append("    REGISTER ISSUE: " + json.dumps(issue, sort_keys=True))
+    else:
+        lines.append("register: none (evidence classifier mode only)")
     if s["missing_known_divergences"]:
         lines.append(
             "missing_known_divergences: " + ", ".join(s["missing_known_divergences"])
@@ -2026,6 +2214,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Require this many unique tests in the run (optional)",
     )
     p.add_argument(
+        "--register",
+        metavar="FILE",
+        help=(
+            "Ratified SQL divergence register JSON (default: "
+            "<repo-dir>/scripts/regress/sql_divergence_register.json when present); "
+            "validates status/labels/hunk budget per test"
+        ),
+    )
+    p.add_argument(
         "--no-require-known",
         action="store_true",
         help=(
@@ -2040,12 +2237,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     artifacts_dir = Path(args.artifacts_dir)
     repo_dir = Path(args.repo_dir)
+    register_path: Optional[Path]
+    if args.register:
+        register_path = Path(args.register)
+    else:
+        candidate = repo_dir / "scripts/regress/sql_divergence_register.json"
+        register_path = candidate if candidate.is_file() else None
+    register: Optional[dict] = None
+    if register_path is not None:
+        try:
+            register = load_register(register_path)
+        except RegisterError as exc:
+            print(f"analyze_sql_divergences.py: error: {exc}", file=sys.stderr)
+            return 1
     known = () if args.no_require_known else KNOWN_DIVERGENCES
     report = analyze_artifacts(
         artifacts_dir,
         repo_dir,
         known_divergences=known,
         expected_total=args.expected_total,
+        register=register,
+        register_path=register_path,
     )
     human = format_human_report(report, verbose=args.verbose)
     json_text = json.dumps(report, indent=2, sort_keys=True) + "\n"

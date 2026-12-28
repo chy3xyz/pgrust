@@ -12,9 +12,12 @@
 # It never installs packages on the host. apt-get/rustup/cargo run only inside
 # disposable Docker containers, and only containers created by this script are
 # removed on exit. Expected outputs and test SQL are never modified: the SQL
-# lane classifies raw pg_regress TAP results against the documented baseline
-# (docs/production/regression-divergence-policy.md) and fails on any
-# unexpected failure, missing test, conflict, timeout, or new error marker.
+# lane keeps the raw pg_regress baseline policy gate (test-level allowance for
+# the 13 documented divergences) and additionally enforces the hunk-level
+# semantic gate from scripts/regress/analyze_sql_divergences.py against the
+# ratified machine-readable register
+# (scripts/regress/sql_divergence_register.json); any value mismatch, added
+# error, unclassified hunk, unregistered label, or hunk-budget overflow fails.
 #
 # Bash 3.2+ compatible (macOS and Linux); no associative arrays.
 #
@@ -52,7 +55,6 @@ DOCKER_BIN="${DOCKER:-docker}"
 # Keep this list in lock-step with docs/production/regression-divergence-policy.md.
 SQL_BASELINE_TESTS_TOTAL=112
 KNOWN_DIVERGENCES="inet geometry create_index updatable_views select_distinct select_distinct_on subselect union join aggregates portals btree_index sysviews"
-SEMANTIC_REPORT=0
 
 DO_BUILD=0
 DO_SMOKE=0
@@ -122,13 +124,17 @@ Options:
   --force-build           Rebuild even when reusable artifacts are present.
   --keep-build-target     Keep DIR/cargo-target after a successful build
                           (default: removed after build to save CI disk).
-  --semantic-report       After the SQL policy gate, also run
-                          scripts/regress/analyze_sql_divergences.py against
-                          the preserved raw batch results/diffs and write
-                          DIR/reports/sql-semantic-report.{md,json}. This does
-                          not change the policy gate allowlist or raw evidence;
-                          the optional semantic classification fails closed on
-                          a real result mismatch or unclassified diff hunk.
+  --semantic-report       Legacy compatibility flag (no-op): the hunk-level
+                          semantic gate now always runs after the raw SQL
+                          policy gate, writing
+                          DIR/reports/sql-semantic-report.{md,json} from the
+                          preserved raw batch results/diffs using the ratified
+                          scripts/regress/sql_divergence_register.json. It
+                          fails closed on any value mismatch, added error,
+                          unclassified hunk, unregistered label, hunk-budget
+                          overflow, or missing/extra register entry; the raw
+                          policy allowance and raw evidence remain visible
+                          separately.
   --dry-run               Validate options/paths and print the planned Docker
                           commands and container scripts without running
                           Docker, building, or starting tests.
@@ -144,8 +150,10 @@ Modes:
               in postgres:18 with PGDG PG18 headers/libs and exact libpq pin;
               classify PASS plus the 13 documented known divergences, failing
               on any new failure, missing/conflicting test, timeout, or new
-              error marker. Reports/diffs are saved under DIR/sql and
-              DIR/reports/sql-summary.md.
+              error marker (raw policy summary: DIR/reports/sql-summary.md),
+              then always enforce the hunk-level semantic gate/register
+              (DIR/reports/sql-semantic-report.{md,json}). Reports/diffs are
+              saved under DIR/sql.
   isolation   Run run-isolation-overlay.sh (full 510-test schedule by default)
               in postgres:18 against the PGRUST_TEST_MODULES=1 full artifact,
               with report/logs saved under DIR/isolation and
@@ -160,8 +168,10 @@ Policy/evidence:
   docs/production/sql-regression-linux-full-results.md,
   docs/production/isolation-linux-results.md.
 
-Unknown divergences are never marked PASS: the SQL policy gate allows only the
-documented 13 baseline tests and still fails on unexpected error markers.
+Unknown divergences are never marked PASS: the raw SQL policy gate allows only
+the documented 13 baseline tests and still fails on unexpected error markers;
+the always-on hunk-level semantic gate further requires the ratified register
+status/labels/hunk budget per test and fails on any real result mismatch.
 EOF
 }
 
@@ -235,7 +245,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --semantic-report)
-            SEMANTIC_REPORT=1
+            # Legacy flag: hunk-level semantic gate is always enforced in SQL mode.
             shift
             ;;
         --keep-build-target)
@@ -1027,7 +1037,8 @@ sql_policy_summary() {
         printf '# SQL regression policy summary (Linux full-feature)\n\n'
         printf -- '- Generated: %s UTC\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
         printf -- '- Policy gate: **%s** — %s\n' "$policy_status" "$policy_reason"
-        printf -- '- Policy: `docs/production/regression-divergence-policy.md`\n'
+        printf -- '- Policy: `docs/production/regression-divergence-policy.md`; register: `scripts/regress/sql_divergence_register.json`\n'
+        printf -- '- Semantic hunk-level gate: always enforced separately (see `%s/reports/sql-semantic-report.{md,json}`); this raw policy summary does not imply upstream 112/112 pass\n' "$ARTIFACTS_DIR"
         printf -- '- Artifact: `%s`\n' "${FULL_ARTIFACT:-$PLANNED_FULL_ARTIFACT}"
         printf -- '- Raw batches: `%s` (9 W49 batches, unmodified corpus, no expected-output edits)\n' "$sql_dir"
         printf -- '- Unique tests: %s (expected %s); PASS: %s; FAIL: %s; known baseline divergences failing: %s; unexpected failures: %s; conflicts: %s; known tests missing: %s; known tests now passing: %s\n' \
@@ -1090,36 +1101,42 @@ sql_semantic_report() {
     local report_md="$ARTIFACTS_DIR/reports/sql-semantic-report.md"
     local report_json="$ARTIFACTS_DIR/reports/sql-semantic-report.json"
     local classifier="$REPO_DIR/scripts/regress/analyze_sql_divergences.py"
+    local register="$REPO_DIR/scripts/regress/sql_divergence_register.json"
     if [ ! -f "$classifier" ]; then
         printf '%s: error: semantic classifier missing: %s\n' "$SCRIPT_NAME" "$classifier" >&2
         return 1
     fi
+    if [ ! -f "$register" ]; then
+        printf '%s: error: SQL divergence register missing: %s\n' "$SCRIPT_NAME" "$register" >&2
+        return 1
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '  # semantic report: python3 %s --artifacts-dir %s --repo-dir %s --json-out %s --report %s\n' \
-            "$classifier" "$ARTIFACTS_DIR" "$REPO_DIR" "$report_json" "$report_md"
+        printf '  # semantic SQL divergence hunk-level gate (enforced): python3 %s --artifacts-dir %s --repo-dir %s --register %s --expected-total %s --json-out %s --report %s\n' \
+            "$classifier" "$ARTIFACTS_DIR" "$REPO_DIR" "$register" "$SQL_BASELINE_TESTS_TOTAL" "$report_json" "$report_md"
         return 0
     fi
     command -v python3 >/dev/null 2>&1 || {
-        printf '%s: error: python3 is required for --semantic-report\n' "$SCRIPT_NAME" >&2
+        printf '%s: error: python3 is required for the semantic SQL divergence gate\n' "$SCRIPT_NAME" >&2
         return 1
     }
-    info "running semantic SQL divergence classifier (report-only; policy gate/allowlist unchanged)"
+    info "running semantic SQL divergence hunk-level gate (enforced; register=$register; raw policy summary preserved separately)"
     local rc=0
     set +e
     python3 "$classifier" \
         --artifacts-dir "$ARTIFACTS_DIR" \
         --repo-dir "$REPO_DIR" \
+        --register "$register" \
         --expected-total "$SQL_BASELINE_TESTS_TOTAL" \
         --json-out "$report_json" \
         --report "$report_md" >/dev/null
     rc=$?
     set -e
     if [ "$rc" -ne 0 ]; then
-        printf '%s: error: semantic SQL divergence report failed (exit %s); see %s and %s\n' \
+        printf '%s: error: semantic SQL divergence hunk-level gate failed (exit %s); see %s and %s\n' \
             "$SCRIPT_NAME" "$rc" "$report_md" "$report_json" >&2
         return 1
     fi
-    info "semantic SQL divergence report: PASS ($report_md, $report_json)"
+    info "semantic SQL divergence hunk-level gate: PASS ($report_md, $report_json)"
     return 0
 }
 
@@ -1146,9 +1163,7 @@ run_sql_phase() {
         printf ' %s bash -c %q\n' "$POSTGRES_IMAGE" "<inline script below>"
         printf '  # batches (W49):\n'
         sql_batches_spec | sed 's/^/    /'
-        if [ "$SEMANTIC_REPORT" -eq 1 ]; then
-            sql_semantic_report
-        fi
+        sql_semantic_report
         printf '  # container script:\n'
         sql_container_script | sed 's/^/    /'
         return 0
@@ -1164,9 +1179,7 @@ run_sql_phase() {
         "${args[@]}" "$POSTGRES_IMAGE" bash -c "$(sql_container_script)"; then
         # Preserve and summarize whatever raw results exist before failing.
         sql_policy_summary "$ARTIFACTS_DIR/sql" || true
-        if [ "$SEMANTIC_REPORT" -eq 1 ]; then
-            sql_semantic_report || true
-        fi
+        sql_semantic_report || true
         return 1
     fi
     local policy_rc=0
@@ -1174,10 +1187,8 @@ run_sql_phase() {
         policy_rc=1
     fi
     local semantic_rc=0
-    if [ "$SEMANTIC_REPORT" -eq 1 ]; then
-        if ! sql_semantic_report; then
-            semantic_rc=1
-        fi
+    if ! sql_semantic_report; then
+        semantic_rc=1
     fi
     if [ "$policy_rc" -ne 0 ] || [ "$semantic_rc" -ne 0 ]; then
         return 1
