@@ -1025,3 +1025,19 @@ Release procedure (TODO to automate; manual until then):
 | Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; W137 added shared `scripts/release/smoke_release_tarball.sh` and dry-run workflow; hosted execution pending |
 | Hosted release dry-run workflow execution (`release-dry-run.yml`) | W137/release-eng | Workflow configured + locally validated only (actionlint, extracted bash -n, shellcheck, offline/fixture packaging+assembly); W157/W160 ran local Linux aarch64/x86_64 equivalents (dist build/package/SBOM/assemble/smoke PASS on `43a5936828eb`/`f781be701d`, evidence outside repo); first hosted dry-run run/evidence pending — does not replace tag-triggered release.yml |
 | Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |
+
+## W207: container signing, SBOM attestation, and action-pin audit hooks
+
+`scripts/release/sign_container_image.sh` / `verify_container_image_signature.sh`
+provide digest-pinned cosign sign + CycloneDX SBOM attestation + verification
+(key or keyless identity/issuer modes, `--check`/`--dry-run`, no registry
+mutation, no key material printed); `scripts/release/check_action_pins.sh`
+audits workflow `uses:` references for full commit-SHA/digest pinning
+(report-only by default, `--strict` gate); `scripts/release/test_container_signing.sh`
+runs 28 offline stub tests. `.github/dependabot.yml` enables weekly grouped
+Cargo/Actions update PRs, and `SUPPORT.md` +
+`docs/release/support-policy.md` record the beta/no-LTS support lifecycle;
+see [`container-signing.md`](container-signing.md). Remaining: real registry
+publish + cosign signing in the release workflow requires registry/owner
+credentials; workflows still need action tags pinned to SHAs (the audit
+script currently reports them); hosted Dependabot/Actions runs are owner-gated.
