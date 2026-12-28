@@ -4548,3 +4548,32 @@ rule); mimalloc Hearth fields zero/off; exporter default `wal` collector
   W203/W210/W214/W222/W226/W227 gaps (globals, tablespace layouts, native-PG18
   cadence, timer firing, retention/transport scheduling) unchanged; no pgrust
   Rust change.
+
+## W234 live Prometheus scrape, PromQL + Grafana validation (2026-12-28)
+
+Closed the W229/W231 live observability gap on one local arm64 Docker host
+using the fresh W231 pgrust artifact (`postgres` SHA-256 `d92fb1bb...`) in a
+disposable private bridge: real `postgres_exporter` 0.21.1 with the repo
+`deploy/monitoring/postgres_exporter.yml` emitted `pg_up 1`, load-error 0,
+all 26 `pgrust_memory_pool_*` names / 48 series with nonzero pool values and
+the 8 present alert SQL metrics; real Prometheus 3.17.0 scraped `pgrust`+`node`
+targets, loaded all 39 repo alert rules (names match YAML, 0 firing on healthy
+baseline, Alertmanager active); all 105 dashboard target expressions (101
+metric tokens) and 39 alert expressions validated via Prometheus API with 0
+parse/type errors (41 dashboard targets non-empty, 64 legitimately empty:
+aux/watcher not deployed, no standby, no systemd, no TLS/backup reports);
+freshly pulled Grafana 13.4.1 provisioned Prometheus datasource +
+`pgrust-overview` (64 panels, 105 targets matching repo), 7/7 live datasource
+queries passed; image render SKIP (no renderer plugin). No defect found/no
+code changes. Offline gates self-test 10/0, validator PASS, unittest 16,
+memory-views 89, drill 13/13, doc-paths/script-lint/security-ratchet PASS.
+Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w234-live-prometheus-metrics/`.
+**Remaining gaps:** single local arm64 Docker host/one server; no Grafana
+image render/browser UI (API/query only); no Alertmanager notification
+delivery retest; node_exporter container has no systemd; aux/watcher and
+standby fixtures not deployed; optional view requires superuser apply; pool
+gauges diagnostic (no alert rule); no multi-host/clean-host/x86_64/hosted CI;
+exporter default `wal` collector denial and promtool style lints remain;
+observability only — **≤1 MB/conn still unmet** (W123/W128 ~1.08–1.26
+MB/conn), no per-connection live/stack reduction.

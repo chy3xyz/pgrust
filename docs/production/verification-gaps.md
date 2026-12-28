@@ -4376,3 +4376,36 @@ per-connection live/stack reduction; `memctx` stack high-water and broker
   HMAC-SHA256 (no AEAD/GCM, separate KMS/HSM MAC key or automatic rotation);
   local 0444/append-only offsite is not cloud WORM/remote transport; timer not
   fired; promoted-target `--wal-dir` checksum binding open.
+
+## W234 live Prometheus scrape, PromQL + Grafana validation (2026-12-28)
+
+Closed (live small single-host): the W229 monitoring stack was run live on one
+local arm64 Docker host with the fresh W231 pgrust artifact (`postgres`
+SHA-256 `d92fb1bb...`) in a disposable private bridge: real
+`postgres_exporter` 0.21.1 using repo `deploy/monitoring/postgres_exporter.yml`
+emitted `pg_up 1`, load-error 0, all 26 `pgrust_memory_pool_*` names / 48
+series with nonzero claimed/warm/in-use/resident values, and the 8 present
+alert-contract SQL metrics; real Prometheus 3.17.0 scraped `pgrust`+`node`
+targets, loaded all 39 repo alert rules (names match YAML, 0 firing healthy
+baseline, Alertmanager active); all 105 dashboard target expressions (101
+metric tokens) and 39 alert expressions passed Prometheus API instant/range
+validation with 0 parse/type errors (41 dashboard targets non-empty; 64
+legitimately empty without aux mTLS/watcher/standby/systemd/TLS-report
+fixtures); freshly pulled Grafana 13.4.1 provisioned Prometheus datasource +
+`pgrust-overview` (64 panels, 105 targets exact match repo) and 7/7 live
+`/api/ds/query` queries returned data; image render SKIP (no renderer plugin).
+No code/monitoring defect found; offline gates dashboard self-test 10/0,
+validator PASS, unittest 16, memory-views 89, drill 13/13, doc-paths/
+script-lint/security-ratchet PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w234-live-prometheus-metrics/`.
+Remaining gaps: single local arm64 Docker host/one server instance; no
+Grafana image render/screenshot/browser UI (API/datasource query only); no
+Alertmanager notification delivery retest; node_exporter container has no
+systemd and only container mountpoints; aux/watcher/standby fixtures not
+deployed; optional view still requires superuser apply; pool gauges
+diagnostic only (no alert rule); no multi-host/clean-host/x86_64/hosted CI;
+exporter default `wal` collector `pg_ls_waldir` permission denial and
+promtool naming-style lints remain open (pre-existing/unrelated);
+observability only — ≤1 MB/conn target still unmet (~1.08–1.26 MB/conn
+W123/W128), no per-connection live/stack reduction; `memctx` stack high-water
+and broker `thread_stacks`/`allocator_retained` gaps remain.

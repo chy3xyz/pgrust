@@ -257,13 +257,17 @@ The validator parses the dashboard JSON and checks:
   W229's 105-expression dashboard file was checked in the same cached image:
   **`SUCCESS: 105 rules found`** (see §5 / `docs/production/observability-live-results.md` W229).
 
-Limits: W217/W229 validated the dashboard statically only — no live Grafana
-server, datasource provisioning, rendering/screenshot, or browser UI was run,
-and W229 did not run a live `postgres_exporter`/Prometheus scrape of the pool
-metrics. Live Grafana rendering/datasource wiring, live Alertmanager
-notification receivers, multi-host/clean-host deployments, x86_64/hosted CI,
-and optional extension/non-pool memory-broker dashboards
-(`pgrust_memory_budget`/`..._broker`/`..._ladder`/`..._settings`) remain open.
+Limits: W217/W229 validated the dashboard statically only. **W234
+live-validated** it on one local arm64 Docker host: all 105 targets passed
+Prometheus 3.17.0 API instant/range validation (0 parse/type errors; 41
+non-empty, 64 legitimately empty without aux/watcher/standby/systemd/TLS-
+report fixtures), and Grafana 13.4.1 file-provisioned the datasource +
+dashboard (`uid=pgrust-overview`, 64 panels, 105 targets match repo) with
+7/7 live `/api/ds/query` queries returning data. Still open: Grafana image
+render/screenshot or browser UI (stock image has no renderer plugin), live
+Alertmanager notification receivers/retest, multi-host/clean-host
+deployments, x86_64/hosted CI, and optional extension/non-pool memory-broker
+dashboards (`pgrust_memory_budget`/`..._broker`/`..._ladder`/`..._settings`).
 The dashboard does not include recording rules; add those separately if you
 need to reduce PromQL load on large fleets. `instance_aux` panels remain empty
 unless aux mTLS scraping or the bridge is deployed; the Hearth memory-pool
