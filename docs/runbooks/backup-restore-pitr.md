@@ -87,6 +87,7 @@ Details and caveats:
 | `scripts/ops/backup_logical.sh` | `pg_dump`, `psql`; `openssl` when `--encrypt` is enabled | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/wal_archive_crypt.sh` | `bash`, `perl` (`Digest::SHA` core, shared `hmac_sha256_file.pl`), `openssl` (AES-256-CBC/PBKDF2), `sha256sum` or `shasum`; `python3` optional for fsync (falls back to `sync`); no database connection | OpenSSL from `PATH` or `OPENSSL_BIN`; no PostgreSQL client/server binaries required |
 | `scripts/ops/basebackup_crypt.sh` | `backup`: `pg_basebackup`, `pg_verifybackup`, `openssl`, `tar`, `perl` (`hmac_sha256_file.pl`), `sha256sum` or `shasum`; `restore`: `pg_verifybackup`, `openssl`, `tar`, `perl`, `sha256sum`/`shasum`; `verify`: `sha256sum`/`shasum` + `perl` and `--passphrase-file` (MAC recomputation; no DB); `python3` optional for fsync/fsync-tree (falls back to `sync`) | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` (major 18 enforced); pgrust release tarballs do not ship `pg_basebackup`/`pg_verifybackup`; OpenSSL from `PATH` or `OPENSSL_BIN` |
+| `scripts/ops/prune_backup_stores.sh` | `bash`, `find`, `awk`, `sed`, `date`, `stat`, `sha256sum` or `shasum`; `python3` optional for fsync/JSON validation/date fallback; no database connection, passphrase/MAC key, `openssl`, `perl`, `tar`, or PostgreSQL binaries required | POSIX utilities + SHA-256 tool; retains compatibility with bash 3.2+/macOS and Linux |
 | `scripts/ops/pitr_encrypted_cadence.sh` | `basebackup_crypt.sh` + `wal_archive_crypt.sh` helpers (both require `perl` for HMAC-SHA256 verification); `pg_verifybackup`, `psql`, `postgres` (official PostgreSQL 18); `python3` optional for fsync/ISO timestamp parsing | Official PostgreSQL 18 tools via `--pg-bin`/`PG_BIN` or `PATH` (major 18 enforced); `basebackup_crypt.sh`/`wal_archive_crypt.sh` default beside the script or passed via `--basebackup-crypt`/`--wal-archive-crypt`; no remote/KMS tool required (passphrase file only) |
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql`; `openssl` for encrypted `.dump.enc` dumps | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
@@ -108,6 +109,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command with encrypt-then-MAC HMAC-SHA256 (`mac_alg`/`ciphertext_mac` in `.meta`), optional independent MAC key file / KMS/HSM MAC-key unwrap hook (`--mac-key-file`/`--mac-kms-unwrap-command`/`--mac-key-id`, W230 v3, `.meta` `mac_key_source`/`mac_key_id`), verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv` v2 or v3 for independent MAC key, `--offsite-verify-immutable`, optional `--offsite-chattr`, MAC verification with passphrase or `--kms-unwrap-command` plus optional independent MAC key), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
 | `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file (or pgrust by-reference archived columnar part `<24hex>.<8hex>.pgrc`) with OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v2`, or v3 with `mac_key_source`/`mac_key_id` when an independent MAC key/KMS MAC hook is configured; `mac_alg`/`ciphertext_mac`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size and HMAC, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite/MAC validation (requires `--passphrase-file`, plus optional `--mac-key-file`/`--mac-kms-unwrap-command` for independent-MAC v3 artifacts); push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` v2/v3 (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection but with `--passphrase-file` for HMAC recomputation | `0` success, `1` runtime/validation error, `2` usage error |
 | `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v2`, or v3 with `mac_key_source`/`mac_key_id` when an independent MAC key/KMS MAC hook is configured; `mac_alg`/`ciphertext_mac`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` v2/v3 and `--offsite-chattr` honest fallback; `restore` verifies MAC/ciphertext and stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable/MAC validation (requires `--passphrase-file`, plus optional `--mac-key-file`/`--mac-kms-unwrap-command` for independent-MAC v3 artifacts) with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
+| `prune_backup_stores.sh` | Local mutable encrypted basebackup/WAL retention (W236): validates all local v2/v3 basebackup/WAL manifests and ciphertext SHA-256/byte integrity before any mutation; basebackup retention by `--keep-last N` (default 1, newest protected), `--max-age-seconds S`, repeatable `--protect-label`/`--protect-labels FILE`; WAL pruning requires `--basebackup-dir` and keeps every WAL entry `received_at_utc >= oldest_retained_basebackup_recorded_at_utc - --wal-safety-margin-seconds` (default 3600; `--wal-protect-since-time` can only expand protection), always keeps `*.history` and the newest `*.backup`, keeps `*.pgrc` whose 24-hex prefix matches a kept segment, and refuses to prune all WAL entries; `--apply --confirm-retention` quarantines selected label dirs/WAL objects under the same store root, atomically rewrites the WAL manifest with kept records, then deletes quarantine (failures roll back; leftover quarantine fails closed); `--report-json` atomic mode-0600 report (`pgrust-backup-store-prune-report-v1`); refuses immutable/offsite stores, `immutable-manifest.tsv`, 0444/read-only files, symlinks, malformed manifests and `--offsite-dir`; local mutable stores only | `--check` / `--dry-run` (default report-only without `--apply`): validates arguments/stores/manifests/ciphertext hashes and prints the plan; no store mutation or database connection; report written only if explicitly requested; `--apply` requires `--confirm-retention` | `0` success, `1` validation/runtime error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
@@ -622,6 +624,23 @@ window exceeds the worst-case replication/upload delay, or keep a larger window
 and let a separate archival process apply the longer retention. Never let local
 or offsite-staging pruning delete the only copy of a backup; confirm external
 offsite checksum verification and retention before relying on pruning.
+
+**Encrypted basebackup/WAL local retention (W236).** For the local mutable
+encrypted basebackup (`basebackup_crypt.sh`) and WAL archive
+(`wal_archive_crypt.sh`) stores, use `scripts/ops/prune_backup_stores.sh`
+instead of ad-hoc `rm`: it validates every manifest and ciphertext SHA-256/
+byte size first, protects the newest `--keep-last N` basebackups plus
+`--protect-label`/`--protect-labels` entries and `--max-age-seconds` guards,
+and derives the safe WAL boundary from the oldest retained basebackup
+(`received_at_utc >= oldest_retained_recorded_at - --wal-safety-margin-seconds`,
+default 1 hour safety margin). ALWAYS dry-run first, keep the safety margin at
+least as large as your longest basebackup + WAL-archive latency, and remember
+that this tool only touches local mutable stores: immutable offsite copies
+(`immutable-manifest.tsv`, 0444/chattr objects, cloud object-lock/WORM,
+remote transports) are refused/untouched and remain operator/cloud-lifecycle
+managed. It does not verify HMAC MACs (run `basebackup_crypt.sh verify` /
+`wal_archive_crypt.sh verify` with the passphrase/MAC key separately) and does
+not schedule itself (no timer firing).
 
 ### 3.5 Failure handling
 
@@ -1761,6 +1780,118 @@ metadata, wrong passphrase, tampered immutable metadata) all rc1 with targets
 absent; secret sweep PASS (evidence
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w226-authenticated-encryption/`).
 
+#### 5.1.4 Local encrypted basebackup/WAL retention pruning (`prune_backup_stores.sh`, W236)
+
+`scripts/ops/prune_backup_stores.sh` safely prunes **local mutable** stores
+created by `basebackup_crypt.sh` (label dirs with `basebackup.tar.enc` +
+`basebackup-manifest.tsv` v2/v3) and `wal_archive_crypt.sh`
+(`wal-archive-manifest.tsv` v2/v3 + `<name>.enc` objects). It makes no
+database connection and accepts no passphrase/MAC key; it parses the strict
+manifest schemas/fields and verifies every ciphertext SHA-256/byte size before
+any mutation (run `basebackup_crypt.sh verify` and `wal_archive_crypt.sh
+verify` with the passphrase/MAC key separately to authenticate HMAC MACs).
+
+Always report-only first, then apply with the explicit destructive guard:
+
+```bash
+# Validate stores/manifests/ciphertext integrity and print the retention plan
+# (default without --apply is dry-run/report-only; no stores are modified)
+scripts/ops/prune_backup_stores.sh \
+  --basebackup-dir /var/backups/pgrust/basebackups-enc \
+  --wal-archive-dir /var/backups/pgrust/wal-archive-enc \
+  --keep-last 14 --max-age-seconds 1209600 \
+  --protect-label 20261225T020000Z \
+  --wal-safety-margin-seconds 3600 \
+  --dry-run --report-json /var/lib/pgrust-backup/prune-plan.json
+
+# Explicit destructive apply (requires --confirm-retention; no guard = fail closed)
+scripts/ops/prune_backup_stores.sh \
+  --basebackup-dir /var/backups/pgrust/basebackups-enc \
+  --wal-archive-dir /var/backups/pgrust/wal-archive-enc \
+  --keep-last 14 --max-age-seconds 1209600 \
+  --protect-labels /etc/pgrust/protected-backup-labels.txt \
+  --apply --confirm-retention \
+  --report-json /var/lib/pgrust-backup/prune-apply.json
+
+# Authenticate MACs separately with the operator-held key material
+scripts/ops/basebackup_crypt.sh verify --backup-dir /var/backups/pgrust/basebackups-enc --passphrase-file "$PASSPHRASE_FILE"
+scripts/ops/wal_archive_crypt.sh verify --archive-dir /var/backups/pgrust/wal-archive-enc --passphrase-file "$PASSPHRASE_FILE"
+```
+
+Retention and restore-window rule:
+
+- **Basebackups:** protect the newest `--keep-last N` labels by manifest
+  `recorded_at_utc` (default 1; must be >= 1), plus every label named by
+  repeatable `--protect-label LABEL` or `--protect-labels FILE` (one label per
+  line, `#` comments/blank lines ignored). Labels outside the protected set
+  are prune candidates; `--max-age-seconds S` additionally requires candidate
+  age strictly greater than `S` (labels within `S` or future-dated are kept).
+  The newest label is always protected.
+- **WAL archive:** WAL pruning requires `--basebackup-dir` and at least one
+  retained basebackup (WAL-only pruning is refused because no recovery window
+  can be derived). Boundary =
+  `min(oldest_retained_basebackup_recorded_at_utc - margin, --wal-protect-since-time)`,
+  with `margin = --wal-safety-margin-seconds` (default 3600; must cover the
+  longest basebackup duration plus archive latency; `0` is allowed only for
+  controlled tests). WAL entries with
+  `received_at_utc >= boundary` are kept. Timeline `*.history` files are
+  always kept; the newest `*.backup` backup-history file (by
+  `received_at_utc`) is always kept; a `*.pgrc` entry older than the boundary
+  is kept when its 24-hex prefix names a kept WAL segment. Refuses to prune
+  every WAL entry (fail closed instead of publishing an empty archive
+  manifest).
+- **Fail closed:** malformed/duplicate/unknown manifest records or fields,
+  missing/extra/symlink entries, ciphertext SHA-256/byte mismatches, label
+  directories not matching manifest labels, path traversal/invalid labels,
+  leftover `.prune-quarantine.*`/temporary files, and reads of immutable
+  stores abort before any mutation. Immutable/offsite manifests
+  (`immutable-manifest.tsv`), mode-0444/read-only files, `--offsite-dir`,
+  and `--offsite-prune`/`--offsite-immutable` are explicitly refused; local
+  immutable/cloud WORM/object-store lifecycle/remote transport retention is
+  operator-managed and never touched.
+- **Apply ordering:** all validation happens first. Selected basebackup label
+  directories and WAL objects are renamed atomically into a private
+  `.prune-quarantine.XXXXXX` directory under the same store root, the WAL
+  manifest is atomically replaced with kept records (preserving its v2/v3
+  format), the store roots are fsynced, and only then is the quarantine
+  deleted. Failures before commit roll back; failed quarantine deletion leaves
+  a quarantine directory that fails closed on the next run for operator
+  inspection.
+- **Report and idempotency:** `--report-json FILE` is written atomically with
+  mode 0600, schema `pgrust-backup-store-prune-report-v1`, mode/status,
+  policy, per-item actions/reasons, counts, bytes, warnings and errors; it
+  contains no secrets and must be outside the backup stores. Rerunning apply
+  after a successful prune is idempotent (0 pruned, no manifest rewrite). A
+  `--now-epoch`/`PRUNE_NOW_EPOCH` override is supported for deterministic
+  automation/tests.
+
+W236 validation (small disposable arm64 `postgres:18 --network none`,
+PostgreSQL 18.7/OpenSSL 3.5.10/Perl 5.40.1): offline
+`scripts/ops/test_prune_backup_stores.sh` **121 passed, 0 failed** (host and
+container, `bash -n`/shellcheck clean). Live: 3 real encrypted basebackups
+(b1/b2/b3; b1 also published to local immutable 0444 offsite with
+`immutable-manifest.tsv`) plus real encrypted WAL archive (10 entries
+offsite-immutable, local backup history/segments via `archive_command`,
+offsite immutable companion): dry-run planned keep b2/b3 + keep 6 WAL/ prune 4
+older-than-boundary entries; apply pruned b1 and 4 old WAL entries
+(manifest rewritten to 6 entries, no quarantine/temp leftovers); retained
+basebackup `verify` PASS, local+offsite immutable WAL `verify` PASS (offsite
+hashes unchanged), restore of retained b2 + PITR through `wal_archive_crypt.sh
+fetch` from the pruned local archive replayed to promoted timeline 2 with all
+markers (`before_backup`..`after_b3`), explicit kept-WAL fetch/plaintext hash
+PASS, secret sweep PASS; negatives (immutable offsite refusal, `--offsite-dir`,
+WAL-only, tampered basebackup object/manifest, tampered WAL object/manifest,
+no mutation) all failed closed. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w236-backup-retention/`.
+
+**Honest limits (W236):** no cloud WORM/object-store lifecycle/remote
+transport, no automatic periodic schedule/timer firing, no MAC-HMAC
+recomputation without key material (structural + ciphertext integrity only;
+use the verify tools with keys), no logical dump pruning here
+(`backup_logical.sh` owns local/offsite logical retention), no immutable
+offsite retention/deletion, no x86_64/hosted CI or multi-host validation;
+single-host arm64 live fixture only and prior gaps unchanged.
+
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
 `pitr_drill.sh` implements the **native PostgreSQL 18 reference drill** by
@@ -2383,7 +2514,12 @@ with backup/archive paths and non-secret assertions in environment or wrapper
 is an operator responsibility: the archive must retain every segment from the
 newest basebackup's `START WAL LOCATION` through the recovery target/latest
 archived WAL; pruning an older required segment makes cadence fail closed, and
-retention/offsite copying of basebackups/WAL is not automated here. Keep
+retention/offsite copying of basebackups/WAL is not automated here. For local
+mutable encrypted basebackup/WAL stores, W236 `prune_backup_stores.sh` provides
+a validated `--dry-run`/`--check` + `--apply --confirm-retention` prune with
+the restore-window rule in §5.1.4 and explicit refusal of immutable/offsite
+stores; immutable offsite retention, cloud WORM lifecycle, remote transport
+and timer scheduling remain operator-managed/open. Keep
 basebackups + archive on separate storage from the primary, copy them offsite
 with integrity verification, and encrypt at rest/in transit separately. A
 non-zero cadence exit means the newest backup/archive chain is not currently
@@ -2888,6 +3024,17 @@ Rules for every branch:
   verified before the local retention window expires. Pruning never touches
   files outside the resolved output directory or files not matching the
   database's timestamped naming pattern.
+- **Encrypted basebackup/WAL local retention (`prune_backup_stores.sh`,
+  W236).** Pruning is irreversible after the quarantine commit: `--apply`
+  requires `--confirm-retention`, validates manifests/ciphertext SHA-256/byte
+  sizes before mutation, protects `--keep-last`/`--protect-label(s)`/
+  `--max-age-seconds`, and protects WAL from the oldest retained basebackup
+  `recorded_at_utc` minus `--wal-safety-margin-seconds` (default 3600; keep it
+  larger than backup duration + archive latency). It never modifies immutable
+  offsite/manifest (`immutable-manifest.tsv`, 0444/chattr), cloud WORM/remote
+  object storage, or schedules itself; MAC HMAC verification still requires
+  running `basebackup_crypt.sh verify` / `wal_archive_crypt.sh verify` with the
+  passphrase/MAC key. Logical dump retention stays in `backup_logical.sh`.
 - **Drills are disposable-target tools, not production failover.** Neither
   `restore_drill.sh` nor `pitr_drill.sh` modifies production data by design
   (except explicitly requested `--after-backup-sql`, `--after-target-sql`,
