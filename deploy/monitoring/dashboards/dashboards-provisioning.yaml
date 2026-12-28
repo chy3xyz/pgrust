@@ -1,0 +1,20 @@
+# Example Grafana dashboard provisioning for the shipped pgrust dashboards.
+#
+# Copy to /etc/grafana/provisioning/dashboards/pgrust.yaml (or mount it into
+# your Grafana provisioning directory), place pgrust-overview.json under the
+# path below, and reload/restart Grafana. This file contains no credentials;
+# configure the Prometheus datasource separately in Grafana (the dashboard
+# only references the `datasource` template variable, never a hardcoded uid).
+apiVersion: 1
+
+providers:
+  - name: pgrust
+    orgId: 1
+    folder: pgrust
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards/pgrust
+      foldersFromFilesStructure: false

@@ -3598,3 +3598,37 @@ and AGPL/source-offer + base-image policy reviews remain open.
   Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/
   w211-upgrade-completeness/`; details `docs/production/upgrade-live-results.md`
   W211.
+
+## W217 monitoring dashboards (2026-12-28)
+
+Static validation only (no live Grafana server/datasource provisioning/render).
+Added `deploy/monitoring/dashboards/pgrust-overview.json` (`uid=pgrust-overview`,
+`schemaVersion` 39, 53 panel entries = 5 rows + 48 stat/timeseries panels, 78
+PromQL targets, no duplicate/overlapping gridPos), `dashboards-provisioning.yaml`
+(no credentials) and `dashboards/README.md` (job-label assumptions matching
+`job=pgrust`, `node_job=node`, `aux_job=pgrust-aux`/bridge `node`,
+`mountpoint=/var/lib/pgrust`; variables, metric/panel/alert mapping,
+provisioning/import, limits). Covers all 10 SQL contract metrics, all 29 native
+`pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, 2 aux bridge
+timestamps, host `node_*`/`up`, with thresholds mirroring `alerts.yml`.
+`scripts/ops/test_monitoring_dashboards.py` (stdlib; `--self-test` 9/9 mutation
+rejects) validates JSON/schema/layout, datasource `${datasource}` and template
+references, secret-like content, parsed metric contracts from `alerts.yml`,
+`postgres_exporter.yml`/`metrics_queries.sql`, `instaux/src/metrics.rs`,
+`pgrust_aux_bridge.py`, `pgrust_metrics_watcher.py`, full contract coverage,
+and optional `promtool check rules` (SKIP explicitly when locally absent;
+optional cached digest-pinned container `promtool check rules` SUCCESS: 78
+rules found); run PASS `sql=10 native_aux=29 bridge_only=2 watcher=26
+alert_exprs=39 allowed=75`, dashboard `panels=53 targets=78 metrics=75`; new
+`deploy/monitoring/tests/test_dashboards.py` 3 unittest cases run by existing
+discovery; `bash scripts/ops/test_observability_live_drill.sh` 13/13;
+`doc-paths`/`script-lint`/`security-ratchet` pass; docs updated
+(`docs/runbooks/observability.md`, `deploy/monitoring/README.md`,
+`docs/production/observability-live-results.md`,
+`docs/production/{GOALS,README,verification-gaps}.md`); evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w217-monitoring-dashboards/`.
+Remaining: live Grafana server/datasource provisioning/render/screenshot,
+recording rules, optional `queries.sql` extension/memory-broker panels,
+multi-host/clean-host deployment, real notification receivers, x86_64/hosted
+CI; main agent to wire `python3 scripts/ops/test_monitoring_dashboards.py`
+into `script-dry-runs` (`verify-all.sh` not edited here).
