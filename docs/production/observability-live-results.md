@@ -657,3 +657,71 @@ Prometheus direct-scrape example are documented in `deploy/monitoring/README.md`
   a metrics-contract change.
 - Local Docker validation only (no hosted GitHub Actions run / x86_64); no
   clean-host systemd/supervisor deployment or node_exporter runtime check.
+
+## W195 observability closure: node_exporter textfile + Alertmanager live notification (2026-12-24)
+
+Status: **live Linux aarch64 Docker validation PASS** extending the W178
+drill (`deploy/monitoring/live_observability_drill.sh`, same W168 arm64
+artifact `97b6218d...`, Prometheus/promtool 3.17.0, exporter 0.21.1) with
+three previously open items: a real `node_exporter` textfile scrape of the
+watcher output, a real Alertmanager firing/resolved notification, and
+positive standby replication metrics. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w195-observability2/`
+(`README.md`, `env.txt`, `summary.txt`, `console.log`, `config/`,
+`evidence/`, `logs/`; 69 evidence files, containers removed). New
+digest-pinned images pulled by digest on 2026-12-24 (no unpinned tags in
+the drill): `prom/node-exporter@sha256:7296504d...` (1.13.1) and
+`prom/alertmanager@sha256:4e3d029e...` (0.35.1), plus the already-pinned
+`postgres@sha256:5bf055c7...` (PG18) used only for `pg_basebackup`.
+
+| Area | Result |
+|---|---|
+| node_exporter textfile scrape | **PASS.** Real node_exporter 1.13.1 (`--collector.textfile.directory=/textfile`, tester/sharing the pgrust loopback netns) serves the watcher file. Direct curl assertions: `node_textfile_scrape_error 0`, `pgrust_healthcheck_exit_code 0` healthy / `2` after stop, `pgrust_connection_queue_depth 0`, slow-query counter present, TLS expiry + disk + watcher gauges (evidence `node-exporter-validation*.txt`). Prometheus job `node` queries return healthcheck 0 then 2 (`prometheus-query-node-*.json`); node target stays `up` after pgrust stops (textfile keeps last values), 6 node scrapes in the stability window. `promtool check metrics --lint=none` on the watcher file also PASS. |
+| Watcher atomicity/perms | **PASS (documented, no fix needed).** `evidence/watcher-textfile-perms.txt`: output mode **0644** (required so the node_exporter user can read it; writes are temp-file + fsync + rename in the same directory, so readers never see a partial file), state file **0600**, no `.pgrust-watcher.*` temp leftovers after runs. The temp name has no `.prom` suffix so the textfile collector ignores in-flight writes. |
+| Alertmanager live firing | **PASS.** Live Prometheus loads a generated **test copy** `config/alerts-live-test.yml` identical to production `alerts.yml` except `PgrustInstanceDown for: 0s` (production keeps `for: 2m`, promtool-checked + unit-tested unchanged; offline test asserts this). After stopping pgrust + exporter, Prometheus `PgrustInstanceDown= firing` (critical/`service="pgrust"`, annotations summary/description) is delivered by real Alertmanager 0.35.1 (`group_by: [alertname]`, `send_resolved: true`, `amtool check-config` PASS) to a loopback stdlib webhook receiver (`deploy/monitoring/alertmanager_webhook_receiver.py`, JSONL append): `evidence/alertmanager-webhook-firing.json` + `alertmanager-alerts-firing.json` (API active). A bonus `PgrustSlowQueriesLogged` (warning, via the `node`/watcher job) also fired in its own group. |
+| Alertmanager resolved | **PASS.** After restarting primary + exporter and watcher returning to exit_code 0, Alertmanager sent the resolved notification (`evidence/alertmanager-webhook-resolved.json`, alert status `resolved`, receiver `webhook`). Raw payloads: `evidence/alertmanager-webhook-payloads.jsonl` (3 records); redaction scan clean (no passwords/keys; generatorURL is the container-loopback Prometheus URL). |
+| Standby replication metrics | **PASS.** Best-effort block clones the primary with official PG18 `pg_basebackup -R` (pgrust tarball ships no pg_basebackup; host replication hba line + `ALTER ROLE pgrust_monitor REPLICATION` in the disposable drill only) and starts a pgrust hot standby (`w195_standby`, streaming WAL). Primary exporter then reports `pgrust_replication_streaming_standbys{server="127.0.0.1:55432"} 1` and `pgrust_replication_lag_seconds{application_name="w195_standby"} 0.014` (`evidence/standby-validation.txt`, `exporter-metrics-standby.prom`); superuser and exporter-role `pg_stat_replication` views agree (`streaming`, lag 0.014; `standby-primary-replication.txt`); standby SQL returns `t\|streaming\|1` (in recovery, WAL receiver streaming, wal-receiver exporter query `connected=1`; `standby-sql.txt`, conninfo never selected). |
+
+Bugs found and fixed in the drill tooling during W195 (no production
+script/Rust/SQL/alert-expression changes):
+
+- `live_observability_check.sh` standby poll regex required whitespace
+  right after the metric name, missing the `{server=...}` label set — the
+  exporter in fact reported `streaming_standbys{...} 1` throughout.
+  Fixed to allow optional labels; genuine metrics were positive.
+- `live_observability_drill.sh` `run_check` masked check-script failures
+  because the trailing `sync_out` returned 0; it now propagates the
+  check exit code (this had masked the standby phase failure in an early
+  W195 attempt and falsely recorded PASS — caught by the evidence
+  diagnostics, fixed, and re-run clean).
+- `prometheus-down` instant query raced the 2 s node scrape after the
+  watcher rewrite; it now polls for `pgrust_healthcheck_exit_code==2`.
+- Alertmanager per-alert status is authoritative in the check (a group
+  payload's top-level status can differ when another alert in the group
+  is firing); drill config now also sets `group_by: [alertname]`.
+
+Offline tests: `scripts/ops/test_observability_live_drill.sh` now
+**13/13** (adds W195 pinned-digest/phase wiring, production `for: 2m`
+guard, watcher atomic 0644/0600 contract, and a live loopback webhook
+receiver POST→JSONL test); wired into `verify-all.sh --lane
+script-dry-runs` as before.
+
+### Remaining gaps after W195
+
+- Still a single Docker host/arm64, loopback-only topology (shared netns):
+  no multi-host network, no clean-host systemd/supervisor deployment,
+  no x86_64 or hosted CI run. Dashboards/recording rules remain unshipped.
+- The live firing uses the labelled test-copy `for: 0s` override by
+  design; the production `for: 2m` transition itself is covered by
+  promtool unit tests, not by a 2-minute live wait. Alertmanager
+  clustering/HA, real notification receivers (PagerDuty/Slack/email),
+  and Alertmanager persistence across restarts are operator deployment
+  concerns not exercised here (single-node, loopback, `--storage.path`
+  in the disposable volume).
+- Standby metrics were validated on a freshly cloned, caught-up standby
+  with near-zero lag (0.014 s); sustained lag, archiver failure values,
+  failover/promotion metrics, and slot lag remain covered by synthetic
+  promtool tests and the replication drills, not by this observability
+  drill. The exporter role needs superuser or `REPLICATION` visibility
+  for `pg_stat_replication` rows (`pg_read_all_stats` alone returned the
+  rows in this build once REPLICATION was granted; verify on your build).

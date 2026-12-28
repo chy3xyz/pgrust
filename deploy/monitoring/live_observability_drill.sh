@@ -12,13 +12,30 @@
 #   3. Live workload (SQL, transaction rollback, errors, checkpoint, optional
 #      pgrcolumnar) plus healthcheck.sh --json and pgrust_metrics_watcher.sh.
 #   4. postgres_exporter custom-query SQL metrics against the live server.
-#   5. Real Prometheus server with mTLS /metrics scrape + exporter scrape,
-#      promtool check config/rules/test rules/metrics, API queries and scrape
-#      stability across an observation window.
-#   6. Stop the server and exporter: healthcheck exit 2, /metrics refused,
-#      Prometheus up==0 and PgrustInstanceDown pending/firing. Alert firing
-#      past `for: 2m` and all 39 alert expressions are covered by promtool
-#      unit tests (deploy/monitoring/tests/alerts_unit_tests.yml).
+#   5. Real node_exporter (--collector.textfile.directory) sharing the
+#      pgrust loopback netns, serving the watcher textfile; Prometheus
+#      scrapes node_exporter as job `node` and the watcher metrics are
+#      asserted (healthcheck exit_code 0 healthy / 2 after stop).
+#   6. Real Prometheus server with mTLS /metrics scrape + exporter scrape +
+#      node scrape, promtool check config/rules/test rules/metrics, API
+#      queries and scrape stability across an observation window. The live
+#      Prometheus loads a generated TEST COPY of alerts.yml with
+#      PgrustInstanceDown `for: 0s` (production alerts.yml keeps `for: 2m`,
+#      is promtool-checked and unit-tested unchanged); the test copy is
+#      saved to evidence config/ and labelled as a test override.
+#   7. Best-effort physical standby: official PG18 pg_basebackup (their
+#      tarball does not ship pg_basebackup) clones the primary into a shared
+#      dir, a pgrust hot standby streams, and replication metrics are
+#      asserted. Failure is recorded as an explicit SKIP with logs, never
+#      faked; promtool coverage remains for the expressions.
+#   8. Stop the server and exporter: healthcheck exit 2, /metrics refused,
+#      Prometheus up==0, PgrustInstanceDown firing, and a real Alertmanager
+#      sends the firing alert to a local loopback webhook receiver that
+#      appends payloads to a JSONL evidence file. Then restart primary +
+#      exporter and assert node_exporter returns to exit_code 0 and
+#      Alertmanager sends a resolved notification. All 39 alert expressions
+#      are additionally covered by promtool unit tests
+#      (deploy/monitoring/tests/alerts_unit_tests.yml).
 #
 # Pinned local Docker images are used by digest; the script refuses to pull
 # unless --allow-pull is given (and then only the exact digest references).
@@ -36,6 +53,13 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 IMAGE_RUNTIME="rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663"
 IMAGE_PROMETHEUS="prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c"
 IMAGE_EXPORTER="prometheuscommunity/postgres-exporter@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7"
+# W195: node_exporter 1.13.1 / Alertmanager 0.35.1 pulled by digest 2026-12-24
+# (docker pull prom/node-exporter:latest then pinned to the recorded digest).
+IMAGE_NODE="prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe"
+IMAGE_ALERTMANAGER="prom/alertmanager@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36"
+# Official PG18 tools image, used only for pg_basebackup in the best-effort
+# standby attempt (the pgrust tarball ships no pg_basebackup).
+IMAGE_PGTOOLS="postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
 
 DEFAULT_ARTIFACT_DIR="${PGRUST_ARTIFACT_DIR:-/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64}"
 ARTIFACT_DIR="$DEFAULT_ARTIFACT_DIR"
@@ -47,8 +71,12 @@ MODE="run"
 
 SERVER_PORT=55432
 DEFAULT_PORT=55433
+STANDBY_PORT=55434
 EXPORTER_PORT=19187
 PROM_PORT=19090
+NODE_PORT=19100
+ALERTMGR_PORT=19093
+WEBHOOK_PORT=19094
 AUX_PORT=9432
 DRILL_CLUSTER="w178-main"
 DRILL_INSTANCE="w178-main-1"
@@ -58,6 +86,10 @@ RUN_ID=""
 PGRUST_CTR=""
 PROM_CTR=""
 EXPORTER_CTR=""
+NODE_CTR=""
+ALERTMGR_CTR=""
+COLUMNAR_STATUS="SKIP (not run)"
+STANDBY_STATUS="SKIP (not attempted)"
 WORK_DIR=""
 CERTS_DIR=""
 CONFIG_DIR=""
@@ -162,24 +194,40 @@ if [[ "$MODE" = "dry-run" ]]; then
   runtime image:    $IMAGE_RUNTIME
   prometheus image: $IMAGE_PROMETHEUS
   exporter image:   $IMAGE_EXPORTER
+  node image:       $IMAGE_NODE
+  alertmgr image:   $IMAGE_ALERTMANAGER
+  pgtools image:    $IMAGE_PGTOOLS (standby pg_basebackup only)
   observe seconds:  $OBSERVE_SECONDS
   steps:
     1. verify local pinned images and artifact SHA-256 (pull only with --allow-pull)
     2. generate disposable CA/server/client/admin/foreign certs in a temp dir
-    3. start pgrust runtime container (--network none, non-root uid 65534)
+    3. start pgrust runtime container (--network none, non-root uid 65534;
+       shared textfile + standby-host dirs mounted)
     4. verify default pgrust.instance_aux=off, healthy healthcheck, closed aux port
     5. initdb/start pgrust with pgrust.instance_aux=on and mTLS PKI on 127.0.0.1:9432
     6. run SQL/transaction/error/checkpoint (+optional pgrcolumnar) workload,
-       healthcheck.sh --json, watcher --once, admission stats NOTICE
+       healthcheck.sh --json, watcher --once (atomic textfile 0644 into the
+       shared textfile dir), admission stats NOTICE
     7. curl mTLS /metrics and /v1/status; validate 26 gauges, reject missing/
        foreign client certs, wrong CA, plaintext HTTP, and POST /metrics 405
-    8. start postgres_exporter (shared loopback netns) and validate SQL metrics
-    9. start Prometheus (shared netns, mTLS scrape + exporter scrape), validate
-       promtool check config/rules/test rules/metrics, query API, 39 rules and
-       scrape stability for $OBSERVE_SECONDS seconds with no alerts firing
-   10. stop pgrust and exporter; healthcheck exit 2, watcher healthcheck=2,
-       /metrics refused, Prometheus up==0 and PgrustInstanceDown pending/firing
-   11. write summary.txt and evidence under $EVIDENCE_DIR; remove containers/temp
+    8. start real node_exporter (shared netns, textfile collector) and
+       postgres_exporter; validate watcher metrics through node_exporter
+    9. start loopback webhook receiver + Alertmanager (shared netns,
+       send_resolved) + Prometheus (mTLS + exporter + node scrapes; live
+       TEST COPY of alerts.yml with PgrustInstanceDown for: 0s, production
+       for: 2m unchanged and promtool-checked), validate promtool
+       config/rules/test rules/metrics, query API, 39 rules and scrape
+       stability for $OBSERVE_SECONDS seconds with no alerts firing
+   10. best-effort physical standby via official PG18 pg_basebackup + pgrust
+       hot standby; assert streaming/lag/WAL-receiver metrics, else record
+       an explicit SKIP with logs (never faked)
+   11. stop pgrust and exporter; healthcheck exit 2, watcher healthcheck=2
+       via node_exporter + Prometheus node job, /metrics refused,
+       Prometheus up==0, PgrustInstanceDown firing and delivered by real
+       Alertmanager to the local webhook receiver (payload evidence)
+   12. restart pgrust + exporter; watcher healthcheck=0 again and
+       Alertmanager delivers a resolved notification
+   13. write summary.txt and evidence under $EVIDENCE_DIR; remove containers/temp
        unless --keep
 EOF
   exit 0
@@ -266,7 +314,7 @@ require_host_tools() {
 
 check_images() {
   local ref
-  for ref in "$IMAGE_RUNTIME" "$IMAGE_PROMETHEUS" "$IMAGE_EXPORTER"; do
+  for ref in "$IMAGE_RUNTIME" "$IMAGE_PROMETHEUS" "$IMAGE_EXPORTER" "$IMAGE_NODE" "$IMAGE_ALERTMANAGER" "$IMAGE_PGTOOLS"; do
     if ! ensure_image "$ref"; then
       die "required pinned local image is missing: $ref (refusing unpinned pull; use --allow-pull to pull this exact digest)"
     fi
@@ -286,22 +334,27 @@ if [[ "$MODE" = "check" ]]; then
   echo "  runtime image: $IMAGE_RUNTIME"
   echo "  prometheus image: $IMAGE_PROMETHEUS ($(docker image inspect --format '{{.Id}}' "$IMAGE_PROMETHEUS"))"
   echo "  exporter image: $IMAGE_EXPORTER ($(docker image inspect --format '{{.Id}}' "$IMAGE_EXPORTER"))"
+  echo "  node_exporter image: $IMAGE_NODE ($(docker image inspect --format '{{.Id}}' "$IMAGE_NODE"))"
+  echo "  alertmanager image: $IMAGE_ALERTMANAGER ($(docker image inspect --format '{{.Id}}' "$IMAGE_ALERTMANAGER"))"
+  echo "  pgtools image: $IMAGE_PGTOOLS ($(docker image inspect --format '{{.Id}}' "$IMAGE_PGTOOLS"))"
   echo "  host python: $(python3 --version 2>&1)"
   exit 0
 fi
 
 preflight
 
-RUN_ID="w178-obs-$(date -u +%Y%m%d%H%M%S)-$$"
+RUN_ID="w195-obs-$(date -u +%Y%m%d%H%M%S)-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-observability.XXXXXX")"
 chmod 755 "$WORK_DIR"
 CERTS_DIR="$WORK_DIR/certs"
 CONFIG_DIR="$WORK_DIR/config"
 PROM_DATA_DIR="$WORK_DIR/prom-data"
 mkdir -p "$CERTS_DIR" "$CONFIG_DIR" "$PROM_DATA_DIR" \
-  "$WORK_DIR/out/evidence" "$WORK_DIR/out/logs"
+  "$WORK_DIR/out/evidence" "$WORK_DIR/out/logs" \
+  "$WORK_DIR/textfile" "$WORK_DIR/standby-host" "$WORK_DIR/am-data"
 chmod 755 "$CERTS_DIR" "$CONFIG_DIR"
-chmod 777 "$PROM_DATA_DIR" "$WORK_DIR/out" "$WORK_DIR/out/evidence" "$WORK_DIR/out/logs"
+chmod 777 "$PROM_DATA_DIR" "$WORK_DIR/out" "$WORK_DIR/out/evidence" "$WORK_DIR/out/logs" \
+  "$WORK_DIR/textfile" "$WORK_DIR/standby-host" "$WORK_DIR/am-data"
 
 mkdir -p "$EVIDENCE_DIR/evidence" "$EVIDENCE_DIR/logs" "$EVIDENCE_DIR/config"
 
@@ -324,10 +377,12 @@ cleanup() {
     [[ -n "$PGRUST_CTR" ]] && echo "  container: $PGRUST_CTR"
     [[ -n "$EXPORTER_CTR" ]] && echo "  container: $EXPORTER_CTR"
     [[ -n "$PROM_CTR" ]] && echo "  container: $PROM_CTR"
+    [[ -n "$NODE_CTR" ]] && echo "  container: $NODE_CTR"
+    [[ -n "$ALERTMGR_CTR" ]] && echo "  container: $ALERTMGR_CTR"
     [[ -n "$WORK_DIR" ]] && echo "  work dir: $WORK_DIR"
   else
     local c
-    for c in "$PROM_CTR" "$EXPORTER_CTR" "$PGRUST_CTR"; do
+    for c in "$PROM_CTR" "$EXPORTER_CTR" "$NODE_CTR" "$ALERTMGR_CTR" "$PGRUST_CTR"; do
       [[ -n "$c" ]] && docker rm -f "$c" >/dev/null 2>&1
     done
     [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
@@ -390,11 +445,21 @@ run_check() {
     -e AUX_URL="https://127.0.0.1:$AUX_PORT" \
     -e PROM_URL="http://127.0.0.1:$PROM_PORT" \
     -e EXPORTER_URL="http://127.0.0.1:$EXPORTER_PORT" \
+    -e NODE_URL="http://127.0.0.1:$NODE_PORT" \
+    -e ALERTMGR_URL="http://127.0.0.1:$ALERTMGR_PORT" \
+    -e STANDBY_SOCKET_DIR=/tmp/pgrust-standby-run \
+    -e STANDBY_PORT="$STANDBY_PORT" \
+    -e PRIMARY_SOCKET_DIR=/tmp/pgrust-run \
+    -e PRIMARY_PORT="$SERVER_PORT" \
     -e DRILL_CLUSTER="$DRILL_CLUSTER" \
     -e DRILL_INSTANCE="$DRILL_INSTANCE" \
     -e DRILL_INCARNATION="$DRILL_INCARNATION" \
     -e OBSERVE_SECONDS="$OBSERVE_SECONDS" \
-    "$PGRUST_CTR" /bin/bash /repo/deploy/monitoring/live_observability_check.sh "$phase"
+    "$PGRUST_CTR" /bin/bash /repo/deploy/monitoring/live_observability_check.sh "$phase" || {
+      local rc=$?
+      sync_out
+      return "$rc"
+    }
   sync_out
 }
 
@@ -413,6 +478,10 @@ run_check() {
   echo "runtime_image=$IMAGE_RUNTIME id=$(docker image inspect --format '{{.Id}}' "$IMAGE_RUNTIME")"
   echo "prometheus_image=$IMAGE_PROMETHEUS id=$(docker image inspect --format '{{.Id}}' "$IMAGE_PROMETHEUS")"
   echo "exporter_image=$IMAGE_EXPORTER id=$(docker image inspect --format '{{.Id}}' "$IMAGE_EXPORTER")"
+  echo "node_exporter_image=$IMAGE_NODE id=$(docker image inspect --format '{{.Id}}' "$IMAGE_NODE")"
+  echo "alertmanager_image=$IMAGE_ALERTMANAGER id=$(docker image inspect --format '{{.Id}}' "$IMAGE_ALERTMANAGER")"
+  echo "pgtools_image=$IMAGE_PGTOOLS id=$(docker image inspect --format '{{.Id}}' "$IMAGE_PGTOOLS")"
+  echo "live_rules=test copy of alerts.yml with PgrustInstanceDown for: 0s (production for: 2m unchanged)"
   echo "alerts_sha256=$(sha256_file "$ROOT_DIR/deploy/monitoring/alerts.yml")"
   echo "host_python=$(python3 --version 2>&1)"
 } > "$EVIDENCE_DIR/env.txt"
@@ -473,6 +542,8 @@ docker run -d --name "$PGRUST_CTR" --network none \
   -v "$ROOT_DIR:/repo:ro" \
   -v "$CERTS_DIR:/certs:ro" \
   -v "$WORK_DIR/out:/out" \
+  -v "$WORK_DIR/textfile:/textfile" \
+  -v "$WORK_DIR/standby-host:/standby-host" \
   --entrypoint /bin/bash "$IMAGE_RUNTIME" -c 'sleep 3600' >/dev/null
 
 docker exec -u 0 -e ARTIFACT_KIND="$ARTIFACT_KIND" -e ARTIFACT_FILE="$ARTIFACT_FILE" \
@@ -488,11 +559,11 @@ chmod -R a+rX /opt/pgrust
 mkdir -p /tmp/pgrust-home /tmp/pgrust-data /tmp/pgrust-run /tmp/pgrust-logs \
   /tmp/pgrust-artifacts /tmp/pgrust-reports /tmp/pgrust-monitor \
   /tmp/pgrust-default-home /tmp/pgrust-default-data /tmp/pgrust-default-run \
-  /tmp/pgrust-default-logs
+  /tmp/pgrust-default-logs /tmp/pgrust-standby-run /tmp/pgrust-standby-home /tmp/pgrust-standby-logs
 chown -R 65534:65534 /tmp/pgrust-home /tmp/pgrust-data /tmp/pgrust-run \
   /tmp/pgrust-logs /tmp/pgrust-artifacts /tmp/pgrust-reports /tmp/pgrust-monitor \
   /tmp/pgrust-default-home /tmp/pgrust-default-data /tmp/pgrust-default-run \
-  /tmp/pgrust-default-logs
+  /tmp/pgrust-default-logs /tmp/pgrust-standby-run /tmp/pgrust-standby-home /tmp/pgrust-standby-logs
 ' > "$EVIDENCE_DIR/logs/container-setup.log" 2>&1
 
 note "validating default pgrust.instance_aux=off behavior"
@@ -722,7 +793,7 @@ PY
 
 note "running live pgrust_metrics_watcher.sh --once"
 exec_pgrust /bin/bash /repo/deploy/monitoring/pgrust_metrics_watcher.sh --once \
-  --output /tmp/pgrust-monitor/pgrust_watcher.prom \
+  --output /textfile/pgrust_watcher.prom \
   --state-file /tmp/pgrust-monitor/state.json \
   --data-dir /tmp/pgrust-data \
   --log-dir /tmp/pgrust-logs \
@@ -737,7 +808,7 @@ exec_pgrust /bin/bash /repo/deploy/monitoring/pgrust_metrics_watcher.sh --once \
   --healthcheck-arg=--psql=/opt/pgrust/bin/psql \
   --tls-cert=server=/certs/server.crt \
   > "$EVIDENCE_DIR/logs/watcher.log" 2>&1
-docker exec -u nobody "$PGRUST_CTR" cat /tmp/pgrust-monitor/pgrust_watcher.prom \
+docker exec -u nobody "$PGRUST_CTR" cat /textfile/pgrust_watcher.prom \
   > "$EVIDENCE_DIR/evidence/watcher-metrics.prom"
 python3 - "$EVIDENCE_DIR/evidence" "$SERVER_PORT" <<'PY'
 import re
@@ -785,14 +856,45 @@ assert values("pgrust_disk_used_percent"), "disk gauge missing"
 )
 PY
 
+# Textfile atomicity/perms evidence: the watcher writes a temp file in the
+# same directory, fsyncs, fchmod 0644 and os.replace()s it (state file is
+# 0600). 0644 (not 0600) is required so the node_exporter user can read it;
+# the temp name (.pgrust-watcher.*) is never a *.prom file and must not be
+# left behind after a successful run.
+{
+  echo "watcher_textfile_mode=$(docker exec -u nobody "$PGRUST_CTR" stat -c %a /textfile/pgrust_watcher.prom)"
+  echo "watcher_state_mode=$(docker exec -u nobody "$PGRUST_CTR" stat -c %a /tmp/pgrust-monitor/state.json)"
+  echo "textfile_dir_listing:"
+  docker exec -u nobody "$PGRUST_CTR" ls -la /textfile
+  if docker exec -u nobody "$PGRUST_CTR" bash -c 'ls /textfile/.pgrust-watcher.* >/dev/null 2>&1'; then
+    echo "FAIL: leftover watcher temp file in textfile dir" >&2
+    exit 1
+  fi
+  echo "watcher_temp_leftovers=0"
+} > "$EVIDENCE_DIR/evidence/watcher-textfile-perms.txt" 2>&1
+grep -q '^watcher_textfile_mode=644$' "$EVIDENCE_DIR/evidence/watcher-textfile-perms.txt"
+grep -q '^watcher_state_mode=600$' "$EVIDENCE_DIR/evidence/watcher-textfile-perms.txt"
+grep -q '^watcher_temp_leftovers=0$' "$EVIDENCE_DIR/evidence/watcher-textfile-perms.txt"
+
 # ---------------------------------------------------------------------------
 # Native mTLS HTTP endpoint validation (curl)
 # ---------------------------------------------------------------------------
 run_check native
 
 # ---------------------------------------------------------------------------
-# postgres_exporter and Prometheus
+# node_exporter (real textfile collector) and postgres_exporter
 # ---------------------------------------------------------------------------
+note "starting node_exporter container $RUN_ID-node-exporter (textfile collector)"
+NODE_CTR="${RUN_ID}-node-exporter"
+docker run -d --name "$NODE_CTR" --network "container:$PGRUST_CTR" \
+  --label "w178-observability-drill=$RUN_ID" \
+  -v "$WORK_DIR/textfile:/textfile:ro" \
+  "$IMAGE_NODE" \
+  --web.listen-address="127.0.0.1:$NODE_PORT" \
+  --collector.textfile.directory=/textfile >/dev/null
+
+run_check node-exporter
+
 note "starting postgres_exporter container $RUN_ID-exporter"
 printf 'pgrust_monitor\n' > "$WORK_DIR/exporter-user"
 chmod 644 "$WORK_DIR/exporter-user"
@@ -807,13 +909,128 @@ docker run -d --name "$EXPORTER_CTR" --network "container:$PGRUST_CTR" \
   --datasource.user-file=/auth/user \
   --web.listen-address="127.0.0.1:$EXPORTER_PORT" >/dev/null
 
+# Live TEST COPY of the alert rules: identical to production alerts.yml
+# except PgrustInstanceDown `for: 2m` -> `for: 0s`, so the drill can observe
+# a real firing + Alertmanager notification without waiting 2 minutes.
+# Production alerts.yml is never modified (offline tests assert for: 2m)
+# and is promtool check-rules + unit-tested below on the shipped file.
+python3 - "$ROOT_DIR/deploy/monitoring/alerts.yml" "$CONFIG_DIR/alerts-live-test.yml" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+lines = src.read_text(encoding="utf-8").splitlines(keepends=True)
+out = []
+replaced = 0
+in_target = False
+for line in lines:
+    if line.strip() == "- alert: PgrustInstanceDown":
+        in_target = True
+    elif in_target and line.strip().startswith("- alert:"):
+        in_target = False
+    if in_target and line.strip() == "for: 2m" and replaced == 0:
+        indent = line[: len(line) - len(line.lstrip())]
+        line = indent + "for: 0s # LIVE TEST COPY override (production: 2m)\n"
+        replaced += 1
+    out.append(line)
+assert replaced == 1, "expected exactly one PgrustInstanceDown for: 2m, replaced %d" % replaced
+header = (
+    "# LIVE TEST COPY GENERATED BY live_observability_drill.sh -- DO NOT DEPLOY.\n"
+    "# Only change vs deploy/monitoring/alerts.yml: PgrustInstanceDown for: 0s\n"
+    "# (production for: 2m). Generated from the shipped alerts.yml at drill start.\n"
+)
+dst.write_text(header + "".join(out), encoding="utf-8")
+PY
+chmod 644 "$CONFIG_DIR/alerts-live-test.yml"
+cp "$CONFIG_DIR/alerts-live-test.yml" "$EVIDENCE_DIR/config/alerts-live-test.yml"
+
+cat > "$CONFIG_DIR/alertmanager.yml" <<EOF
+global:
+  resolve_timeout: 10s
+route:
+  receiver: webhook
+  group_by: [alertname]
+  group_wait: 1s
+  group_interval: 2s
+  repeat_interval: 1m
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: http://127.0.0.1:$WEBHOOK_PORT/hook
+        send_resolved: true
+EOF
+chmod 644 "$CONFIG_DIR/alertmanager.yml"
+cp "$CONFIG_DIR/alertmanager.yml" "$EVIDENCE_DIR/config/alertmanager.yml"
+
+docker run --rm --entrypoint /bin/amtool \
+  -v "$CONFIG_DIR:/cfg:ro" \
+  "$IMAGE_ALERTMANAGER" check-config /cfg/alertmanager.yml \
+  > "$EVIDENCE_DIR/logs/amtool-check-config.log" 2>&1 || {
+    cat "$EVIDENCE_DIR/logs/amtool-check-config.log" >&2
+    die "amtool check-config failed"
+  }
+
+note "starting loopback webhook receiver inside pgrust container (port $WEBHOOK_PORT)"
+docker exec -d -u nobody \
+  -e WEBHOOK_PORT="$WEBHOOK_PORT" \
+  -e WEBHOOK_OUTPUT=/out/evidence/alertmanager-webhook-payloads.jsonl \
+  "$PGRUST_CTR" python3 /repo/deploy/monitoring/alertmanager_webhook_receiver.py \
+  > "$EVIDENCE_DIR/logs/webhook-receiver-start.log" 2>&1 || true
+webhook_ready=0
+for _ in $(seq 1 40); do
+  if docker exec -u nobody "$PGRUST_CTR" \
+      curl -sS --fail --max-time 2 "http://127.0.0.1:$WEBHOOK_PORT/healthz" >/dev/null 2>&1; then
+    webhook_ready=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$webhook_ready" -ne 1 ]]; then
+  die "webhook receiver did not become ready on 127.0.0.1:$WEBHOOK_PORT"
+fi
+echo "webhook receiver ready: http://127.0.0.1:$WEBHOOK_PORT/healthz" \
+  > "$EVIDENCE_DIR/logs/webhook-receiver-ready.txt"
+
+note "starting Alertmanager container $RUN_ID-alertmanager (shared loopback netns)"
+ALERTMGR_CTR="${RUN_ID}-alertmanager"
+docker run -d --name "$ALERTMGR_CTR" --network "container:$PGRUST_CTR" \
+  --label "w178-observability-drill=$RUN_ID" \
+  -v "$CONFIG_DIR:/cfg:ro" \
+  -v "$WORK_DIR/am-data:/alertmanager" \
+  "$IMAGE_ALERTMANAGER" \
+  --config.file=/cfg/alertmanager.yml \
+  --storage.path=/alertmanager \
+  --web.listen-address="127.0.0.1:$ALERTMGR_PORT" \
+  --web.external-url="http://127.0.0.1:$ALERTMGR_PORT" \
+  --cluster.listen-address= >/dev/null
+
+am_ready=0
+for _ in $(seq 1 40); do
+  if docker exec -u nobody "$PGRUST_CTR" \
+      curl -sS --fail --max-time 2 "http://127.0.0.1:$ALERTMGR_PORT/-/ready" >/dev/null 2>&1; then
+    am_ready=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$am_ready" -ne 1 ]]; then
+  docker logs "$ALERTMGR_CTR" > "$EVIDENCE_DIR/logs/alertmanager.log" 2>&1 || true
+  cat "$EVIDENCE_DIR/logs/alertmanager.log" >&2
+  die "Alertmanager did not become ready on 127.0.0.1:$ALERTMGR_PORT"
+fi
+docker logs "$ALERTMGR_CTR" > "$EVIDENCE_DIR/logs/alertmanager-startup.log" 2>&1 || true
+
 cat > "$CONFIG_DIR/prometheus.yml" <<EOF
 global:
   scrape_interval: 2s
   scrape_timeout: 1500ms
   evaluation_interval: 2s
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['127.0.0.1:$ALERTMGR_PORT']
 rule_files:
-  - /repo/deploy/monitoring/alerts.yml
+  - /cfg/alerts-live-test.yml
 scrape_configs:
   - job_name: pgrust-aux
     honor_labels: true
@@ -829,6 +1046,9 @@ scrape_configs:
   - job_name: pgrust
     static_configs:
       - targets: ['127.0.0.1:$EXPORTER_PORT']
+  - job_name: node
+    static_configs:
+      - targets: ['127.0.0.1:$NODE_PORT']
 EOF
 chmod 644 "$CONFIG_DIR/prometheus.yml"
 cp "$CONFIG_DIR/prometheus.yml" "$EVIDENCE_DIR/config/prometheus.yml"
@@ -837,12 +1057,12 @@ note "starting Prometheus container $RUN_ID-prometheus (shared loopback netns)"
 PROM_CTR="${RUN_ID}-prometheus"
 docker run -d --name "$PROM_CTR" --network "container:$PGRUST_CTR" \
   --label "w178-observability-drill=$RUN_ID" \
-  -v "$CONFIG_DIR/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+  -v "$CONFIG_DIR:/cfg:ro" \
   -v "$ROOT_DIR:/repo:ro" \
   -v "$CERTS_DIR:/certs:ro" \
   -v "$PROM_DATA_DIR:/prometheus" \
   "$IMAGE_PROMETHEUS" \
-  --config.file=/etc/prometheus/prometheus.yml \
+  --config.file=/cfg/prometheus.yml \
   --storage.tsdb.path=/prometheus \
   --storage.tsdb.retention.time=1h \
   --web.listen-address="127.0.0.1:$PROM_PORT" >/dev/null
@@ -872,6 +1092,34 @@ set -e
 if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 39 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules.log"; then
   cat "$EVIDENCE_DIR/logs/promtool-check-rules.log" >&2
   die "promtool check rules failed or did not find 39 rules"
+fi
+
+# The live test copy must also be valid rules (same 39 rules, for: 0s only
+# on PgrustInstanceDown) -- production alerts.yml above stays for: 2m.
+set +e
+docker run --rm --entrypoint /bin/promtool \
+  -v "$CONFIG_DIR:/cfg:ro" \
+  "$IMAGE_PROMETHEUS" check rules /cfg/alerts-live-test.yml \
+  > "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log" 2>&1
+promtool_rc=$?
+set -e
+if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 39 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log"; then
+  cat "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log" >&2
+  die "promtool check rules (live test copy) failed or did not find 39 rules"
+fi
+
+# Watcher textfile through promtool as well (node_exporter serves exactly
+# this file; check metrics strict must parse it cleanly).
+set +e
+docker run --rm -i --entrypoint /bin/promtool "$IMAGE_PROMETHEUS" \
+  check metrics --lint=none --extended \
+  < "$EVIDENCE_DIR/evidence/watcher-metrics.prom" \
+  > "$EVIDENCE_DIR/logs/promtool-check-metrics-watcher.log" 2>&1
+promtool_rc=$?
+set -e
+if [[ "$promtool_rc" -ne 0 ]]; then
+  cat "$EVIDENCE_DIR/logs/promtool-check-metrics-watcher.log" >&2
+  die "promtool check metrics on watcher textfile failed (rc=$promtool_rc)"
 fi
 
 set +e
@@ -916,6 +1164,74 @@ run_check prometheus-healthy
 run_check prometheus-observe
 
 # ---------------------------------------------------------------------------
+# Best-effort physical standby replication metrics (PG18 pg_basebackup from
+# the pinned postgres tools image -- the pgrust tarball ships no
+# pg_basebackup -- then a pgrust hot standby in the same container/netns).
+# This block is deliberately best-effort: any failure is recorded as an
+# explicit SKIP with logs and the drill continues; metrics are never faked.
+# ---------------------------------------------------------------------------
+note "attempting physical standby replication metrics (best-effort)"
+STANDBY_STATUS="SKIP (not attempted)"
+set +e
+standby_rc=0
+(
+  set -e
+  docker exec -u nobody "$PGRUST_CTR" /bin/bash -c '
+    grep -q "host replication all 127.0.0.1/32" /tmp/pgrust-data/pg_hba.conf 2>/dev/null \
+      || echo "host replication all 127.0.0.1/32 trust" >> /tmp/pgrust-data/pg_hba.conf
+  ' > "$EVIDENCE_DIR/logs/standby-hba.log" 2>&1 || exit 11
+  # pg_stat_replication rows are only visible to superusers / roles with the
+  # REPLICATION attribute, so grant it to the exporter role in this
+  # disposable drill (otherwise streaming standbys are invisible to the
+  # exporter and pgrust_replication_* stay 0/absent).
+  exec_pgrust /opt/pgrust/bin/psql -X -q -h /tmp/pgrust-run -p "$SERVER_PORT" \
+    -U postgres -d postgres \
+    -c 'SELECT pg_reload_conf()' \
+    -c 'ALTER ROLE pgrust_monitor REPLICATION' \
+    >> "$EVIDENCE_DIR/logs/standby-hba.log" 2>&1 || exit 12
+  docker run --rm --network "container:$PGRUST_CTR" --user 65534:65534 \
+    -v "$WORK_DIR/standby-host:/standby-host" \
+    "$IMAGE_PGTOOLS" \
+    pg_basebackup -h 127.0.0.1 -p "$SERVER_PORT" -U postgres \
+    -d "host=127.0.0.1 port=$SERVER_PORT user=postgres application_name=w195_standby" \
+    -X stream -R -D /standby-host/data \
+    > "$EVIDENCE_DIR/logs/standby-basebackup.log" 2>&1 || exit 13
+  docker exec -u nobody "$PGRUST_CTR" /bin/bash -c '
+    : > /standby-host/data/standby.signal
+    cat /standby-host/data/postgresql.auto.conf
+  ' > "$EVIDENCE_DIR/logs/standby-auto-conf.txt" 2>&1 || exit 14
+  grep -q 'primary_conninfo' "$EVIDENCE_DIR/logs/standby-auto-conf.txt" || exit 15
+  docker exec -d -u nobody \
+    -e HOME=/tmp/pgrust-standby-home \
+    -e PGRUST_PGSHAREDIR=/opt/pgrust/bin/share \
+    -e RUST_MIN_STACK=33554432 \
+    "$PGRUST_CTR" /bin/bash -c 'cd /tmp; ulimit -s 65520; exec /opt/pgrust/bin/postgres -D /standby-host/data -c listen_addresses=127.0.0.1 -c port='"$STANDBY_PORT"' -c unix_socket_directories=/tmp/pgrust-standby-run -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB -c logging_collector=off >>/tmp/pgrust-standby-logs/server.log 2>&1' \
+    || exit 16
+  wait_for_psql /tmp/pgrust-standby-run "$STANDBY_PORT" /standby-host/data /tmp/pgrust-standby-logs/server.log || exit 17
+  run_check standby || exit 18
+  grep -q 'standby PASS' "$EVIDENCE_DIR/evidence/standby-validation.txt" || exit 19
+) || standby_rc=$?
+docker exec -u nobody "$PGRUST_CTR" cat /tmp/pgrust-standby-logs/server.log \
+  > "$EVIDENCE_DIR/logs/standby-server.log" 2>/dev/null || true
+# Always stop the standby before the primary so exporter metrics settle.
+stop_pgrust_cluster /standby-host/data || true
+if [[ "$standby_rc" -eq 0 ]]; then
+  STANDBY_STATUS="PASS (pg_basebackup clone streaming; streaming=1, lag gauge present, wal_receiver=streaming)"
+else
+  STANDBY_STATUS="SKIP (standby attempt failed rc=$standby_rc; see logs/standby-*.log -- exact blocker recorded, synthetic promtool coverage retained)"
+  {
+    echo "standby_status=$STANDBY_STATUS"
+    echo "--- standby-basebackup.log tail ---"
+    tail -20 "$EVIDENCE_DIR/logs/standby-basebackup.log" 2>/dev/null || true
+    echo "--- standby-server.log tail ---"
+    tail -20 "$EVIDENCE_DIR/logs/standby-server.log" 2>/dev/null || true
+  } > "$EVIDENCE_DIR/evidence/standby-blocker.txt"
+fi
+echo "standby_status=$STANDBY_STATUS" > "$EVIDENCE_DIR/evidence/standby-status.txt"
+set -e
+note "standby replication metrics: $STANDBY_STATUS"
+
+# ---------------------------------------------------------------------------
 # Fault/down state: stop pgrust, validate unhealthy healthcheck and alerts
 # ---------------------------------------------------------------------------
 note "stopping pgrust server and validating unhealthy/down transitions"
@@ -958,7 +1274,7 @@ assert checks["sql"]["status"] == "crit", checks.get("sql")
 PY
 
 exec_pgrust /bin/bash /repo/deploy/monitoring/pgrust_metrics_watcher.sh --once \
-  --output /tmp/pgrust-monitor/pgrust_watcher.prom \
+  --output /textfile/pgrust_watcher.prom \
   --state-file /tmp/pgrust-monitor/state.json \
   --data-dir /tmp/pgrust-data \
   --log-dir /tmp/pgrust-logs \
@@ -973,7 +1289,7 @@ exec_pgrust /bin/bash /repo/deploy/monitoring/pgrust_metrics_watcher.sh --once \
   --healthcheck-arg=--psql=/opt/pgrust/bin/psql \
   --tls-cert=server=/certs/server.crt \
   > "$EVIDENCE_DIR/logs/watcher-after-stop.log" 2>&1
-docker exec -u nobody "$PGRUST_CTR" cat /tmp/pgrust-monitor/pgrust_watcher.prom \
+docker exec -u nobody "$PGRUST_CTR" cat /textfile/pgrust_watcher.prom \
   > "$EVIDENCE_DIR/evidence/watcher-metrics-unhealthy.prom"
 if ! grep -q '^pgrust_healthcheck_exit_code 2$' "$EVIDENCE_DIR/evidence/watcher-metrics-unhealthy.prom"; then
   cat "$EVIDENCE_DIR/evidence/watcher-metrics-unhealthy.prom" >&2
@@ -981,11 +1297,65 @@ if ! grep -q '^pgrust_healthcheck_exit_code 2$' "$EVIDENCE_DIR/evidence/watcher-
 fi
 
 run_check native-down
+run_check node-exporter-down
 
 note "stopping postgres_exporter to force Prometheus target down"
 docker rm -f "$EXPORTER_CTR" >/dev/null 2>&1 || true
 EXPORTER_CTR=""
 run_check prometheus-down
+run_check alertmanager-firing
+docker logs "$ALERTMGR_CTR" > "$EVIDENCE_DIR/logs/alertmanager.log" 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# Recovery: restart primary + exporter, watcher back to 0, alert resolves
+# ---------------------------------------------------------------------------
+note "restarting pgrust primary and postgres_exporter for recovery/resolution"
+docker exec -d -u nobody \
+  -e HOME=/tmp/pgrust-home \
+  -e PGRUST_PGSHAREDIR=/opt/pgrust/bin/share \
+  -e RUST_MIN_STACK=33554432 \
+  "$PGRUST_CTR" /bin/bash -c 'cd /tmp; ulimit -s 65520; exec /opt/pgrust/bin/postgres -D /tmp/pgrust-data -c listen_addresses=127.0.0.1 -c port='"$SERVER_PORT"' -c unix_socket_directories=/tmp/pgrust-run -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB -c max_connections=100 -c logging_collector=off -c log_min_duration_statement=0 -c pgrust.instance_aux=on -c pgrust.instance_aux_listen=127.0.0.1:'"$AUX_PORT"' -c pgrust.instance_aux_cert_file=/certs/server.crt -c pgrust.instance_aux_key_file=/certs/server.key -c pgrust.instance_aux_ca_file=/certs/ca.crt -c pgrust.instance_aux_admin_identities=w178-admin -c pgrust.instance_aux_cluster='"$DRILL_CLUSTER"' -c pgrust.instance_aux_instance='"$DRILL_INSTANCE"' -c pgrust.instance_aux_incarnation='"$DRILL_INCARNATION"' >>/tmp/pgrust-logs/server-recovery.log 2>&1'
+wait_for_psql /tmp/pgrust-run "$SERVER_PORT" /tmp/pgrust-data /tmp/pgrust-logs/server-recovery.log
+
+EXPORTER_CTR="${RUN_ID}-exporter"
+docker run -d --name "$EXPORTER_CTR" --network "container:$PGRUST_CTR" \
+  --label "w178-observability-drill=$RUN_ID" \
+  -v "$ROOT_DIR:/repo:ro" \
+  -v "$WORK_DIR/exporter-user:/auth/user:ro" \
+  "$IMAGE_EXPORTER" \
+  --extend.query-path=/repo/deploy/monitoring/postgres_exporter.yml \
+  --datasource.uri="127.0.0.1:$SERVER_PORT/postgres?sslmode=disable" \
+  --datasource.user-file=/auth/user \
+  --web.listen-address="127.0.0.1:$EXPORTER_PORT" >/dev/null
+
+exec_pgrust /bin/bash /repo/deploy/monitoring/pgrust_metrics_watcher.sh --once \
+  --output /textfile/pgrust_watcher.prom \
+  --state-file /tmp/pgrust-monitor/state.json \
+  --data-dir /tmp/pgrust-data \
+  --log-dir /tmp/pgrust-logs \
+  --artifact-dir /tmp/pgrust-artifacts \
+  --report-dir /tmp/pgrust-reports \
+  --healthcheck-script /repo/deploy/monitoring/healthcheck.sh \
+  --healthcheck-arg=--data-dir=/tmp/pgrust-data \
+  --healthcheck-arg=--socket-dir=/tmp/pgrust-run \
+  --healthcheck-arg=--port="$SERVER_PORT" \
+  --healthcheck-arg=--user=postgres \
+  --healthcheck-arg=--database=postgres \
+  --healthcheck-arg=--psql=/opt/pgrust/bin/psql \
+  --tls-cert=server=/certs/server.crt \
+  > "$EVIDENCE_DIR/logs/watcher-recovery.log" 2>&1
+docker exec -u nobody "$PGRUST_CTR" cat /textfile/pgrust_watcher.prom \
+  > "$EVIDENCE_DIR/evidence/watcher-metrics-recovered.prom"
+if ! grep -q '^pgrust_healthcheck_exit_code 0$' "$EVIDENCE_DIR/evidence/watcher-metrics-recovered.prom"; then
+  cat "$EVIDENCE_DIR/evidence/watcher-metrics-recovered.prom" >&2
+  die "watcher did not return to pgrust_healthcheck_exit_code 0 after recovery"
+fi
+
+run_check node-exporter
+run_check alertmanager-resolved
+docker logs "$ALERTMGR_CTR" > "$EVIDENCE_DIR/logs/alertmanager-recovery.log" 2>&1 || true
+docker exec -u nobody "$PGRUST_CTR" cat /tmp/pgrust-logs/server-recovery.log \
+  > "$EVIDENCE_DIR/logs/server-recovery.log" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Summary
@@ -997,13 +1367,20 @@ run_check prometheus-down
   echo "artifact=$ARTIFACT_DIR"
   echo "artifact_sha256=$ARTIFACT_SHA256"
   echo "columnar_workload=$COLUMNAR_STATUS"
+  echo "standby_replication=$STANDBY_STATUS"
   echo "observe_seconds=$OBSERVE_SECONDS"
+  echo "node_exporter_image=$IMAGE_NODE"
+  echo "alertmanager_image=$IMAGE_ALERTMANAGER"
+  echo "live_rules=test copy (PgrustInstanceDown for: 0s); production alerts.yml for: 2m unchanged"
   echo "--- validation summaries ---"
   for f in default-off-validation.txt healthcheck-validation.txt watcher-validation.txt \
            native-metrics-validation.txt rejections-validation.txt \
-           exporter-validation.txt prometheus-healthy-validation.txt \
+           exporter-validation.txt node-exporter-validation.txt \
+           node-exporter-validation-down.txt standby-validation.txt \
+           prometheus-healthy-validation.txt \
            prometheus-observe-validation.txt healthcheck-after-stop-validation.txt \
-           prometheus-down-validation.txt; do
+           prometheus-down-validation.txt alertmanager-firing-validation.txt \
+           alertmanager-resolved-validation.txt; do
     if [[ -f "$EVIDENCE_DIR/evidence/$f" ]]; then
       cat "$EVIDENCE_DIR/evidence/$f"
     else
