@@ -358,6 +358,31 @@ This remains a local operator hook/filesystem mode, not an external
 KMS/HSM/AEAD or cloud object-lock/WORM transport; scheduled cadence is
 unchanged and WAL/basebackup/globals encryption/offsite remain open.
 
+W210 adds encrypted WAL archive and verified immutable offsite delivery in
+`scripts/ops/wal_archive_crypt.sh` (`push`/`fetch`/`verify`, plus
+`--verify-archive`; details in [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md)
+§5.1.1): `push` streams completed WAL segments, timeline history, and
+PostgreSQL `.backup` history files through OpenSSL AES-256-CBC/PBKDF2
+(passphrase file only, no plaintext temp) into `<name>.enc` with an fsynced
+`wal-archive-manifest.tsv` (`pgrust-wal-archive-manifest-v1`, plaintext and
+ciphertext SHA-256/size, encryption/key metadata), idempotent re-push, and
+fail-closed conflict/symlink/traversal/partial-file refusal; `fetch` verifies
+hashes and atomically decrypts to the exact `restore_command` target with
+offsite fallback; `verify` is read-only fail-closed; `--offsite-dir
+--offsite-immutable` publishes verified 0444 objects plus an append-only
+`immutable-manifest.tsv` (optional `--offsite-chattr`, prune refused). 124
+offline cases pass in `scripts/ops/test_wal_archive_crypt.sh`; a disposable
+`postgres:18 --network none` non-root arm64 live run validated real PG18.7
+`archive_command`/`restore_command`, 5 encrypted archive/offsite objects with
+mode-0444 offsite manifests, verify PASS, two time-target PITR restores
+(marker inclusion/exclusion, promoted timeline 2, checkpoint), and
+wrong-passphrase/corrupt/missing/offsite-writable fail-closed negatives
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w210-wal-archive-crypt/`).
+Limits: passphrase-only (no KMS/HSM hook, no AEAD, no automatic WAL-archive
+key rotation), local 0444/append-only manifests are not cloud WORM/remote
+transport, and retention/transport/scheduled timer firing remain
+operator-managed/open.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,
