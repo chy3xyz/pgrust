@@ -50,6 +50,8 @@ EXPERIMENTAL_PGRUST_PITR=0
 PGRUST_BIN=${PITR_CADENCE_PGRUST_BIN:-}
 PGRUST_SHAREDIR=${PITR_CADENCE_PGRUST_SHAREDIR:-}
 REQUIRE_LIBRARY_EXTENSIONS=0
+EXPECT_PGRC_PARTS=${PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS:-}
+PGRC_EXPECT_OK=1
 MAX_AGE_SECONDS=${PITR_CADENCE_MAX_AGE_SECONDS:-86400}
 MAX_RPO_SECONDS=${PITR_CADENCE_MAX_RPO_SECONDS:-86400}
 MAX_RTO_SECONDS=${PITR_CADENCE_MAX_RTO_SECONDS:-}
@@ -265,6 +267,15 @@ PITR drill (enabled by default; skipped with --verify-only):
                           With --mode pgrust: require pgcrypto/hstore/uuid-ossp
                           extension controls in the pgrust share tree (full-
                           feature artifact check; not a load test).
+  --expect-pgrc-archive-parts N
+                          With --mode pgrust: assert the WAL archive(s) hold
+                          exactly N by-reference .pgrc archive parts
+                          (pgrust.pgrc_archive_parts=on fixture; N=0 asserts
+                          inline mode). Fail-closed exit 1 on mismatch in
+                          --check/--verify-only/full modes; recorded in the
+                          JSON report/history as expected/ok fields. Rejected
+                          with --mode native. Env:
+                          PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS.
   --target-time TIME      Recovery target timestamp (for example
                           '2026-12-24 12:00:00+00'). Mutually exclusive with
                           --target-lsn. 'now' is rejected because cadence must
@@ -536,6 +547,15 @@ while [ $# -gt 0 ]; do
             REQUIRE_LIBRARY_EXTENSIONS=1
             shift
             ;;
+        --expect-pgrc-archive-parts)
+            need_value "$1" "$#"
+            EXPECT_PGRC_PARTS=$2
+            shift 2
+            ;;
+        --expect-pgrc-archive-parts=*)
+            EXPECT_PGRC_PARTS=${1#*=}
+            shift
+            ;;
         --target-time|--recovery-target-time)
             need_value "$1" "$#"
             TARGET_TIME=$2
@@ -751,6 +771,9 @@ case "$MODE" in
         if [ -n "$PGRUST_SHAREDIR" ]; then
             usage_error "--pgrust-sharedir requires --mode pgrust"
         fi
+        if [ -n "$EXPECT_PGRC_PARTS" ]; then
+            usage_error "--expect-pgrc-archive-parts requires --mode pgrust"
+        fi
         ;;
     pgrust)
         if [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
@@ -774,6 +797,9 @@ if [ -n "$MAX_RTO_SECONDS" ] && ! is_uint "$MAX_RTO_SECONDS"; then
 fi
 if ! is_uint "$MAX_WAL_SCAN"; then
     usage_error "--max-wal-scan must be a non-negative integer, got '$MAX_WAL_SCAN'"
+fi
+if [ -n "$EXPECT_PGRC_PARTS" ] && ! is_uint "$EXPECT_PGRC_PARTS"; then
+    usage_error "--expect-pgrc-archive-parts must be a non-negative integer, got '$EXPECT_PGRC_PARTS'"
 fi
 if ! is_uint "$WAL_SEGMENT_SIZE" || [ "$WAL_SEGMENT_SIZE" -lt 1024 ]; then
     usage_error "--wal-segment-size must be an integer >= 1024, got '$WAL_SEGMENT_SIZE'"
@@ -1797,31 +1823,75 @@ walgen_parse_file() {
 }
 
 validate_pgrc_part() {
-    local file=$1 size rec magic off len
+    # Archived spool entries are not only Part files: a by-reference flush also
+    # archives its sidecars (PRCS magic at offset 32, payload_len at 24) and
+    # the bankstats plane (PRCB magic, version 1, meta_len at 32). Structural
+    # checks per kind (pgrc_format::{part,bankstats,sidecar}); byte-level
+    # CRC/content binding remains pg_checksums'/the loader's job.
+    local file=$1 size rec magic off len head8 ver meta payload kind
     size=$(file_size "$file" 2>/dev/null) || return 1
-    [ "$size" -ge 176 ] || return 1
-    if [ "$(head -c 8 "$file" 2>/dev/null || true)" != "PGRC2FMT" ]; then
-        return 1
+    head8=$(head -c 8 "$file" 2>/dev/null || true)
+    if [ "$head8" = "PGRC2FMT" ]; then
+        [ "$size" -ge 176 ] || return 1
+        if [ "$(tail -c 4 "$file" 2>/dev/null || true)" != "PRC2" ]; then
+            return 1
+        fi
+        rec=$(od -An -v -tu1 -j $((size - 16)) -N 16 "$file" 2>/dev/null | awk '
+            { for (i = 1; i <= NF; i++) b[n++] = $i }
+            function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+            function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+            END {
+                if (n < 16) { print "0 0 0"; exit }
+                magic = (b[12]==80 && b[13]==82 && b[14]==67 && b[15]==50)
+                printf "%d %.0f %.0f\n", magic, u64(0), u32(8)
+            }')
+        magic=${rec%% *}
+        rec=${rec#* }
+        off=${rec%% *}
+        len=${rec#* }
+        [ "$magic" = "1" ] || return 1
+        [ "$len" = "96" ] || return 1
+        [ "$((off + 96 + 16))" -le "$size" ] || return 1
+        return 0
     fi
-    if [ "$(tail -c 4 "$file" 2>/dev/null || true)" != "PRC2" ]; then
-        return 1
+    if [ "${head8:0:4}" = "PRCB" ]; then
+        [ "$size" -ge 48 ] || return 1
+        rec=$(od -An -v -tu1 -j 4 -N 36 "$file" 2>/dev/null | awk '
+            { for (i = 1; i <= NF; i++) b[n++] = $i }
+            function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+            function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+            END {
+                if (n < 36) { print "0 0"; exit }
+                printf "%d %.0f\n", u32(0), u64(28)
+            }')
+        ver=${rec%% *}
+        meta=${rec#* }
+        [ "$ver" = "1" ] || return 1
+        [ "$meta" -ge 48 ] 2>/dev/null || return 1
+        [ "$meta" -le "$size" ] || return 1
+        return 0
     fi
-    rec=$(od -An -v -tu1 -j $((size - 16)) -N 16 "$file" 2>/dev/null | awk '
+    [ "$size" -ge 52 ] || return 1
+    rec=$(od -An -v -tu1 -j 24 -N 24 "$file" 2>/dev/null | awk '
         { for (i = 1; i <= NF; i++) b[n++] = $i }
         function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
         function u64(o) { return u32(o) + u32(o+4)*4294967296 }
         END {
-            if (n < 16) { print "0 0 0"; exit }
-            magic = (b[12]==80 && b[13]==82 && b[14]==67 && b[15]==50)
-            printf "%d %.0f %.0f\n", magic, u64(0), u32(8)
+            if (n < 24) { print "0 0 0 0"; exit }
+            magic = (b[8]==80 && b[9]==82 && b[10]==67 && b[11]==83)
+            printf "%d %.0f %d %d\n", magic, u64(0), b[12] + b[13]*256, u32(16)
         }')
     magic=${rec%% *}
     rec=${rec#* }
-    off=${rec%% *}
-    len=${rec#* }
+    payload=${rec%% *}
+    rec=${rec#* }
+    kind=${rec%% *}
+    ver=${rec#* }
     [ "$magic" = "1" ] || return 1
-    [ "$len" = "96" ] || return 1
-    [ "$((off + 96 + 16))" -le "$size" ] || return 1
+    [ "$ver" = "1" ] || return 1
+    [ "$kind" -ge 1 ] 2>/dev/null || return 1
+    [ "$kind" -le 8 ] || return 1
+    [ "$((48 + payload + 4))" -eq "$size" ] || return 1
     return 0
 }
 
@@ -2189,7 +2259,7 @@ validate_wal_archive() {
                     continue
                 fi
                 if ! validate_pgrc_part "$entry"; then
-                    fail_check "wal-archive-pgrc" "pgrust .pgrc archive part is corrupt/truncated (expected PGRC2FMT header, PRC2 tail, valid 96-byte footer bounds): $entry"
+                    fail_check "wal-archive-pgrc" "pgrust .pgrc archive part is corrupt/truncated (expected PGRC2FMT/PRC2 part, PRCB bankstats, or PRCS sidecar structure): $entry"
                     continue
                 fi
                 if ! mtime=$(file_mtime "$entry"); then
@@ -2359,7 +2429,7 @@ $(printf '%s\n' "${PGRC_NAMES[@]}" | LC_ALL=C sort)
 EOF_PGRC
             PGRC_SHA=$(printf '%s' "$pgrc_sha_lines" | sha256_stdin 2>/dev/null || true)
             if [ "$ERROR_COUNT" -eq 0 ]; then
-                pass_check "wal-archive-pgrc" "validated $PGRC_COUNT pgrust .pgrc archive part(s) ($PGRC_BYTES bytes) with PGRC2FMT/PRC2 structure and archived segment prefixes"
+                pass_check "wal-archive-pgrc" "validated $PGRC_COUNT pgrust .pgrc archive part(s) ($PGRC_BYTES bytes) with PGRC2FMT/PRC2 part, PRCB bankstats, or PRCS sidecar structure and archived segment prefixes"
             fi
         elif [ "$MODE" = pgrust ]; then
             pass_check "wal-archive-pgrc" "no pgrust .pgrc by-reference archive parts present (inline WAL parts mode or heap-only basebackup)"
@@ -2492,6 +2562,19 @@ if [ -n "$BACKUP_DIR_RESOLVED" ]; then
 fi
 
 validate_wal_archive
+
+# By-reference .pgrc archive-part count assertion (W196): exact match required
+# when --expect-pgrc-archive-parts is given, so a missing archived part (or an
+# inline-mode fixture mistaken for by-reference) fails closed in every mode.
+if [ -n "$EXPECT_PGRC_PARTS" ]; then
+    if [ "$PGRC_COUNT" -eq "$EXPECT_PGRC_PARTS" ]; then
+        PGRC_EXPECT_OK=1
+        pass_check "pgrust-pgrc-archive-parts" "by-reference .pgrc archive parts match expectation: expected=$EXPECT_PGRC_PARTS found=$PGRC_COUNT"
+    else
+        PGRC_EXPECT_OK=0
+        fail_check "pgrust-pgrc-archive-parts" "by-reference .pgrc archive part count mismatch: expected=$EXPECT_PGRC_PARTS found=$PGRC_COUNT (missing/corrupt archived part or wrong fixture mode; refuse cadence)"
+    fi
+fi
 
 # Cross-check backup timeline history even if archive has no segments on T>1.
 if [ -n "$BASE_START_TIMELINE" ] && [ "$BASE_START_TIMELINE" -ge 2 ]; then
@@ -2793,8 +2876,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$ERROR_COUNT" -eq 0 ] && [ "$TOOL_OK" -eq 1 ]; then
         if [ "$MODE" = pgrust ]; then
-            printf '%s: PITR_CADENCE_PLAN_OK mode=%s flavor=pgrust experimental=true production_supported=false basebackup=%s wal_segments=%s walgen_stamps=%s pgrc_parts=%s base_age_seconds=%s archive_age_seconds=%s\n' \
-                "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "$WALGEN_COUNT" "$PGRC_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
+            printf '%s: PITR_CADENCE_PLAN_OK mode=%s flavor=pgrust experimental=true production_supported=false basebackup=%s wal_segments=%s walgen_stamps=%s pgrc_parts=%s pgrc_parts_expected=%s base_age_seconds=%s archive_age_seconds=%s\n' \
+                "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "$WALGEN_COUNT" "$PGRC_COUNT" "${EXPECT_PGRC_PARTS:-none}" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
         else
             printf '%s: PITR_CADENCE_PLAN_OK mode=%s basebackup=%s wal_segments=%s base_age_seconds=%s archive_age_seconds=%s\n' \
                 "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
@@ -2945,7 +3028,9 @@ write_json_report() {
             printf '    "walgen_sha256": %s,\n' "$(json_nullable_q "$WALGEN_SHA")"
             printf '    "pgrc_archive_parts": %s,\n' "$PGRC_COUNT"
             printf '    "pgrc_archive_bytes": %s,\n' "$PGRC_BYTES"
-            printf '    "pgrc_parts_sha256": %s\n' "$(json_nullable_q "$PGRC_SHA")"
+            printf '    "pgrc_parts_sha256": %s,\n' "$(json_nullable_q "$PGRC_SHA")"
+            printf '    "pgrc_archive_parts_expected": %s,\n' "$(json_nullable_num "$EXPECT_PGRC_PARTS")"
+            printf '    "pgrc_archive_parts_ok": %s\n' "$(json_b "$PGRC_EXPECT_OK")"
         else
             printf '    "mode": "native",\n'
             printf '    "enabled": false,\n'
@@ -2967,7 +3052,9 @@ write_json_report() {
             printf '    "walgen_sha256": null,\n'
             printf '    "pgrc_archive_parts": 0,\n'
             printf '    "pgrc_archive_bytes": 0,\n'
-            printf '    "pgrc_parts_sha256": null\n'
+            printf '    "pgrc_parts_sha256": null,\n'
+            printf '    "pgrc_archive_parts_expected": null,\n'
+            printf '    "pgrc_archive_parts_ok": true\n'
         fi
         printf '  },\n'
         printf '  "drill": {\n'
@@ -3078,7 +3165,8 @@ write_markdown_report() {
             printf '| Require library extensions | %s (%s) |\n' "$REQUIRE_LIBRARY_EXTENSIONS" "$(md_escape "$LIBRARY_EXTENSIONS_JSON")"
             printf '| WALGEN stamps / manifest dirs / stamped / legacy | %s / %s / %s / %s |\n' "$WALGEN_COUNT" "$WALGEN_MANIFEST_DIRS" "$WALGEN_STAMPED_DIRS" "$WALGEN_LEGACY_DIRS"
             printf "| WALGEN SHA-256 | \`%s\` |\n" "${WALGEN_SHA:-unknown}"
-            printf "| .pgrc archive parts / bytes / SHA-256 | %s / %s / \`%s\` |\n\n" "$PGRC_COUNT" "$PGRC_BYTES" "${PGRC_SHA:-none}"
+            printf "| .pgrc archive parts / bytes / SHA-256 | %s / %s / \`%s\` |\n" "$PGRC_COUNT" "$PGRC_BYTES" "${PGRC_SHA:-none}"
+            printf "| .pgrc archive parts expected / ok | %s / %s |\n\n" "${EXPECT_PGRC_PARTS:-none}" "$PGRC_EXPECT_OK"
         fi
         printf '## PITR drill\n\n'
         printf '| Field | Value |\n| --- | --- |\n'
@@ -3138,7 +3226,7 @@ write_history_record() {
             need_newline=1
         fi
     fi
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"flavor":%s,"cadence_mode":%s,"requested_mode":%s,"experimental":%s,"production_supported":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"walgen_stamps":%s,"walgen_manifest_dirs":%s,"walgen_stamped_dirs":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"require_library_extensions":%s,"basebackup_dir":%s,"basebackup_format":%s,"manifest_verified_by":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_segment_count":%s,"wal_segment_bytes":%s,"wal_oldest_segment":%s,"wal_newest_segment":%s,"archive_age_seconds":%s,"wal_scan_checked":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"flavor":%s,"cadence_mode":%s,"requested_mode":%s,"experimental":%s,"production_supported":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"walgen_stamps":%s,"walgen_manifest_dirs":%s,"walgen_stamped_dirs":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"pgrc_archive_parts_expected":%s,"pgrc_archive_parts_ok":%s,"require_library_extensions":%s,"basebackup_dir":%s,"basebackup_format":%s,"manifest_verified_by":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_segment_count":%s,"wal_segment_bytes":%s,"wal_oldest_segment":%s,"wal_newest_segment":%s,"archive_age_seconds":%s,"wal_scan_checked":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_nullable_num "$NOW_EPOCH")" \
@@ -3157,6 +3245,8 @@ write_history_record() {
         "$WALGEN_STAMPED_DIRS" \
         "$PGRC_COUNT" \
         "$PGRC_BYTES" \
+        "$(json_nullable_num "$EXPECT_PGRC_PARTS")" \
+        "$(json_b "$PGRC_EXPECT_OK")" \
         "$(json_b "$REQUIRE_LIBRARY_EXTENSIONS")" \
         "$(json_nullable_q "$BASE_DIR")" \
         "$(json_nullable_q "$BASE_FORMAT")" \
