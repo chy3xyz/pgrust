@@ -18,6 +18,8 @@ umask 077
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 KMS_WRAP_SCHEME=operator-command-v1
 MAC_ALG=hmac-sha256
 BACKUP_FILE=""
@@ -25,6 +27,22 @@ META_FILE=""
 OLD_UNWRAP_COMMAND=""
 NEW_WRAP_COMMAND=""
 NEW_KEY_ID=""
+MAC_KEY_FILE=${BACKUP_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${BACKUP_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${BACKUP_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${BACKUP_MAC_KEY_ID:-}
+MAC_KEY_ID_ARG_SET=0
+NEW_MAC_KEY_FILE=""
+NEW_MAC_KMS_UNWRAP_COMMAND=""
+NEW_MAC_KMS_ENVELOPE_FILE=""
+NEW_MAC_KEY_ID_OPT=""
+NEW_MAC_ARG_SET=0
+NEW_MAC_KEY_ID_ARG_SET=0
+META_MAC_KEY_SOURCE=""
+META_MAC_KEY_ID=""
+TARGET_MAC_KEY_SOURCE=""
+TARGET_MAC_KEY_ID=""
+TARGET_MAC_KEY_PATH=""
 FORCE_READONLY=0
 DRY_RUN=0
 KMS_TMP_DIR=""
@@ -46,11 +64,16 @@ Atomically rewrap the DEK of a local kms-envelope encrypted backup:
   3. runs --new-wrap-command with the raw DEK on stdin and env
      KMS_KEY_ID=<new-key-id> to obtain new wrapped key bytes;
   4. validates the existing ciphertext MAC (mac_alg=hmac-sha256,
-     ciphertext_mac over ciphertext + metadata) using the unwrapped DEK;
+     ciphertext_mac over ciphertext + metadata) using the unwrapped DEK for
+     derived MAC artifacts, or using the independent MAC key for
+     mac_key_source=independent artifacts;
   5. writes a new .meta temporary file (0600) with kms_key_id, wrapped_dek,
      and the recomputed ciphertext_mac replaced, fsyncs it, atomically renames
      it over .meta, and fsyncs the directory. Ciphertext and .sha256 are
-     unchanged.
+     unchanged. For independent-MAC artifacts the MAC key/mac_key_id are
+     preserved unless --new-mac-key-file/--new-mac-kms-unwrap-command
+     explicitly rotates the independent MAC key (derived->independent source
+     conversion is refused).
 
 Options:
   --backup FILE           Encrypted backup path (FILE.dump.enc); .meta is
@@ -62,6 +85,31 @@ Options:
                           (required unless --meta/--backup validation fails).
   --new-wrap-command CMD  Operator wrap command for the new key.
   --new-key-id ID         New KMS key identifier [A-Za-z0-9._:@-]+.
+  --mac-key-file FILE     Independent MAC key file for artifacts with
+                          mac_key_source=independent (raw >=32 bytes, regular
+                          non-symlink, owner-only mode such as 0600; or
+                          BACKUP_MAC_KEY_FILE). Supplying an independent key for
+                          a derived artifact or omitting it for an independent
+                          artifact fails closed; key bytes never enter argv/logs.
+  --mac-kms-unwrap-command CMD
+                          Operator KMS/HSM unwrap hook for the existing
+                          independent MAC key (or BACKUP_MAC_KMS_UNWRAP_COMMAND);
+                          optional envelope bytes on stdin, raw >=32-byte key on
+                          stdout, env MAC_KEY_ID set, stderr suppressed; output
+                          kept only in a private 0600 temp file.
+  --mac-kms-envelope-file FILE
+                          Optional envelope bytes for the MAC key unwrap hook.
+  --mac-key-id ID         Optional expected/recorded MAC key identifier
+                          [A-Za-z0-9._:@-]+ (or BACKUP_MAC_KEY_ID); must match
+                          metadata mac_key_id for independent artifacts.
+  --new-mac-key-file FILE Rotate an existing independent MAC key during rekey
+                          (only allowed when metadata mac_key_source=independent;
+                          derived->independent source change is refused). The new
+                          MAC key id is --new-mac-key-id or its fingerprint.
+  --new-mac-kms-unwrap-command CMD / --new-mac-kms-envelope-file FILE
+                          Rotate the independent MAC key via an operator KMS/HSM
+                          unwrap hook (same contract as above).
+  --new-mac-key-id ID     Optional new MAC key identifier for rotation.
   --force-readonly        Allow replacing a .meta file with no write bits.
                           By default a read-only .meta is refused. The resulting
                           .meta is still mode 0600.
@@ -114,6 +162,9 @@ cleanup() {
     if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
         rm -rf -- "$KMS_TMP_DIR"
     fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
+    fi
     exit "$status"
 }
 
@@ -164,6 +215,88 @@ while [ $# -gt 0 ]; do
             ;;
         --new-key-id=*)
             NEW_KEY_ID=${1#*=}
+            shift
+            ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
+            shift
+            ;;
+        --new-mac-key-file)
+            need_value "$1" "$#"
+            NEW_MAC_KEY_FILE=$2
+            NEW_MAC_ARG_SET=1
+            shift 2
+            ;;
+        --new-mac-key-file=*)
+            NEW_MAC_KEY_FILE=${1#*=}
+            NEW_MAC_ARG_SET=1
+            shift
+            ;;
+        --new-mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            NEW_MAC_KMS_UNWRAP_COMMAND=$2
+            NEW_MAC_ARG_SET=1
+            shift 2
+            ;;
+        --new-mac-kms-unwrap-command=*)
+            NEW_MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            NEW_MAC_ARG_SET=1
+            shift
+            ;;
+        --new-mac-kms-envelope-file)
+            need_value "$1" "$#"
+            NEW_MAC_KMS_ENVELOPE_FILE=$2
+            NEW_MAC_ARG_SET=1
+            shift 2
+            ;;
+        --new-mac-kms-envelope-file=*)
+            NEW_MAC_KMS_ENVELOPE_FILE=${1#*=}
+            NEW_MAC_ARG_SET=1
+            shift
+            ;;
+        --new-mac-key-id)
+            need_value "$1" "$#"
+            NEW_MAC_KEY_ID_OPT=$2
+            NEW_MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --new-mac-key-id=*)
+            NEW_MAC_KEY_ID_OPT=${1#*=}
+            NEW_MAC_KEY_ID_ARG_SET=1
             shift
             ;;
         --force-readonly)
@@ -230,6 +363,27 @@ if [ -n "$NEW_KEY_ID" ]; then
     esac
     if [ "${#NEW_KEY_ID}" -gt 256 ]; then
         usage_error "--new-key-id is too long (max 256 characters)"
+    fi
+fi
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
+if [ -n "$NEW_MAC_KEY_FILE" ] && [ -n "$NEW_MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--new-mac-key-file and --new-mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$NEW_MAC_KMS_ENVELOPE_FILE" ] && [ -z "$NEW_MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--new-mac-kms-envelope-file requires --new-mac-kms-unwrap-command"
+fi
+if [ "$NEW_MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$NEW_MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$NEW_MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+    if [ "$NEW_MAC_ARG_SET" -ne 1 ]; then
+        usage_error "--new-mac-key-id requires --new-mac-key-file or --new-mac-kms-unwrap-command"
     fi
 fi
 
@@ -360,6 +514,20 @@ META_SHA=$(sed -n 's/^sha256=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_BYTES=$(sed -n 's/^dump_bytes=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_MAC_ALG=$(sed -n 's/^mac_alg=//p' "$META_FILE" | head -n 1 | tr -d '\r')
 META_CIPHERTEXT_MAC=$(sed -n 's/^ciphertext_mac=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+META_MAC_KEY_SOURCE_COUNT=$(grep -c '^mac_key_source=' "$META_FILE" || true)
+META_MAC_KEY_ID_COUNT=$(grep -c '^mac_key_id=' "$META_FILE" || true)
+if [ "$META_MAC_KEY_SOURCE_COUNT" -eq 0 ] && [ "$META_MAC_KEY_ID_COUNT" -eq 0 ]; then
+    META_MAC_KEY_SOURCE=derived
+    META_MAC_KEY_ID=none
+elif [ "$META_MAC_KEY_SOURCE_COUNT" -eq 1 ] && [ "$META_MAC_KEY_ID_COUNT" -eq 1 ]; then
+    META_MAC_KEY_SOURCE=$(sed -n 's/^mac_key_source=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_MAC_KEY_ID=$(sed -n 's/^mac_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+else
+    die "metadata must contain mac_key_source and mac_key_id together or neither (source=$META_MAC_KEY_SOURCE_COUNT id=$META_MAC_KEY_ID_COUNT): $META_FILE"
+fi
+mac_key_validate_meta "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID" || die "$MAC_KEY_ERROR: $META_FILE"
+META_MAC_KEY_SOURCE=$MAC_KEY_META_SOURCE
+META_MAC_KEY_ID=$MAC_KEY_META_ID
 
 if [ "$META_FMT" != "pgrust-backup-metadata-v1" ]; then
     die "unsupported metadata format '$META_FMT' in $META_FILE"
@@ -425,8 +593,42 @@ if [ "${BASH_REMATCH[2]}" != "$BACKUP_BASENAME" ] || [ "$SIDE_SHA" != "$BACKUP_S
     die "checksum sidecar does not match ciphertext: $SHA_SIDECAR"
 fi
 
+if [ "$NEW_MAC_ARG_SET" -eq 1 ] && [ "$META_MAC_KEY_SOURCE" != independent ]; then
+    die "refusing to change MAC key source during rekey (metadata mac_key_source=$META_MAC_KEY_SOURCE -> independent); create a new authenticated backup or re-encrypt explicitly: $META_FILE"
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-    info "dry-run: validation OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=${NEW_KEY_ID:-<unchanged>} ciphertext_sha256=$BACKUP_SHA mac_alg=$META_MAC_ALG (no KMS command run, no files modified)"
+    if [ "$META_MAC_KEY_SOURCE" = independent ]; then
+        if [ -n "$MAC_KEY_FILE" ]; then
+            mac_key_resolve_verify "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID" \
+                "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+                || die "$MAC_KEY_ERROR: $META_FILE"
+        elif [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            if [ -n "$MAC_KEY_ID_OPT" ] && [ "$MAC_KEY_ID_OPT" != "$META_MAC_KEY_ID" ]; then
+                die "MAC key id mismatch: supplied '$MAC_KEY_ID_OPT' does not match metadata mac_key_id '$META_MAC_KEY_ID': $META_FILE"
+            fi
+        else
+            die "artifact requires an independent MAC key (mac_key_source=independent, mac_key_id=$META_MAC_KEY_ID) but no MAC key is configured (--mac-key-file FILE or --mac-kms-unwrap-command CMD): $META_FILE"
+        fi
+    else
+        mac_key_resolve_verify "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID" \
+            "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+            || die "$MAC_KEY_ERROR: $META_FILE"
+    fi
+    TARGET_MAC_KEY_SOURCE=$META_MAC_KEY_SOURCE
+    TARGET_MAC_KEY_ID=$META_MAC_KEY_ID
+    if [ "$NEW_MAC_ARG_SET" -eq 1 ]; then
+        if [ -n "$NEW_MAC_KEY_FILE" ]; then
+            mac_key_resolve_create "$NEW_MAC_KEY_FILE" "" "" "$NEW_MAC_KEY_ID_OPT" \
+                || die "$MAC_KEY_ERROR: $NEW_MAC_KEY_FILE"
+            TARGET_MAC_KEY_ID=$MAC_KEY_RESOLVED_ID
+        elif [ -n "$NEW_MAC_KEY_ID_OPT" ]; then
+            TARGET_MAC_KEY_ID=$NEW_MAC_KEY_ID_OPT
+        else
+            TARGET_MAC_KEY_ID="<computed-on-unwrap>"
+        fi
+    fi
+    info "dry-run: validation OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=${NEW_KEY_ID:-<unchanged>} ciphertext_sha256=$BACKUP_SHA mac_alg=$META_MAC_ALG mac_key_source=$META_MAC_KEY_SOURCE mac_key_id=$META_MAC_KEY_ID target_mac_key_source=$TARGET_MAC_KEY_SOURCE target_mac_key_id=$TARGET_MAC_KEY_ID (no KMS command run, no files modified)"
     exit 0
 fi
 
@@ -458,10 +660,35 @@ if [ "$DEK_BYTES" != 32 ]; then
     die "old kms unwrap command returned $DEK_BYTES bytes (expected exactly 32); metadata unchanged"
 fi
 resolve_hmac_helper
-if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$META_FILE" \
-    | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
-        --data "$BACKUP_FILE" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
-    die "ciphertext MAC verification failed (wrong unwrap key or tampered ciphertext/metadata); metadata unchanged"
+mac_key_resolve_verify "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID" \
+    "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+    || die "$MAC_KEY_ERROR: $META_FILE; metadata unchanged"
+OLD_MAC_SOURCE=$MAC_KEY_RESOLVED_SOURCE
+OLD_MAC_ID=$MAC_KEY_RESOLVED_ID
+OLD_MAC_PATH=$MAC_KEY_RESOLVED_PATH
+if [ "$OLD_MAC_SOURCE" = independent ]; then
+    if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$META_FILE" \
+        | perl "$HMAC_HELPER" --mac-key-file "$OLD_MAC_PATH" \
+            --data "$BACKUP_FILE" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
+        die "ciphertext MAC verification failed (wrong MAC key or tampered ciphertext/metadata); metadata unchanged"
+    fi
+else
+    if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$META_FILE" \
+        | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
+            --data "$BACKUP_FILE" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
+        die "ciphertext MAC verification failed (wrong unwrap key or tampered ciphertext/metadata); metadata unchanged"
+    fi
+fi
+TARGET_MAC_KEY_SOURCE=$OLD_MAC_SOURCE
+TARGET_MAC_KEY_ID=$OLD_MAC_ID
+TARGET_MAC_KEY_PATH=$OLD_MAC_PATH
+if [ "$NEW_MAC_ARG_SET" -eq 1 ]; then
+    mac_key_resolve_create "$NEW_MAC_KEY_FILE" "$NEW_MAC_KMS_UNWRAP_COMMAND" \
+        "$NEW_MAC_KMS_ENVELOPE_FILE" "$NEW_MAC_KEY_ID_OPT" \
+        || die "$MAC_KEY_ERROR; metadata unchanged"
+    TARGET_MAC_KEY_SOURCE=$MAC_KEY_RESOLVED_SOURCE
+    TARGET_MAC_KEY_ID=$MAC_KEY_RESOLVED_ID
+    TARGET_MAC_KEY_PATH=$MAC_KEY_RESOLVED_PATH
 fi
 if ! run_kms_command wrap "$NEW_WRAP_COMMAND" "$NEW_KEY_ID" "$DEK_FILE" "$WRAPPED_NEW"; then
     die "new kms wrap command failed (key_id=$NEW_KEY_ID); metadata unchanged"
@@ -487,15 +714,27 @@ rekeyed_meta_body() {
                 ;;
             mac_alg=*|ciphertext_mac=*)
                 ;;
+            mac_key_source=*)
+                printf 'mac_key_source=%s\n' "$TARGET_MAC_KEY_SOURCE"
+                ;;
+            mac_key_id=*)
+                printf 'mac_key_id=%s\n' "$TARGET_MAC_KEY_ID"
+                ;;
             *)
                 printf '%s\n' "$line"
                 ;;
         esac
     done < "$META_FILE"
 }
-NEW_MAC=$(rekeyed_meta_body | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
-    --data "$BACKUP_FILE" --context-file -) \
-    || die "failed to recompute ciphertext MAC for rekeyed metadata; metadata unchanged"
+if [ "$TARGET_MAC_KEY_SOURCE" = independent ]; then
+    NEW_MAC=$(rekeyed_meta_body | perl "$HMAC_HELPER" --mac-key-file "$TARGET_MAC_KEY_PATH" \
+        --data "$BACKUP_FILE" --context-file -) \
+        || die "failed to recompute ciphertext MAC for rekeyed metadata; metadata unchanged"
+else
+    NEW_MAC=$(rekeyed_meta_body | perl "$HMAC_HELPER" --key-file "$DEK_FILE" --key-mode raw \
+        --data "$BACKUP_FILE" --context-file -) \
+        || die "failed to recompute ciphertext MAC for rekeyed metadata; metadata unchanged"
+fi
 if ! is_mac_hex "$NEW_MAC"; then
     die "invalid recomputed ciphertext MAC for rekeyed metadata; metadata unchanged"
 fi
@@ -526,5 +765,5 @@ if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
     rm -rf -- "$KMS_TMP_DIR"
 fi
 KMS_TMP_DIR=""
-info "rekey OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=$NEW_KEY_ID ciphertext_unchanged=yes sha256=$BACKUP_SHA mac_alg=$MAC_ALG"
+info "rekey OK backup=$BACKUP_FILE old_kms_key_id=$META_KEY_ID new_kms_key_id=$NEW_KEY_ID ciphertext_unchanged=yes sha256=$BACKUP_SHA mac_alg=$MAC_ALG mac_key_source=$TARGET_MAC_KEY_SOURCE mac_key_id=$TARGET_MAC_KEY_ID"
 exit 0

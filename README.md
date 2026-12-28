@@ -479,6 +479,35 @@ immutable offsite is not cloud WORM/remote transport, globals/tablespace/gaps
 from W203/W210/W214 unchanged; pre-W226 encrypted artifacts fail closed and
 must be re-created.
 
+W230 adds optional independent MAC key separation and an operator KMS/HSM
+MAC-key unwrap hook for the W226 encrypt-then-MAC encrypted paths
+(`backup_logical.sh`, `restore_drill.sh`, `rekey_backup_envelope.sh`,
+`backup_cadence.sh`, `wal_archive_crypt.sh`, `basebackup_crypt.sh`,
+`pitr_encrypted_cadence.sh`) via shared `scripts/ops/mac_key_lib.sh` and
+`hmac_sha256_file.pl`: `--mac-key-file FILE` (raw >=32-byte owner-only
+non-symlink; 0644/short/empty/symlink refused) or
+`--mac-kms-unwrap-command CMD` (+ optional `--mac-kms-envelope-file`, env
+`MAC_KEY_ID`; key only in private 0600 temp; never argv/logs/meta/report), plus
+`--mac-key-id` or non-secret `sha256:<16hex>` fingerprint. Derived W226 v2
+remains unchanged; independent keys use domain-separated
+`mac_key=HMAC-SHA256(key,"pgrust-encrypt-then-mac-key-v2")` and tag prefix
+`pgrust-etm-v3`, with authenticated `mac_key_source`/`mac_key_id` logical
+metadata and explicit v3 WAL/basebackup/immutable manifests while derived v2
+manifests stay compatible. Wrong/missing key, tampered source/id/ciphertext/
+metadata/MAC, and v2/v3 source mismatch fail closed; rekey preserves/recomputes
+MAC and can rotate an independent MAC key; cadence reports/history carry
+`mac_key_source`, `mac_key_id`, `authenticated`, `mac_alg`. Offline suites:
+70 encryption + 89 immutable/KMS + 175 WAL + 308 basebackup + 323 PITR cadence
++ 61 backup cadence all PASS. Disposable `postgres:18 --network none` arm64
+live (PG18.7/OpenSSL 3.5.10/Perl 5.40.1): independent-MAC logical backup/
+restore/immutable verify + KMS MAC hook, WAL push/fetch/verify + immutable v3,
+basebackup verify/restore, cadence verify-only report/history MAC fields, 20
+fail-closed negatives, secret sweep PASS (evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w230-separate-mac-key/`).
+Limits: still AES-256-CBC/PBKDF2 (no AEAD/GCM), operator-supplied key/KMS
+hook (no built-in external KMS/HSM client), no automatic key rotation, local
+0444 not cloud WORM, prior gaps unchanged.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,

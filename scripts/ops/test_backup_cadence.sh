@@ -416,6 +416,32 @@ make_set() {
     chmod 600 "$dir/$base.sha256" "$dir/$base.meta"
 }
 
+# make_set_independent DIR BASE PAYLOAD MAC_KEY_FILE MAC_KEY_ID
+# Builds an encrypted backup set using the W230 independent MAC key v3 path.
+make_set_independent() {
+    local dir=$1 base=$2 payload=$3 macfile=$4 macid=$5 sha bytes mac
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    printf 'PGDMP-STUB\n%s\n' "$payload" | \
+        "$REAL_OPENSSL" enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -md sha256 \
+        -pass "file:$KEY_FILE" -out "$dir/$base" 2>/dev/null
+    chmod 600 "$dir/$base"
+    sha=$(sha256_of "$dir/$base")
+    bytes=$(wc -c < "$dir/$base" | tr -d ' ')
+    printf '%s  %s\n' "$sha" "$base" > "$dir/$base.sha256"
+    mac=$({ build_meta_body "$dir" "$base" 1 "$sha" "$bytes"; \
+            printf 'mac_key_source=independent\n'; printf 'mac_key_id=%s\n' "$macid"; } \
+        | perl "$HMAC_HELPER" --mac-key-file "$macfile" --data "$dir/$base" --context-file -) || exit 1
+    {
+        build_meta_body "$dir" "$base" 1 "$sha" "$bytes"
+        printf 'mac_key_source=independent\n'
+        printf 'mac_key_id=%s\n' "$macid"
+        printf 'mac_alg=hmac-sha256\n'
+        printf 'ciphertext_mac=%s\n' "$mac"
+    } > "$dir/$base.meta"
+    chmod 600 "$dir/$base.sha256" "$dir/$base.meta"
+}
+
 # append_manifest OFFSITE BASE ENC STATUS
 append_manifest() {
     local off=$1 base=$2 enc=$3 status=$4 sha bytes enc_field
@@ -1073,8 +1099,139 @@ expect_ok "collision-suffix-newest"
 json_check "collision-suffix-newest-json" "$C_JSON" \
     'd["status"]=="PASS" and d["backup"]["base"]=="appdb_20261223T120000Z_1.dump.enc" and d["local"]["newest"]=="appdb_20261223T120000Z_1.dump.enc" and d["local"]["complete_sets"]==2 and d["offsite"]["complete_sets"]==2'
 
+# --- W230 independent MAC key propagation ----------------------------------
+
+CAD_MAC_SECRET="W230-cadence-independent-mac-key-do-not-leak-0123456789abcdef"
+CAD_MAC_KEY="$TMPROOT/cadence-mac.key"
+CAD_WRONG_KEY="$TMPROOT/cadence-mac-wrong.key"
+CAD_BADPERM="$TMPROOT/cadence-mac-badperm.key"
+umask 077
+printf '%s' "$CAD_MAC_SECRET" > "$CAD_MAC_KEY"
+printf '%s' "W230-cadence-wrong-mac-key-do-not-leak-fedcba9876543210abcdef" > "$CAD_WRONG_KEY"
+chmod 600 "$CAD_MAC_KEY" "$CAD_WRONG_KEY"
+printf '%s' "$CAD_MAC_SECRET" > "$CAD_BADPERM"
+chmod 644 "$CAD_BADPERM"
+umask 022
+CAD_KMS_CMD="$TMPROOT/cadence-mac-unwrap.sh"
+CAD_KMS_LOG="$TMPROOT/cadence-mac-kms.log"
+: > "$CAD_KMS_LOG"
+cat > "$CAD_KMS_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cadence-mac-unwrap key_id=%s argv=%s\\n' "\${MAC_KEY_ID:-}" "\$*" >> "$CAD_KMS_LOG"
+cat >/dev/null || true
+printf '%s' "$CAD_MAC_SECRET"
+EOF
+chmod 700 "$CAD_KMS_CMD"
+
+CAD_LOCAL="$TMPROOT/cadence-mac/local"
+CAD_OFF="$TMPROOT/cadence-mac/offsite"
+CAD_BASE="appdb_${FIXED_TS}.dump.enc"
+make_set_independent "$CAD_LOCAL" "$CAD_BASE" "cadence-mac-payload" "$CAD_MAC_KEY" "cad-mac-1"
+mkdir -p "$CAD_OFF"
+chmod 700 "$CAD_OFF"
+cp "$CAD_LOCAL/$CAD_BASE" "$CAD_OFF/$CAD_BASE"
+cp "$CAD_LOCAL/$CAD_BASE.sha256" "$CAD_OFF/$CAD_BASE.sha256"
+cp "$CAD_LOCAL/$CAD_BASE.meta" "$CAD_OFF/$CAD_BASE.meta"
+chmod 600 "$CAD_OFF/$CAD_BASE" "$CAD_OFF/$CAD_BASE.sha256" "$CAD_OFF/$CAD_BASE.meta"
+append_manifest "$CAD_OFF" "$CAD_BASE" 1 verified
+CAD_REPORT_DIR="$TMPROOT/cadence-mac-reports"
+mkdir -p "$CAD_REPORT_DIR"
+CAD_JSON="$CAD_REPORT_DIR/verify.json"
+CAD_HIST="$CAD_REPORT_DIR/history.jsonl"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_MAC_KEY" --mac-key-id cad-mac-1 \
+    --report-json "$CAD_JSON" --history-file "$CAD_HIST"
+expect_ok "w230-cadence-independent-verify-only"
+json_check "w230-cadence-independent-report" "$CAD_JSON" \
+    'd["status"]=="PASS" and d["backup"]["mac_alg"]=="hmac-sha256" and d["backup"]["mac_key_source"]=="independent" and d["backup"]["mac_key_id"]=="cad-mac-1" and d["backup"]["authenticated"] is True and any(c["name"]=="local-meta-mac" and c["status"]=="PASS" for c in d["checks"])'
+if ! python3 - "$CAD_HIST" <<'PY' >>"$ALL_LOG" 2>&1
+import json, sys
+d = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+assert d["mac_alg"] == "hmac-sha256" and d["mac_key_source"] == "independent" and d["mac_key_id"] == "cad-mac-1" and d["authenticated"] is True
+PY
+then fail "w230-cadence-history-fields" "history missing MAC fields"; fi
+pass "w230-cadence-history-fields"
+assert_no_secret "w230-cadence-no-secret" "$ALL_LOG" "$CAD_REPORT_DIR"
+if grep -a -R -Fq -- "$CAD_MAC_SECRET" "$ALL_LOG" "$CAD_REPORT_DIR" "$CAD_LOCAL" "$CAD_OFF" 2>/dev/null; then
+    fail "w230-cadence-no-secret" "cadence MAC key leaked"
+fi
+pass "w230-cadence-mac-no-leak"
+
+# Full restore propagates independent MAC key options to restore_drill.
+CAD_FULL_JSON="$CAD_REPORT_DIR/full.json"
+run_cmd env TMPDIR="$PASS_TMP" bash "$CADENCE" \
+    --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_MAC_KEY" --mac-key-id cad-mac-1 \
+    "${COMMON_RESTORE[@]}" --table public.items --expect-rows public.items=3 \
+    --report-json "$CAD_FULL_JSON"
+expect_ok "w230-cadence-independent-full-restore"
+json_check "w230-cadence-independent-full-json" "$CAD_FULL_JSON" \
+    'd["status"]=="PASS" and d["backup"]["mac_key_source"]=="independent" and d["restore"]["verified"] is True and d["restore"]["performed"] is True'
+assert_tmp_empty "w230-cadence-independent-full-tmp" "$PASS_TMP"
+
+# KMS/HSM MAC-key unwrap hook propagates through verify-only.
+CAD_KMS_JSON="$CAD_REPORT_DIR/kms.json"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-kms-unwrap-command "$CAD_KMS_CMD" --mac-key-id cad-mac-1 \
+    --report-json "$CAD_KMS_JSON"
+expect_ok "w230-cadence-independent-kms-hook"
+json_check "w230-cadence-independent-kms-json" "$CAD_KMS_JSON" \
+    'd["status"]=="PASS" and d["backup"]["mac_key_source"]=="independent" and d["backup"]["mac_key_id"]=="cad-mac-1"'
+
+CAD_BAD_JSON="$CAD_REPORT_DIR/bad.json"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --report-json "$CAD_BAD_JSON"
+expect_fail_rc_substr "w230-cadence-missing-mac-key" 1 "requires an independent MAC key"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_WRONG_KEY" --mac-key-id cad-mac-1
+expect_fail_rc_substr "w230-cadence-wrong-mac-key" 1 "ciphertext MAC verification failed"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_MAC_KEY" --mac-key-id wrong-id
+expect_fail_rc_substr "w230-cadence-wrong-key-id" 1 "MAC key id mismatch"
+run_cmd bash "$CADENCE" --backup-dir "$CAD_LOCAL" --offsite-dir "$CAD_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_BADPERM"
+expect_fail_rc_substr "w230-cadence-badperm-mac-key" 1 "permissions are 644"
+
+# Derived fixture rejects independent MAC key config.
+new_pair cad-derived-check
+D_LOCAL="$CASE_LOCAL"
+D_OFF="$CASE_OFF"
+run_cmd bash "$CADENCE" --backup-dir "$D_LOCAL" --offsite-dir "$D_OFF" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_MAC_KEY"
+expect_fail_rc_substr "w230-cadence-derived-with-independent-key" 1 "refusing key-source mismatch"
+
+# Tampered independent metadata fails closed.
+CAD_TAMPER="$TMPROOT/cadence-mac/tamper"
+mkdir -p "$CAD_TAMPER/local" "$CAD_TAMPER/offsite"
+cp "$CAD_LOCAL/$CAD_BASE" "$CAD_TAMPER/local/$CAD_BASE"
+cp "$CAD_LOCAL/$CAD_BASE.sha256" "$CAD_TAMPER/local/$CAD_BASE.sha256"
+sed 's/^mac_key_id=.*/mac_key_id=other-id/' "$CAD_LOCAL/$CAD_BASE.meta" > "$CAD_TAMPER/local/$CAD_BASE.meta"
+chmod 600 "$CAD_TAMPER/local/"*
+cp "$CAD_TAMPER/local/$CAD_BASE" "$CAD_TAMPER/offsite/$CAD_BASE"
+cp "$CAD_TAMPER/local/$CAD_BASE.sha256" "$CAD_TAMPER/offsite/$CAD_BASE.sha256"
+cp "$CAD_TAMPER/local/$CAD_BASE.meta" "$CAD_TAMPER/offsite/$CAD_BASE.meta"
+chmod 600 "$CAD_TAMPER/offsite/"*
+append_manifest "$CAD_TAMPER/offsite" "$CAD_BASE" 1 verified
+run_cmd bash "$CADENCE" --backup-dir "$CAD_TAMPER/local" --offsite-dir "$CAD_TAMPER/offsite" \
+    --verify-only --passphrase-file "$KEY_FILE" --now-epoch "$AGE_NOW" \
+    --mac-key-file "$CAD_MAC_KEY" --mac-key-id cad-mac-1
+expect_fail_rc_substr "w230-cadence-tampered-key-id" 1 "MAC key id mismatch"
+
 # Final cleanup / secret sweep over all logs and generated report files.
-assert_no_secret "final-secret-sweep" "$ALL_LOG" "$PASS_REPORT_DIR" "$TMPROOT/pass-work"
+assert_no_secret "final-secret-sweep" "$ALL_LOG" "$PASS_REPORT_DIR" "$TMPROOT/pass-work" \
+    "$CAD_REPORT_DIR"
 assert_tmp_empty "final-pass-tmp" "$PASS_TMP"
+if grep -a -R -Fq -- "$CAD_MAC_SECRET" "$ALL_LOG" "$CAD_REPORT_DIR" "$CAD_LOCAL" "$CAD_OFF" "$CAD_TAMPER" 2>/dev/null; then
+    fail "final-secret-sweep" "independent MAC key leaked"
+fi
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

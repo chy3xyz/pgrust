@@ -900,12 +900,256 @@ if [ -n "$(find "$FAIL_DUMP_DIR" -mindepth 1 -print 2>/dev/null)" ]; then
         "$(find "$FAIL_DUMP_DIR" -mindepth 1 -print)"
 fi
 
+# --- W230 independent MAC key / KMS MAC-key hook ---------------------------
+
+MAC_KEY_SECRET="W230-independent-mac-key-do-not-leak-0123456789abcdef"
+MAC_WRONG_SECRET="W230-wrong-mac-key-do-not-leak-fedcba9876543210abcdef"
+MAC_KEYS="$TMPROOT/w230-mac-keys"
+mkdir -p "$MAC_KEYS"
+MAC_KEY_FILE="$MAC_KEYS/mac.key"
+MAC_WRONG_FILE="$MAC_KEYS/wrong-mac.key"
+MAC_SHORT_FILE="$MAC_KEYS/short-mac.key"
+MAC_EMPTY_FILE="$MAC_KEYS/empty-mac.key"
+MAC_BADPERM_FILE="$MAC_KEYS/badperm-mac.key"
+MAC_LINK_FILE="$MAC_KEYS/link-mac.key"
+umask 077
+printf '%s' "$MAC_KEY_SECRET" > "$MAC_KEY_FILE"
+printf '%s' "$MAC_WRONG_SECRET" > "$MAC_WRONG_FILE"
+printf 'short-mac-key' > "$MAC_SHORT_FILE"
+: > "$MAC_EMPTY_FILE"
+chmod 600 "$MAC_KEY_FILE" "$MAC_WRONG_FILE" "$MAC_SHORT_FILE" "$MAC_EMPTY_FILE"
+printf '%s' "$MAC_KEY_SECRET" > "$MAC_BADPERM_FILE"
+chmod 644 "$MAC_BADPERM_FILE"
+ln -s "$MAC_KEY_FILE" "$MAC_LINK_FILE"
+umask 022
+MAC_ENV_FILE="$MAC_KEYS/mac-envelope.bin"
+printf 'w230-mac-envelope-token' > "$MAC_ENV_FILE"
+chmod 600 "$MAC_ENV_FILE"
+MAC_KMS_LOG="$TMPROOT/mac-kms-argv.log"
+: > "$MAC_KMS_LOG"
+MAC_KMS_CMD="$MAC_KEYS/mac_unwrap.sh"
+cat > "$MAC_KMS_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'mac-unwrap key_id=%s argv=%s\\n' "\${MAC_KEY_ID:-}" "\$*" >> "$MAC_KMS_LOG"
+cat >/dev/null || true
+printf '%s' "$MAC_KEY_SECRET"
+EOF
+chmod 700 "$MAC_KMS_CMD"
+MAC_KMS_WRONG_CMD="$MAC_KEYS/mac_unwrap_wrong.sh"
+cat > "$MAC_KMS_WRONG_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null || true
+printf '%s' "$MAC_WRONG_SECRET"
+EOF
+chmod 700 "$MAC_KMS_WRONG_CMD"
+
+MAC_DIR="$TMPROOT/indep-local"
+MAC_OFF="$TMPROOT/indep-offsite"
+MAC_BASE="appdb_20261224T010000Z.dump.enc"
+MAC_FILE="$MAC_DIR/$MAC_BASE"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010000Z \
+    STUB_ISO=2026-12-24T01:00:00Z STUB_EPOCH=1798074000 \
+    STUB_DUMP_PAYLOAD="independent-mac-payload" OPENSSL_BIN="$OPENSSL_WRAP" \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$MAC_DIR" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 \
+    --offsite-dir "$MAC_OFF" --offsite-immutable
+expect_ok "backup-independent-mac-key"
+assert_file_contains "backup-independent-mac-key" "$MAC_FILE.meta" "mac_key_source=independent"
+assert_file_contains "backup-independent-mac-key" "$MAC_FILE.meta" "mac_key_id=mac-key-1"
+if ! grep -Eq '^ciphertext_mac=[0-9a-f]{64}$' "$MAC_FILE.meta"; then
+    fail "backup-independent-mac-key" "missing independent ciphertext_mac" "$(cat "$MAC_FILE.meta")"
+fi
+pass "backup-independent-mac-meta"
+if grep -a -Fq -- "$MAC_KEY_SECRET" "$MAC_FILE.meta" "$ALL_LOG" "$OPENSSL_ARGV_LOG" 2>/dev/null; then
+    fail "backup-independent-mac-key" "MAC key material leaked into meta/logs"
+fi
+pass "backup-independent-mac-no-leak"
+assert_file_contains "backup-independent-immutable-v3" "$MAC_OFF/immutable-manifest.tsv" "# format=pgrust-immutable-offsite-manifest-v3"
+if [ "$(awk -F '\t' '$0 !~ /^#/ && $2 == "'"$MAC_BASE"'" { print $10 "|" $11; exit }' "$MAC_OFF/immutable-manifest.tsv")" != "independent|mac-key-1" ]; then
+    fail "backup-independent-immutable-v3" "immutable v3 key source/id columns wrong"
+fi
+pass "backup-independent-immutable-v3-fields"
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_OFF" --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1
+expect_ok "immutable-verify-independent-mac"
+assert_tmp_empty "immutable-verify-independent-mac" "$RESTORE_TMP"
+assert_no_path "immutable-verify-independent-no-secret" "$MAC_OFF/../does-not-exist"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 --dry-run
+expect_ok "restore-independent-mac-dry-run"
+assert_contains "restore-independent-mac-dry-run" "$LAST_OUT" "mac_key_source=independent"
+assert_tmp_empty "restore-independent-mac-dry-run" "$RESTORE_TMP"
+
+# Default key id fingerprint (no --mac-key-id) round-trips.
+MAC_FP_DIR="$TMPROOT/indep-fp-local"
+MAC_FP_BASE="appdb_20261224T010100Z.dump.enc"
+MAC_FP_FILE="$MAC_FP_DIR/$MAC_FP_BASE"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010100Z \
+    STUB_ISO=2026-12-24T01:01:00Z STUB_EPOCH=1798074060 \
+    STUB_DUMP_PAYLOAD="independent-mac-fp-payload" \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$MAC_FP_DIR" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE"
+expect_ok "backup-independent-mac-fingerprint"
+if ! grep -Eq '^mac_key_id=sha256:[0-9a-f]{16}$' "$MAC_FP_FILE.meta"; then
+    fail "backup-independent-mac-fingerprint" "expected fingerprint mac_key_id" "$(cat "$MAC_FP_FILE.meta")"
+fi
+pass "backup-independent-mac-fingerprint-id"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FP_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" --mac-key-file "$MAC_KEY_FILE" --dry-run
+expect_ok "restore-independent-mac-fingerprint"
+assert_tmp_empty "restore-independent-mac-fingerprint" "$RESTORE_TMP"
+
+# KMS/HSM MAC-key unwrap hook success + envelope bytes contract.
+MAC_KMS_DIR="$TMPROOT/indep-kms-local"
+MAC_KMS_BASE="appdb_20261224T010200Z.dump.enc"
+MAC_KMS_FILE="$MAC_KMS_DIR/$MAC_KMS_BASE"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010200Z \
+    STUB_ISO=2026-12-24T01:02:00Z STUB_EPOCH=1798074120 \
+    STUB_DUMP_PAYLOAD="independent-mac-kms-payload" \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$MAC_KMS_DIR" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-kms-envelope-file "$MAC_ENV_FILE" \
+    --mac-key-id kms-mac-1
+expect_ok "backup-independent-mac-kms-hook"
+assert_file_contains "backup-independent-mac-kms-hook" "$MAC_KMS_FILE.meta" "mac_key_source=independent"
+assert_file_contains "backup-independent-mac-kms-hook" "$MAC_KMS_FILE.meta" "mac_key_id=kms-mac-1"
+assert_contains "backup-independent-mac-kms-hook" "$(cat "$MAC_KMS_LOG")" "key_id=kms-mac-1"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_KMS_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-kms-envelope-file "$MAC_ENV_FILE" \
+    --mac-key-id kms-mac-1 --dry-run
+expect_ok "restore-independent-mac-kms-hook"
+assert_tmp_empty "restore-independent-mac-kms-hook" "$RESTORE_TMP"
+if grep -a -Fq -- "$MAC_KEY_SECRET" "$ALL_LOG" "$MAC_KMS_LOG" "$MAC_KMS_FILE.meta" 2>/dev/null; then
+    fail "independent-mac-kms-no-leak" "MAC key leaked in KMS test artifacts/logs"
+fi
+pass "independent-mac-kms-no-leak"
+
+# Independent MAC key negatives: missing/wrong/mismatched source/id/key/tamper.
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-independent-missing-mac-key" "requires an independent MAC key"
+assert_tmp_empty "restore-independent-missing-mac-key" "$RESTORE_TMP"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_WRONG_FILE" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-wrong-mac-key" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-independent-wrong-mac-key" "$RESTORE_TMP"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id wrong-id --dry-run
+expect_fail_substr "restore-independent-wrong-key-id" "MAC key id mismatch"
+assert_tmp_empty "restore-independent-wrong-key-id" "$RESTORE_TMP"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$RT_REMOTE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --dry-run
+expect_fail_substr "restore-derived-with-independent-key" "refusing key-source mismatch"
+assert_tmp_empty "restore-derived-with-independent-key" "$RESTORE_TMP"
+
+MAC_NEG="$TMPROOT/indep-neg"
+mkdir -p "$MAC_NEG"
+cp "$MAC_FILE" "$MAC_NEG/tampersrc.dump.enc"
+cp "$MAC_FILE.sha256" "$MAC_NEG/tampersrc.dump.enc.sha256"
+sed 's/^mac_key_source=.*/mac_key_source=derived/' "$MAC_FILE.meta" > "$MAC_NEG/tampersrc.dump.enc.meta"
+sed -i.bak 's/^mac_key_id=.*/mac_key_id=none/' "$MAC_NEG/tampersrc.dump.enc.meta"; rm -f "$MAC_NEG/tampersrc.dump.enc.meta.bak"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_NEG/tampersrc.dump.enc" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-tampered-source" "refusing key-source mismatch"
+assert_tmp_empty "restore-independent-tampered-source" "$RESTORE_TMP"
+
+cp "$MAC_FILE" "$MAC_NEG/tamperid.dump.enc"
+cp "$MAC_FILE.sha256" "$MAC_NEG/tamperid.dump.enc.sha256"
+sed 's/^mac_key_id=.*/mac_key_id=other-id/' "$MAC_FILE.meta" > "$MAC_NEG/tamperid.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_NEG/tamperid.dump.enc" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-tampered-id" "MAC key id mismatch"
+assert_tmp_empty "restore-independent-tampered-id" "$RESTORE_TMP"
+
+cp "$MAC_FILE" "$MAC_NEG/tampermeta.dump.enc"
+cp "$MAC_FILE.sha256" "$MAC_NEG/tampermeta.dump.enc.sha256"
+sed 's/^database=.*/database=tampered_db/' "$MAC_FILE.meta" > "$MAC_NEG/tampermeta.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_NEG/tampermeta.dump.enc" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-tampered-metadata" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-independent-tampered-metadata" "$RESTORE_TMP"
+
+cp "$MAC_FILE" "$MAC_NEG/tampercipher.dump.enc"
+perl -e 'open(my $f, "+<:raw", $ARGV[0]) or die "open: $!"; seek($f, 20, 0) or die "seek: $!"; read($f, my $b, 1) == 1 or die "read"; seek($f, 20, 0); print $f chr(ord($b) ^ 1); close($f);' \
+    "$MAC_NEG/tampercipher.dump.enc"
+printf '%s  %s\n' "$(sha256_of "$MAC_NEG/tampercipher.dump.enc")" "tampercipher.dump.enc" \
+    > "$MAC_NEG/tampercipher.dump.enc.sha256"
+cp "$MAC_FILE.meta" "$MAC_NEG/tampercipher.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_NEG/tampercipher.dump.enc" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_KEY_FILE" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-tampered-ciphertext" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-independent-tampered-ciphertext" "$RESTORE_TMP"
+
+# Key-file policy validation: permissions, symlink, short, empty.
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010300Z \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$TMPROOT/indep-badperm" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_BADPERM_FILE" --dry-run
+expect_fail_substr "mac-key-file-rejects-0644" "permissions are 644"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010400Z \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$TMPROOT/indep-link" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_LINK_FILE" --dry-run
+expect_fail_substr "mac-key-file-rejects-symlink" "is a symlink"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010500Z \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$TMPROOT/indep-short" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_SHORT_FILE" --dry-run
+expect_fail_substr "mac-key-file-rejects-short" "too short"
+run_cmd env PATH="$STUB_PATH:$PATH" STUB_TS=20261224T010600Z \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$TMPROOT/indep-empty" \
+    --encrypt openssl-aes-256-cbc --passphrase-file "$KEY_FILE" \
+    --mac-key-file "$MAC_EMPTY_FILE" --dry-run
+expect_fail_substr "mac-key-file-rejects-empty" "too short"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --passphrase-file "$KEY_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_WRONG_CMD" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "restore-independent-kms-wrong-key" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-independent-kms-wrong-key" "$RESTORE_TMP"
+
 # Final secret sweep over logs, argv log, and all generated output dirs
 # (never the key files themselves, which intentionally contain the test key).
 assert_no_secret "final-secret-redaction-sweep" "$ALL_LOG" "$OPENSSL_ARGV_LOG" \
     "$PLAIN_DIR" "$ENC_DIR" "$RT_DIR" "$RT_OFFSITE" "$PRUNE_DIR" \
     "$OFF_KEEP_OUT" "$OFF_KEEP_DIR" "$IDEM_OUT" "$IDEM_OFF" "$NOCLOBBER_OUT" \
-    "$FAIL_OUT" "$NOCLOBBER_OFF" "$SAME_DIR" "$FAIL_DUMP_DIR" "$NEG_DIR"
+    "$FAIL_OUT" "$NOCLOBBER_OFF" "$SAME_DIR" "$FAIL_DUMP_DIR" "$NEG_DIR" \
+    "$MAC_DIR" "$MAC_OFF" "$MAC_FP_DIR" "$MAC_KMS_DIR" "$MAC_NEG"
+if grep -a -R -Fq -- "$MAC_KEY_SECRET" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$MAC_KMS_LOG" \
+    "$MAC_DIR" "$MAC_OFF" "$MAC_FP_DIR" "$MAC_KMS_DIR" "$MAC_NEG" 2>/dev/null; then
+    fail "final-secret-redaction-sweep" "independent MAC key material leaked"
+fi
+if grep -a -R -Fq -- "$MAC_WRONG_SECRET" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$MAC_DIR" 2>/dev/null; then
+    fail "final-secret-redaction-sweep" "wrong MAC key material leaked"
+fi
 if grep -q -- "$WRONG_SECRET" "$ALL_LOG" || grep -q -- "$WRONG_SECRET" "$OPENSSL_ARGV_LOG"; then
     fail "final-secret-redaction-sweep" "wrong passphrase leaked into logs"
 fi

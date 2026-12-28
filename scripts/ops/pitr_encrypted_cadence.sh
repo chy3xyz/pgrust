@@ -27,6 +27,8 @@ umask 077
 
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 REPORT_SCHEMA="pgrust-encrypted-pitr-cadence-report-v1"
 HISTORY_SCHEMA="pgrust-encrypted-pitr-cadence-history-v1"
 REQUIRED_PG_MAJOR=18
@@ -41,6 +43,11 @@ LABEL=${PITR_ENCRYPTED_BACKUP_LABEL:-}
 WAL_ARCHIVE_DIR=${PITR_ENCRYPTED_WAL_ARCHIVE_DIR:-}
 WAL_MANIFEST_DIR=${PITR_ENCRYPTED_WAL_MANIFEST_DIR:-}
 PASSPHRASE_FILE=${PITR_ENCRYPTED_PASSPHRASE_FILE:-}
+MAC_KEY_FILE=${PITR_ENCRYPTED_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${PITR_ENCRYPTED_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${PITR_ENCRYPTED_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${PITR_ENCRYPTED_MAC_KEY_ID:-}
+MAC_KEY_ID_ARG_SET=0
 BASE_OFFSITE_DIR=${PITR_ENCRYPTED_OFFSITE_DIR:-${PITR_ENCRYPTED_BASEBACKUP_OFFSITE_DIR:-}}
 WAL_OFFSITE_DIR=${PITR_ENCRYPTED_WAL_OFFSITE_DIR:-}
 OFFSITE_IMMUTABLE=${PITR_ENCRYPTED_OFFSITE_IMMUTABLE:-0}
@@ -104,6 +111,10 @@ WAL_OFFSITE_DIR_RESOLVED=""
 BASE_MANIFEST=""
 BASE_VERIFY_OK=0
 BASE_VERIFY_DETAIL=""
+BASE_MAC_SOURCE=""
+BASE_MAC_ID=""
+WAL_MAC_SOURCE=""
+WAL_MAC_ID=""
 BASE_RECORDED_AT=""
 BASE_RECORDED_EPOCH=""
 BASE_AGE_SECONDS=""
@@ -208,6 +219,25 @@ Required inputs:
                           is never read into argv, logged, or written to
                           reports/history/manifests. Env:
                           PITR_ENCRYPTED_PASSPHRASE_FILE.
+  --mac-key-file FILE     Independent MAC key file for artifacts with
+                          mac_key_source=independent (raw >=32 bytes, regular
+                          non-symlink, owner-only mode such as 0600; or
+                          PITR_ENCRYPTED_MAC_KEY_FILE), passed to
+                          basebackup_crypt.sh/wal_archive_crypt.sh verify,
+                          restore and fetch. Derived-MAC artifacts fail closed
+                          if an independent key is supplied. Key bytes never
+                          enter argv/logs/reports/manifests.
+  --mac-kms-unwrap-command CMD
+                          Operator KMS/HSM unwrap hook for the independent MAC
+                          key (or PITR_ENCRYPTED_MAC_KMS_UNWRAP_COMMAND):
+                          optional envelope bytes on stdin, raw >=32-byte key on
+                          stdout, env MAC_KEY_ID set, stderr suppressed; output
+                          kept only in a private 0600 temp file.
+  --mac-kms-envelope-file FILE
+                          Optional envelope bytes for the MAC key unwrap hook.
+  --mac-key-id ID         Optional MAC key identifier
+                          [A-Za-z0-9._:@-]+ (or PITR_ENCRYPTED_MAC_KEY_ID); must
+                          match manifest mac_key_id for independent artifacts.
   --offsite-dir DIR / --basebackup-offsite-dir DIR
                           Verified local immutable-style offsite root for the
                           encrypted basebackup (basebackup data lives under
@@ -328,7 +358,10 @@ Planning/output:
                           mode 0600; existing lines preserved).
   -h, --help              Show this help.
 
-Environment: PITR_ENCRYPTED_* variables above, PG_BIN, OPENSSL_BIN, TMPDIR.
+Environment: PITR_ENCRYPTED_* variables above (including
+PITR_ENCRYPTED_MAC_KEY_FILE, PITR_ENCRYPTED_MAC_KMS_UNWRAP_COMMAND,
+PITR_ENCRYPTED_MAC_KMS_ENVELOPE_FILE, PITR_ENCRYPTED_MAC_KEY_ID), PG_BIN,
+OPENSSL_BIN, TMPDIR.
 The local restore target uses a private 0700 Unix socket and starts postgres
 with PGPASSWORD/PGPASSFILE unset; inherited source PGHOST/PGPORT/PGUSER/PGSSLMODE
 env (for example from a TLS/SCRAM backup source) does not affect the local
@@ -337,14 +370,16 @@ TLS/SCRAM source via basebackup_crypt.sh libpq env (PGSSLMODE=verify-full,
 PGSSLROOTCERT, PGPASSFILE); verification/restore itself connects to no server.
 
 Limits (honest scope):
-  - Passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000
+  - Passphrase encryption is OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000
     iterations) with encrypt-then-MAC HMAC-SHA256 authentication (mac_alg and
-    ciphertext_mac in W214/W210 manifests; MAC key derived from the same
-    passphrase file via HMAC-SHA256 domain separation); no AEAD/GCM, no
-    separate KMS/HSM MAC key hook, and no automatic key rotation. Legacy
-    unauthenticated manifests are refused. Offsite immutable mode is a local
-    mode-0444 directory with append-only local manifests (optional chattr +i),
-    not cloud object-lock/WORM or remote transport.
+    ciphertext_mac in W214/W210 manifests; default MAC key derived from the
+    same passphrase file via HMAC-SHA256 domain separation; optional
+    independent MAC key file or operator KMS/HSM unwrap hook via W230 v3
+    manifests); no AEAD/GCM, no built-in external KMS/HSM client, and no
+    automatic key rotation. Legacy unauthenticated manifests are refused.
+    Offsite immutable mode is a local mode-0444 directory with append-only
+    local manifests (optional chattr +i), not cloud object-lock/WORM or
+    remote transport.
   - Native mode (default) is the supported PostgreSQL 18 encrypted PITR path.
     Gated --mode pgrust is experimental/small-scale pgrust-source evidence
     only: production_supported=false, pgrust remains beta, and native
@@ -568,6 +603,44 @@ while [ $# -gt 0 ]; do
             ;;
         --passphrase-file=*)
             PASSPHRASE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
             shift
             ;;
         --offsite-dir|--basebackup-offsite-dir)
@@ -868,6 +941,15 @@ fi
 [ -n "$LABEL" ] || usage_error "missing --label/--basebackup-label NAME (or PITR_ENCRYPTED_BACKUP_LABEL)"
 [ -n "$WAL_ARCHIVE_DIR" ] || usage_error "missing --wal-archive-dir DIR (or PITR_ENCRYPTED_WAL_ARCHIVE_DIR)"
 [ -n "$PASSPHRASE_FILE" ] || usage_error "missing --passphrase-file FILE (or PITR_ENCRYPTED_PASSPHRASE_FILE)"
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
 
 if [[ ! "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
     usage_error "invalid --label '$LABEL' (expected single path segment matching [A-Za-z0-9][A-Za-z0-9._-]{0,127})"
@@ -1044,6 +1126,9 @@ cleanup() {
     fi
     if [ -n "${TMP_REPORT_MD:-}" ] && [ -e "$TMP_REPORT_MD" ]; then
         rm -f -- "$TMP_REPORT_MD"
+    fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
     fi
     if [ "$WORK_DIR_AUTO" -eq 1 ] && [ "$KEEP_WORK" -eq 0 ] && [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         rm -rf -- "$WORK_DIR"
@@ -1472,6 +1557,23 @@ validate_inputs_and_verify() {
     else
         fail_check "passphrase-file" "$errmsg"
     fi
+    if [ -n "$MAC_KEY_FILE" ]; then
+        if mac_key_validate_file "$MAC_KEY_FILE"; then
+            pass_check "mac-key-file" "independent MAC key file validated (owner-only, >=32 raw bytes; value not read into logs/argv)"
+        else
+            fail_check "mac-key-file" "$MAC_KEY_ERROR"
+        fi
+    elif [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+        if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+            if [ -L "$MAC_KMS_ENVELOPE_FILE" ] || [ ! -f "$MAC_KMS_ENVELOPE_FILE" ] || [ ! -r "$MAC_KMS_ENVELOPE_FILE" ]; then
+                fail_check "mac-kms-envelope-file" "MAC KMS envelope file is missing, unreadable, or a symlink: $MAC_KMS_ENVELOPE_FILE"
+            else
+                pass_check "mac-kms-config" "independent MAC KMS/HSM unwrap hook configured (envelope file validated; command value not logged)"
+            fi
+        else
+            pass_check "mac-kms-config" "independent MAC KMS/HSM unwrap hook configured (key bytes never logged)"
+        fi
+    fi
 
     if out=$(ns_dir "$BACKUP_DIR" "backup-dir"); then
         BACKUP_DIR_RESOLVED=$out
@@ -1510,6 +1612,18 @@ validate_inputs_and_verify() {
     # 1. basebackup_crypt.sh verify (fail closed, read-only)
     if [ -n "$BACKUP_DIR_RESOLVED" ] && [ -f "$BASEBACKUP_CRYPT" ] && [ -r "$BASEBACKUP_CRYPT" ]; then
         local bargs=(verify --backup-dir "$BACKUP_DIR_RESOLVED" --label "$LABEL" --passphrase-file "$PASSPHRASE_FILE")
+        if [ -n "$MAC_KEY_FILE" ]; then
+            bargs+=(--mac-key-file "$MAC_KEY_FILE")
+        fi
+        if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            bargs+=(--mac-kms-unwrap-command "$MAC_KMS_UNWRAP_COMMAND")
+        fi
+        if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+            bargs+=(--mac-kms-envelope-file "$MAC_KMS_ENVELOPE_FILE")
+        fi
+        if [ -n "$MAC_KEY_ID_OPT" ]; then
+            bargs+=(--mac-key-id "$MAC_KEY_ID_OPT")
+        fi
         if [ -n "$BASE_OFFSITE_DIR_RESOLVED" ]; then
             bargs+=(--offsite-dir "$BASE_OFFSITE_DIR_RESOLVED")
             if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
@@ -1529,6 +1643,18 @@ validate_inputs_and_verify() {
     # 2. wal_archive_crypt.sh verify (fail closed, read-only)
     if [ -n "$WAL_ARCHIVE_DIR_RESOLVED" ] && [ -f "$WAL_CRYPT" ] && [ -r "$WAL_CRYPT" ]; then
         local wargs=(verify --archive-dir "$WAL_ARCHIVE_DIR_RESOLVED" --passphrase-file "$PASSPHRASE_FILE")
+        if [ -n "$MAC_KEY_FILE" ]; then
+            wargs+=(--mac-key-file "$MAC_KEY_FILE")
+        fi
+        if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            wargs+=(--mac-kms-unwrap-command "$MAC_KMS_UNWRAP_COMMAND")
+        fi
+        if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+            wargs+=(--mac-kms-envelope-file "$MAC_KMS_ENVELOPE_FILE")
+        fi
+        if [ -n "$MAC_KEY_ID_OPT" ]; then
+            wargs+=(--mac-key-id "$MAC_KEY_ID_OPT")
+        fi
         if [ -n "$WAL_MANIFEST_DIR_RESOLVED" ]; then
             wargs+=(--manifest-dir "$WAL_MANIFEST_DIR_RESOLVED")
         fi
@@ -1617,6 +1743,44 @@ validate_inputs_and_verify() {
         fail_check "wal-manifest" "WAL archive manifest unavailable: ${WAL_MANIFEST_FILE:-unknown}"
     fi
 
+    # 4. Enforce MAC key source/id consistency across artifacts and config.
+    if [ -n "$BASE_MAC_SOURCE" ] && [ -n "$WAL_MAC_SOURCE" ]; then
+        if [ "$BASE_MAC_SOURCE" != "$WAL_MAC_SOURCE" ] || [ "$BASE_MAC_ID" != "$WAL_MAC_ID" ]; then
+            fail_check "mac-key-consistency" "basebackup MAC key (source=$BASE_MAC_SOURCE id=$BASE_MAC_ID) and WAL archive MAC key (source=$WAL_MAC_SOURCE id=$WAL_MAC_ID) do not match"
+        else
+            pass_check "mac-key-consistency" "basebackup and WAL archive MAC metadata agree (mac_key_source=$BASE_MAC_SOURCE mac_key_id=$BASE_MAC_ID)"
+        fi
+        local configured_source=derived configured_id=""
+        if [ -n "$MAC_KEY_FILE" ] || [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            configured_source=independent
+        fi
+        if [ -n "$MAC_KEY_FILE" ] && [ -f "$MAC_KEY_FILE" ] && [ -r "$MAC_KEY_FILE" ]; then
+            if configured_id=$(mac_key_compute_id "$MAC_KEY_FILE" "$MAC_KEY_ID_OPT"); then
+                :
+            else
+                configured_id=""
+                fail_check "mac-key-file" "$MAC_KEY_ERROR"
+            fi
+        elif [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            configured_id=$MAC_KEY_ID_OPT
+        fi
+        if [ "$BASE_MAC_SOURCE" = independent ]; then
+            if [ "$configured_source" != independent ]; then
+                fail_check "mac-key-source" "artifacts require an independent MAC key (mac_key_id=$BASE_MAC_ID) but no --mac-key-file/--mac-kms-unwrap-command is configured"
+            elif [ -n "$configured_id" ] && [ "$configured_id" != "$BASE_MAC_ID" ]; then
+                fail_check "mac-key-id" "MAC key id mismatch: configured/resolved '$configured_id' does not match manifest mac_key_id '$BASE_MAC_ID'"
+            else
+                pass_check "mac-key-auth" "encrypt-then-MAC authenticated with independent MAC key (mac_alg=hmac-sha256 mac_key_source=independent mac_key_id=$BASE_MAC_ID)"
+            fi
+        else
+            if [ "$configured_source" = independent ]; then
+                fail_check "mac-key-source" "artifacts use derived MAC key (mac_key_source=derived) but an independent MAC key was configured; refusing key-source mismatch"
+            else
+                pass_check "mac-key-auth" "encrypt-then-MAC authenticated with derived MAC key (mac_alg=hmac-sha256 mac_key_source=derived mac_key_id=none)"
+            fi
+        fi
+    fi
+
     if [ "$VERIFY_ONLY" -eq 0 ] && [ "$ERROR_COUNT" -eq 0 ]; then
         if ! select_recovery_target; then
             fail_check "drill-target" "$SELECT_TARGET_ERROR"
@@ -1625,8 +1789,10 @@ validate_inputs_and_verify() {
 }
 
 parse_basebackup_manifest() {
-    local manifest=$1 first_line line rec label stored enc key state mac_alg cmac
-    local tab=$'\t' count=0 re
+    local manifest=$1 first_line line rec label stored enc key state mac_alg cmac mac_source mac_id
+    local tab=$'\t' count=0 re re_v3 fmt_version
+    BASE_MAC_SOURCE=""
+    BASE_MAC_ID=""
     if [ -L "$manifest" ]; then
         PARSE_ERROR="basebackup manifest is a symlink: $manifest"
         return 1
@@ -1636,16 +1802,30 @@ parse_basebackup_manifest() {
         return 1
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=pgrust-basebackup-manifest-v2" ]; then
-        PARSE_ERROR="invalid basebackup manifest header (expected # format=pgrust-basebackup-manifest-v2): $manifest"
-        return 1
-    fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    case "$first_line" in
+        "# format=pgrust-basebackup-manifest-v2")
+            fmt_version=2
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        "# format=pgrust-basebackup-manifest-v3")
+            fmt_version=3
+            re_v3="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        *)
+            PARSE_ERROR="invalid basebackup manifest header (expected # format=pgrust-basebackup-manifest-v2 or v3): $manifest"
+            return 1
+            ;;
+    esac
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             ''|'#'*) continue ;;
         esac
-        if [[ ! "$line" =~ $re ]]; then
+        if [ "$fmt_version" -eq 3 ]; then
+            if [[ ! "$line" =~ $re_v3 ]]; then
+                PARSE_ERROR="invalid basebackup manifest record in $manifest"
+                return 1
+            fi
+        elif [[ ! "$line" =~ $re ]]; then
             PARSE_ERROR="invalid basebackup manifest record in $manifest"
             return 1
         fi
@@ -1657,6 +1837,21 @@ parse_basebackup_manifest() {
         state=${BASH_REMATCH[11]}
         mac_alg=${BASH_REMATCH[12]}
         cmac=${BASH_REMATCH[13]}
+        if [ "$fmt_version" -eq 3 ]; then
+            mac_source=${BASH_REMATCH[14]}
+            mac_id=${BASH_REMATCH[15]}
+            if ! mac_key_validate_meta "$mac_source" "$mac_id"; then
+                PARSE_ERROR="$MAC_KEY_ERROR in basebackup manifest $manifest"
+                return 1
+            fi
+            mac_source=$MAC_KEY_META_SOURCE
+            mac_id=$MAC_KEY_META_ID
+        else
+            mac_source=derived
+            mac_id=none
+        fi
+        BASE_MAC_SOURCE=$mac_source
+        BASE_MAC_ID=$mac_id
         count=$((count + 1))
         if [ "$count" -gt 1 ]; then
             PARSE_ERROR="basebackup manifest must contain exactly one record: $manifest"
@@ -1692,8 +1887,9 @@ parse_basebackup_manifest() {
 }
 
 parse_wal_manifest() {
-    local manifest=$1 first_line line tab=$'\t' re
-    local received name stored enc key state mac_alg cmac count=0 segs=0 pgrc=0
+    local manifest=$1 first_line line tab=$'\t' re re_v3 fmt_version
+    local received name stored enc key state mac_alg cmac mac_source mac_id
+    local count=0 segs=0 pgrc=0
     local plain_bytes pgrc_bytes=0
     local epoch newest_epoch="" newest_name="" newest_received=""
     WAL_ENTRY_COUNT=0
@@ -1701,6 +1897,8 @@ parse_wal_manifest() {
     WAL_PGRC_COUNT=0
     WAL_PGRC_BYTES=0
     WAL_PGRC_NAMES=()
+    WAL_MAC_SOURCE=""
+    WAL_MAC_ID=""
     if [ -L "$manifest" ]; then
         PARSE_ERROR="WAL archive manifest is a symlink: $manifest"
         return 1
@@ -1710,16 +1908,30 @@ parse_wal_manifest() {
         return 1
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=pgrust-wal-archive-manifest-v2" ]; then
-        PARSE_ERROR="invalid WAL archive manifest header (expected # format=pgrust-wal-archive-manifest-v2): $manifest"
-        return 1
-    fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    case "$first_line" in
+        "# format=pgrust-wal-archive-manifest-v2")
+            fmt_version=2
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        "# format=pgrust-wal-archive-manifest-v3")
+            fmt_version=3
+            re_v3="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        *)
+            PARSE_ERROR="invalid WAL archive manifest header (expected # format=pgrust-wal-archive-manifest-v2 or v3): $manifest"
+            return 1
+            ;;
+    esac
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             ''|'#'*) continue ;;
         esac
-        if [[ ! "$line" =~ $re ]]; then
+        if [ "$fmt_version" -eq 3 ]; then
+            if [[ ! "$line" =~ $re_v3 ]]; then
+                PARSE_ERROR="invalid WAL archive manifest record in $manifest"
+                return 1
+            fi
+        elif [[ ! "$line" =~ $re ]]; then
             PARSE_ERROR="invalid WAL archive manifest record in $manifest"
             return 1
         fi
@@ -1732,6 +1944,26 @@ parse_wal_manifest() {
         state=${BASH_REMATCH[10]}
         mac_alg=${BASH_REMATCH[11]}
         cmac=${BASH_REMATCH[12]}
+        if [ "$fmt_version" -eq 3 ]; then
+            mac_source=${BASH_REMATCH[13]}
+            mac_id=${BASH_REMATCH[14]}
+            if ! mac_key_validate_meta "$mac_source" "$mac_id"; then
+                PARSE_ERROR="$MAC_KEY_ERROR in WAL archive manifest for $name"
+                return 1
+            fi
+            mac_source=$MAC_KEY_META_SOURCE
+            mac_id=$MAC_KEY_META_ID
+        else
+            mac_source=derived
+            mac_id=none
+        fi
+        if [ -z "$WAL_MAC_SOURCE" ]; then
+            WAL_MAC_SOURCE=$mac_source
+            WAL_MAC_ID=$mac_id
+        elif [ "$WAL_MAC_SOURCE" != "$mac_source" ] || [ "$WAL_MAC_ID" != "$mac_id" ]; then
+            PARSE_ERROR="mixed MAC key source/id records in WAL archive manifest for $name"
+            return 1
+        fi
         if [[ ! "$received" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
             PARSE_ERROR="invalid received_at_utc in WAL archive manifest: $received"
             return 1
@@ -1977,6 +2209,18 @@ write_recovery_config() {
         if [ -n "$WAL_OFFSITE_DIR_RESOLVED" ]; then
             printf ' --offsite-dir %s' "$(shell_squote "$WAL_OFFSITE_DIR_RESOLVED")"
         fi
+        if [ -n "$MAC_KEY_FILE" ]; then
+            printf ' --mac-key-file %s' "$(shell_squote "$MAC_KEY_FILE")"
+        fi
+        if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+            printf ' --mac-kms-unwrap-command %s' "$(shell_squote "$MAC_KMS_UNWRAP_COMMAND")"
+        fi
+        if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+            printf ' --mac-kms-envelope-file %s' "$(shell_squote "$MAC_KMS_ENVELOPE_FILE")"
+        fi
+        if [ -n "$MAC_KEY_ID_OPT" ]; then
+            printf ' --mac-key-id %s' "$(shell_squote "$MAC_KEY_ID_OPT")"
+        fi
         # shellcheck disable=SC2016
         printf ' --passphrase-file %s --filename "$1" --target "$2" >> %s 2>&1\n' \
             "$(shell_squote "$PASSPHRASE_FILE")" "$(shell_squote "$WAL_FETCH_LOG")"
@@ -2093,6 +2337,18 @@ run_drill() {
 
     info "restoring encrypted basebackup label=$LABEL into disposable target $DATA_DIR"
     local restore_args=(restore --backup-dir "$BACKUP_DIR_RESOLVED" --label "$LABEL" --target "$DATA_DIR" --passphrase-file "$PASSPHRASE_FILE")
+    if [ -n "$MAC_KEY_FILE" ]; then
+        restore_args+=(--mac-key-file "$MAC_KEY_FILE")
+    fi
+    if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+        restore_args+=(--mac-kms-unwrap-command "$MAC_KMS_UNWRAP_COMMAND")
+    fi
+    if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+        restore_args+=(--mac-kms-envelope-file "$MAC_KMS_ENVELOPE_FILE")
+    fi
+    if [ -n "$MAC_KEY_ID_OPT" ]; then
+        restore_args+=(--mac-key-id "$MAC_KEY_ID_OPT")
+    fi
     if [ -n "$PG_BIN" ]; then
         restore_args+=(--pg-bin "$PG_BIN")
     fi
@@ -2472,15 +2728,27 @@ write_json_report() {
             printf '    "requirements": []\n'
             printf '  },\n'
         fi
+        local report_mac_source report_mac_id report_mac_scope report_kms_hook
+        report_mac_source=${BASE_MAC_SOURCE:-derived}
+        report_mac_id=${BASE_MAC_ID:-none}
+        if [ "$report_mac_source" = independent ]; then
+            report_mac_scope="ciphertext + authenticated manifest fields (encrypt-then-MAC v3; independent MAC key, MAC key = HMAC-SHA256(independent key, pgrust-encrypt-then-mac-key-v2))"
+        else
+            report_mac_scope="ciphertext + authenticated manifest fields (encrypt-then-MAC; MAC key = HMAC-SHA256(passphrase, pgrust-encrypt-then-mac-v1))"
+        fi
+        if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then report_kms_hook=true; else report_kms_hook=false; fi
         printf '  "encryption": {\n'
         printf '    "scheme": "openssl-aes-256-cbc",\n'
         printf '    "kdf": "pbkdf2-hmac-sha256",\n'
         printf '    "kdf_iterations": 200000,\n'
         printf '    "aead": false,\n'
         printf '    "mac_alg": "hmac-sha256",\n'
+        printf '    "mac_key_source": %s,\n' "$(json_q "$report_mac_source")"
+        printf '    "mac_key_id": %s,\n' "$(json_q "$report_mac_id")"
         printf '    "authenticated": true,\n'
-        printf '    "mac_scope": "ciphertext + authenticated manifest fields (encrypt-then-MAC; MAC key = HMAC-SHA256(passphrase, pgrust-encrypt-then-mac-v1))",\n'
+        printf '    "mac_scope": %s,\n' "$(json_q "$report_mac_scope")"
         printf '    "kms": false,\n'
+        printf '    "mac_kms_hook": %s,\n' "$report_kms_hook"
         printf '    "key_id": "none",\n'
         printf '    "passphrase_file_configured": true\n'
         printf '  },\n'
@@ -2589,7 +2857,7 @@ write_json_report() {
         printf '    "log": %s\n' "$(json_nullable_q "$DRILL_LOG")"
         printf '  },\n'
         printf '  "limitations": [\n'
-        printf '    %s,\n' "$(json_q "passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000 iterations) with encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields; no AEAD/GCM, no separate KMS/HSM MAC key hook, no automatic key rotation")"
+        printf '    %s,\n' "$(json_q "passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000 iterations) with encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields; optional independent MAC key file or operator KMS/HSM unwrap hook (no built-in external KMS/HSM client), no AEAD/GCM, no automatic key rotation")"
         printf '    %s,\n' "$(json_q "offsite immutable mode is a local mode-0444 directory with append-only local manifests (optional chattr +i); not cloud object-lock/WORM or remote transport")"
         if [ "$MODE" = pgrust ]; then
             printf '    %s,\n' "$(json_q "experimental small-scale arm64 pgrust-source encrypted PITR cadence (production_supported=false); native PostgreSQL 18 remains the production PITR path")"
@@ -2658,10 +2926,11 @@ write_markdown_report() {
             printf -- '- **Experimental / production supported:** true / false (experimental pgrust-source encrypted PITR cadence; NOT production PITR evidence; native PG18 is the supported path)\n'
             printf -- "- **Gate:** \`--experimental-pgrust-pitr\` acknowledged=true; --pgrust-bin \`%s\`\n" "${PGRUST_BIN_RESOLVED:-none}"
         else
-            printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256; local immutable-style offsite; no AEAD/GCM/KMS/cloud WORM)\n'
+            printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 with mac_key_source=%s mac_key_id=%s; local immutable-style offsite; no AEAD/GCM/built-in external KMS/cloud WORM)\n' "${BASE_MAC_SOURCE:-derived}" "${BASE_MAC_ID:-none}"
             printf -- '- **Experimental / production supported:** false / true (native PG18 path only; pgrust-source encrypted PITR cadence remains gated/experimental)\n'
         fi
         printf -- '- **Exit code:** %s\n' "$EXIT_CODE"
+        printf -- "- **Authentication:** mac_alg=%s authenticated=true mac_key_source=%s mac_key_id=%s\n" hmac-sha256 "${BASE_MAC_SOURCE:-derived}" "${BASE_MAC_ID:-none}"
         printf -- "- **Basebackup:** \`%s\` label \`%s\` verified=%s\n" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" "$BASE_VERIFY_OK"
         printf -- '- **Basebackup age / max age:** %ss / %ss (stale=%s, future=%s, age_ok=%s)\n' "${BASE_AGE_SECONDS:-unknown}" "$MAX_AGE_SECONDS" "$BASE_STALE" "$BASE_FUTURE" "$BASE_AGE_OK"
         printf -- "- **WAL archive:** \`%s\` verified=%s entries=%s segments=%s\n" "${WAL_ARCHIVE_DIR_RESOLVED:-none}" "$WAL_VERIFY_OK" "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT"
@@ -2720,7 +2989,7 @@ write_markdown_report() {
             done
         fi
         printf '\n## Limits\n\n'
-        printf -- '- Passphrase-only AES-256-CBC/PBKDF2 with encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM, separate KMS/HSM MAC key, or automatic key rotation).\n'
+        printf -- '- Passphrase-only AES-256-CBC/PBKDF2 with encrypt-then-MAC HMAC-SHA256 (optional independent MAC key file or operator KMS/HSM unwrap hook; no built-in external KMS/HSM client, no AEAD/GCM, no automatic key rotation).\n'
         printf -- '- Local mode-0444/append-only offsite is not cloud object-lock/WORM or remote transport.\n'
         if [ "$MODE" = pgrust ]; then
             printf -- '- Experimental small-scale arm64 pgrust-source encrypted PITR cadence (production_supported=false); native PostgreSQL 18 remains the production PITR path; no x86_64/hosted CI/scale SLA.\n'
@@ -2759,7 +3028,10 @@ write_history_record() {
     else
         pgrc_ok_json="false"
     fi
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"mac":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"source_flavor":%s,"target_flavor":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"pgrust_sharedir":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"pgrc_archive_parts_expected":%s,"pgrc_archive_parts_ok":%s,"pg_checksums_verified":%s,"warnings":%s,"errors":%s}' \
+    local hist_mac_source hist_mac_id
+    hist_mac_source=${BASE_MAC_SOURCE:-derived}
+    hist_mac_id=${BASE_MAC_ID:-none}
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"mac":%s,"mac_alg":%s,"mac_key_source":%s,"mac_key_id":%s,"authenticated":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"source_flavor":%s,"target_flavor":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"pgrust_sharedir":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"pgrc_archive_parts_expected":%s,"pgrc_archive_parts_ok":%s,"pg_checksums_verified":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_nullable_num "$NOW_EPOCH")" \
@@ -2772,6 +3044,10 @@ write_history_record() {
         "$scope_json" \
         "$(json_q "openssl-aes-256-cbc")" \
         "$(json_q "hmac-sha256")" \
+        "$(json_q "hmac-sha256")" \
+        "$(json_q "$hist_mac_source")" \
+        "$(json_q "$hist_mac_id")" \
+        "true" \
         "$(json_q "none")" \
         "$(json_b "$([ -n "$BASE_OFFSITE_DIR_RESOLVED" ] || [ -n "$WAL_OFFSITE_DIR_RESOLVED" ] && printf 1 || printf 0)")" \
         "$(json_b "$OFFSITE_IMMUTABLE")" \

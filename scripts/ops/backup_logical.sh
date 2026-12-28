@@ -11,6 +11,8 @@ umask 077
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 REQUIRED_PG_MAJOR=18
 
 PG_BIN=${PG_BIN:-}
@@ -49,7 +51,19 @@ KMS_WRAP_SCHEME=operator-command-v1
 KMS_TMP_DIR=""
 MAC_TMP_DIR=""
 IMMUTABLE_FORMAT=pgrust-immutable-offsite-manifest-v2
+IMMUTABLE_FORMAT_V3=pgrust-immutable-offsite-manifest-v3
+IMMUTABLE_FORMAT_ACTIVE=""
 MAC_ALG=hmac-sha256
+MAC_KEY_FILE=${BACKUP_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${BACKUP_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${BACKUP_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${BACKUP_MAC_KEY_ID:-}
+MAC_KEY_ARG_SET=0
+MAC_KMS_ARG_SET=0
+MAC_ENVELOPE_ARG_SET=0
+MAC_KEY_ID_ARG_SET=0
+META_MAC_KEY_SOURCE=""
+META_MAC_KEY_ID=""
 IMMUTABLE_MANIFEST_NAME=immutable-manifest.tsv
 IMMUTABLE_RECORD_EXISTS=0
 IMMUTABLE_ENTRY_COUNT=0
@@ -151,6 +165,35 @@ Encryption (optional; plain backups remain the default):
                           BACKUP_KMS_UNWRAP_COMMAND). Same command contract as
                           restore_drill.sh: wrapped bytes on stdin, raw 32-byte
                           DEK on stdout; stderr suppressed.
+  --mac-key-file FILE     Optional independent MAC key file (raw >=32 bytes,
+                          regular non-symlink, owner-only mode such as 0600;
+                          or BACKUP_MAC_KEY_FILE). When set, encrypt-then-MAC
+                          uses the W230 independent-key construction (v3) and
+                          .meta records mac_key_source=independent and
+                          mac_key_id=<id>; otherwise the W226 derived MAC key
+                          (v2) is used. The key value is never placed in argv,
+                          logs, .meta, or reports. Recommended on its own
+                          storage/device.
+  --mac-kms-unwrap-command CMD
+                          Optional operator KMS/HSM unwrap hook for the
+                          independent MAC key (or
+                          BACKUP_MAC_KMS_UNWRAP_COMMAND), mutual exclusive with
+                          --mac-key-file. Executed via /bin/sh -c CMD with env
+                          MAC_KEY_ID (--mac-key-id or default) and optional
+                          envelope bytes on stdin (--mac-kms-envelope-file);
+                          writes raw MAC key (>=32 bytes) to stdout; output is
+                          captured to a private 0600 temp file and removed on
+                          exit; stderr suppressed. No build-in KMS/HSM/cloud
+                          client is provided.
+  --mac-kms-envelope-file FILE
+                          Optional key-envelope bytes piped to
+                          --mac-kms-unwrap-command stdin (or
+                          BACKUP_MAC_KMS_ENVELOPE_FILE).
+  --mac-key-id ID         Optional MAC key identifier [A-Za-z0-9._:@-]+
+                          recorded as mac_key_id and exported as MAC_KEY_ID to
+                          the KMS unwrap hook (or BACKUP_MAC_KEY_ID). When
+                          omitted, mac_key_id is a non-secret fingerprint
+                          sha256:<first 16 hex of SHA-256(key)>.
 
 Offsite copy (optional):
   --offsite-dir DIR       Copy the published dump and its .sha256/.meta
@@ -198,8 +241,9 @@ Environment:
   PG_BIN, PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD, PGPASSFILE,
   BACKUP_DIR, BACKUP_COMPRESS, BACKUP_KEEP, BACKUP_ENCRYPT,
   BACKUP_ENCRYPT_PASSPHRASE_FILE, BACKUP_KMS_WRAP_COMMAND,
-  BACKUP_KMS_UNWRAP_COMMAND, BACKUP_KMS_KEY_ID, BACKUP_OFFSITE_DIR,
-  BACKUP_OFFSITE_KEEP,
+  BACKUP_KMS_UNWRAP_COMMAND, BACKUP_KMS_KEY_ID, BACKUP_MAC_KEY_FILE,
+  BACKUP_MAC_KMS_UNWRAP_COMMAND, BACKUP_MAC_KMS_ENVELOPE_FILE,
+  BACKUP_MAC_KEY_ID, BACKUP_OFFSITE_DIR, BACKUP_OFFSITE_KEEP,
   BACKUP_OFFSITE_IMMUTABLE, BACKUP_OFFSITE_CHATTR, OPENSSL_BIN are honored.
   The connection password and encryption passphrase are never printed. Set
   PGPASSFILE (mode 0600) or PGPASSWORD, or use --password-file.
@@ -213,10 +257,14 @@ Notes:
     kms-envelope delegates wrapping to an operator-supplied KMS/HSM command
     (no built-in KMS/HSM/cloud client). Both encrypted modes add
     encrypt-then-MAC HMAC-SHA256 (mac_alg/ciphertext_mac in .meta) over the
-    ciphertext and all other .meta lines; there is no AEAD/GCM and no separate
-    MAC key management (the MAC key is derived from the same passphrase or
-    DEK), and legacy encrypted artifacts without a MAC are refused. Neither is
-    a substitute for external key management, separate key storage, or
+    ciphertext and all other .meta lines. By default the MAC key is derived
+    from the same passphrase or DEK (W226 v2); --mac-key-file or
+    --mac-kms-unwrap-command enables an independent MAC key with domain
+    separation (W230 v3, mac_key_source=independent/mac_key_id=<id>, immutable
+    manifest v3), while legacy derived v2 artifacts remain accepted. There is
+    no AEAD/GCM, no built-in external KMS/HSM client, and no automatic key
+    rotation; legacy encrypted artifacts without a MAC are refused. None of
+    this is a substitute for external key management, separate key storage, or
     cloud/object-lock offsite transport. Local 0444/chattr immutability is not
     a remote WORM guarantee.
 EOF
@@ -253,6 +301,9 @@ cleanup() {
     fi
     if [ -n "${MAC_TMP_DIR:-}" ] && [ -d "$MAC_TMP_DIR" ]; then
         rm -rf -- "$MAC_TMP_DIR"
+    fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
     fi
     exit "$status"
 }
@@ -318,6 +369,27 @@ is_mac_hex() {
     [ "${#1}" -eq 64 ]
 }
 
+parse_meta_mac_key_fields() {
+    local meta=$1 label=$2
+    local src src_count id id_count
+    src_count=$(grep -c '^mac_key_source=' "$meta" 2>/dev/null || true)
+    id_count=$(grep -c '^mac_key_id=' "$meta" 2>/dev/null || true)
+    if [ "$src_count" -eq 0 ] && [ "$id_count" -eq 0 ]; then
+        src=derived
+        id=none
+    elif [ "$src_count" -eq 1 ] && [ "$id_count" -eq 1 ]; then
+        src=$(sed -n 's/^mac_key_source=//p' "$meta" | head -n 1 | tr -d '\r')
+        id=$(sed -n 's/^mac_key_id=//p' "$meta" | head -n 1 | tr -d '\r')
+    else
+        die "metadata must contain mac_key_source and mac_key_id together or neither (source=$src_count id=$id_count): $meta ($label)"
+    fi
+    if ! mac_key_validate_meta "$src" "$id"; then
+        die "$MAC_KEY_ERROR: $meta ($label)"
+    fi
+    META_MAC_KEY_SOURCE=$MAC_KEY_META_SOURCE
+    META_MAC_KEY_ID=$MAC_KEY_META_ID
+}
+
 validate_meta_mac_fields() {
     local meta=$1 label=$2
     local count mac_alg cmac
@@ -337,8 +409,16 @@ compute_backup_mac_from_context() {
     local key_file=$1 key_mode=$2 data_file=$3 label=$4
     local mac
     resolve_hmac_helper
-    mac=$(perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" --data "$data_file" --context-file -) \
-        || die "failed to compute ciphertext HMAC-SHA256 for $label (no artifact published)"
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        [ -n "$MAC_KEY_RESOLVED_PATH" ] && [ -f "$MAC_KEY_RESOLVED_PATH" ] && [ -r "$MAC_KEY_RESOLVED_PATH" ] \
+            || die "resolved independent MAC key material is missing or unreadable; no backup published"
+        mac=$(perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" \
+            --data "$data_file" --context-file -) \
+            || die "failed to compute ciphertext HMAC-SHA256 for $label (no artifact published)"
+    else
+        mac=$(perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" --data "$data_file" --context-file -) \
+            || die "failed to compute ciphertext HMAC-SHA256 for $label (no artifact published)"
+    fi
     is_mac_hex "$mac" || die "HMAC helper returned invalid ciphertext MAC for $label"
     printf '%s\n' "$mac"
 }
@@ -351,7 +431,22 @@ verify_backup_artifact_mac() {
         return 0
     fi
     resolve_hmac_helper
+    parse_meta_mac_key_fields "$meta" "$label"
     cmac=$(validate_meta_mac_fields "$meta" "$label") || exit 1
+    if [ "$META_MAC_KEY_SOURCE" != "$MAC_KEY_RESOLVED_SOURCE" ]; then
+        die "MAC key source mismatch for $label: metadata mac_key_source=$META_MAC_KEY_SOURCE but configured=$MAC_KEY_RESOLVED_SOURCE"
+    fi
+    if [ "$META_MAC_KEY_SOURCE" = independent ]; then
+        if [ "$META_MAC_KEY_ID" != "$MAC_KEY_RESOLVED_ID" ]; then
+            die "MAC key id mismatch for $label: metadata mac_key_id=$META_MAC_KEY_ID configured=$MAC_KEY_RESOLVED_ID"
+        fi
+        if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+            | perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" \
+                --data "$cipher" --context-file - --check "$cmac" >/dev/null 2>&1; then
+            die "ciphertext MAC verification failed for $label (wrong MAC key or tampered ciphertext/metadata)"
+        fi
+        return 0
+    fi
     case "$enc" in
         openssl-aes-256-cbc)
             [ -n "$PASSPHRASE_FILE" ] || die "encrypted artifact requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE to verify ciphertext MAC: $label"
@@ -472,8 +567,8 @@ ensure_readonly_file() {
 immutable_manifest_validate_entries() {
     local dir=$1 verify_mac=${2:-0}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
-    local first_line line line_no=0 tab=$'\t' re
-    local f_base f_sha f_bytes f_enc f_key f_mode f_mac_alg f_cmac
+    local first_line line line_no=0 tab=$'\t' re fmt_version
+    local f_base f_sha f_bytes f_enc f_key f_mode f_mac_alg f_cmac f_source f_id
     local f_sha_lc f_mode_num path actual_mode actual_sha actual_bytes
     local sha_side meta_side sf sf_mode count side_line m_fmt m_file m_sha m_bytes m_enc m_cipher m_kdf m_iter m_digest m_key m_scheme m_wrapped m_sha_lc m_mac_alg m_cmac meta_cmac
     IMMUTABLE_ENTRY_COUNT=0
@@ -488,10 +583,21 @@ immutable_manifest_validate_entries() {
         die "immutable manifest is not a regular readable file: $manifest"
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=$IMMUTABLE_FORMAT" ]; then
-        die "invalid immutable manifest header (expected '# format=$IMMUTABLE_FORMAT'): $manifest"
-    fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    case "$first_line" in
+        "# format=$IMMUTABLE_FORMAT")
+            fmt_version=2
+            IMMUTABLE_FORMAT_ACTIVE=$IMMUTABLE_FORMAT
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        "# format=$IMMUTABLE_FORMAT_V3")
+            fmt_version=3
+            IMMUTABLE_FORMAT_ACTIVE=$IMMUTABLE_FORMAT_V3
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        *)
+            die "invalid immutable manifest header (expected '# format=$IMMUTABLE_FORMAT' or '# format=$IMMUTABLE_FORMAT_V3'): $manifest"
+            ;;
+    esac
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -508,6 +614,13 @@ immutable_manifest_validate_entries() {
         f_mode=${BASH_REMATCH[7]}
         f_mac_alg=${BASH_REMATCH[8]}
         f_cmac=${BASH_REMATCH[9]}
+        if [ "$fmt_version" -eq 3 ]; then
+            f_source=${BASH_REMATCH[10]}
+            f_id=${BASH_REMATCH[11]}
+        else
+            f_source=derived
+            f_id=none
+        fi
         case "$f_base" in
             /*|*/*|.|..|.*)
                 die "invalid backup_file '$f_base' in immutable manifest line $line_no: $manifest"
@@ -534,12 +647,18 @@ immutable_manifest_validate_entries() {
                 if [ "$f_mac_alg" != none ] || [ "$f_cmac" != none ]; then
                     die "unencrypted immutable record must use mac_alg=none ciphertext_mac=none: $f_base"
                 fi
+                if [ "$fmt_version" -eq 3 ] && { [ "$f_source" != none ] || [ "$f_id" != none ]; }; then
+                    die "unencrypted immutable v3 record must use mac_key_source=none mac_key_id=none: $f_base"
+                fi
                 ;;
             openssl-aes-256-cbc|kms-envelope)
                 if [ "$f_mac_alg" != "$MAC_ALG" ] || ! is_mac_hex "$f_cmac"; then
                     die "encrypted immutable record has missing/invalid mac_alg or ciphertext_mac: $f_base"
                 fi
                 f_cmac=$(printf '%s' "$f_cmac" | tr 'A-F' 'a-f')
+                mac_key_validate_meta "$f_source" "$f_id" || die "invalid immutable manifest MAC key fields for '$f_base': $MAC_KEY_ERROR"
+                f_source=$MAC_KEY_META_SOURCE
+                f_id=$MAC_KEY_META_ID
                 ;;
         esac
         if grep -Fqx -- "$f_base" <<< "$IMMUTABLE_SEEN_BASES"; then
@@ -631,6 +750,10 @@ immutable_manifest_validate_entries() {
                 if [ "$m_enc" != "$f_enc" ] || [ "$m_cipher" != aes-256-cbc ] || [ "$m_kdf" != pbkdf2 ] || [ "$m_iter" != 200000 ] || [ "$m_digest" != sha256 ]; then
                     die "immutable metadata encryption fields do not match manifest: $meta_side"
                 fi
+                parse_meta_mac_key_fields "$meta_side" "$f_base"
+                if [ "$META_MAC_KEY_SOURCE" != "$f_source" ] || [ "$META_MAC_KEY_ID" != "$f_id" ]; then
+                    die "immutable metadata MAC key source/id do not match immutable manifest for '$f_base': $meta_side"
+                fi
                 meta_cmac=$(validate_meta_mac_fields "$meta_side" "$f_base") || exit 1
                 if [ "$m_mac_alg" != "$MAC_ALG" ] || [ "$meta_cmac" != "$f_cmac" ]; then
                     die "immutable metadata MAC fields do not match immutable manifest for '$f_base': $meta_side"
@@ -645,6 +768,10 @@ immutable_manifest_validate_entries() {
                 fi
                 if [ "$m_scheme" != "$KMS_WRAP_SCHEME" ] || [ -z "$m_wrapped" ]; then
                     die "immutable metadata kms_wrap_scheme/wrapped_dek invalid: $meta_side"
+                fi
+                parse_meta_mac_key_fields "$meta_side" "$f_base"
+                if [ "$META_MAC_KEY_SOURCE" != "$f_source" ] || [ "$META_MAC_KEY_ID" != "$f_id" ]; then
+                    die "immutable metadata MAC key source/id do not match immutable manifest for '$f_base': $meta_side"
                 fi
                 meta_cmac=$(validate_meta_mac_fields "$meta_side" "$f_base") || exit 1
                 if [ "$m_mac_alg" != "$MAC_ALG" ] || [ "$meta_cmac" != "$f_cmac" ]; then
@@ -663,42 +790,72 @@ immutable_manifest_validate_entries() {
 }
 
 immutable_precheck_conflict() {
-    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mac_alg=${7:-none} cmac=${8:-none}
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mac_alg=${7:-none} cmac=${8:-none} source=${9:-derived} id=${10:-none}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
-    local existing e_sha e_bytes e_enc e_key e_mac_alg e_cmac e_sha_lc sha_lc cmac_lc
+    local existing e_sha e_bytes e_enc e_key e_mac_alg e_cmac e_source e_id e_sha_lc sha_lc cmac_lc
     IMMUTABLE_RECORD_EXISTS=0
     if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
         return 0
     fi
+    IMMUTABLE_FORMAT_ACTIVE=""
     immutable_manifest_validate_entries "$dir" 0
     existing=$(awk -F '\t' -v b="$base" '!/^#/ && $2 == b { print; exit }' "$manifest")
     if [ -n "$existing" ]; then
-        IFS=$'\t' read -r _ _ e_sha e_bytes e_enc e_key _ e_mac_alg e_cmac <<< "$existing"
+        e_source=""
+        e_id=""
+        IFS=$'\t' read -r _ _ e_sha e_bytes e_enc e_key _ e_mac_alg e_cmac e_source e_id <<< "$existing"
+        if [ "$IMMUTABLE_FORMAT_ACTIVE" = "$IMMUTABLE_FORMAT" ]; then
+            e_source=derived
+            e_id=none
+        fi
         e_sha_lc=$(printf '%s' "$e_sha" | tr 'A-F' 'a-f')
         sha_lc=$(printf '%s' "$sha" | tr 'A-F' 'a-f')
         e_cmac=$(printf '%s' "$e_cmac" | tr 'A-F' 'a-f')
         cmac_lc=$(printf '%s' "$cmac" | tr 'A-F' 'a-f')
-        if [ "$e_sha_lc" != "$sha_lc" ] || [ "$e_bytes" != "$bytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key_id" ] || [ "$e_mac_alg" != "$mac_alg" ] || [ "$e_cmac" != "$cmac_lc" ]; then
-            die "conflicting immutable manifest entry for '$base' (manifest sha256=$e_sha_lc bytes=$e_bytes encryption=$e_enc key_id=$e_key mac_alg=$e_mac_alg ciphertext_mac=$e_cmac; new sha256=$sha_lc bytes=$bytes encryption=$enc key_id=$key_id mac_alg=$mac_alg ciphertext_mac=$cmac_lc); refusing to overwrite immutable record"
+        if [ "$e_sha_lc" != "$sha_lc" ] || [ "$e_bytes" != "$bytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key_id" ] || [ "$e_mac_alg" != "$mac_alg" ] || [ "$e_cmac" != "$cmac_lc" ] \
+            || { [ "$enc" != none ] && { [ "$e_source" != "$source" ] || [ "$e_id" != "$id" ]; }; }; then
+            die "conflicting immutable manifest entry for '$base' (manifest sha256=$e_sha_lc bytes=$e_bytes encryption=$e_enc key_id=$e_key mac_alg=$e_mac_alg ciphertext_mac=$e_cmac mac_key_source=$e_source mac_key_id=$e_id; new sha256=$sha_lc bytes=$bytes encryption=$enc key_id=$key_id mac_alg=$mac_alg ciphertext_mac=$cmac_lc mac_key_source=$source mac_key_id=$id); refusing to overwrite immutable record"
         fi
         IMMUTABLE_RECORD_EXISTS=1
+    elif [ "$IMMUTABLE_FORMAT_ACTIVE" = "$IMMUTABLE_FORMAT" ] && [ "$source" = independent ]; then
+        die "existing immutable manifest uses '$IMMUTABLE_FORMAT' without MAC key source/id columns; cannot append independent MAC-key record (use a new offsite directory or migrate): $manifest"
     fi
 }
 
 immutable_append_record() {
-    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mode=$7 mac_alg=$8 cmac=$9
-    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mode=$7 mac_alg=$8 cmac=$9 source=${10:-derived} id=${11:-none}
+    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at existing_fmt
     if [ -L "$manifest" ]; then
         die "immutable manifest is a symlink: $manifest"
     fi
     if [ ! -e "$manifest" ]; then
-        printf '# format=%s\n' "$IMMUTABLE_FORMAT" > "$manifest" || die "cannot create immutable manifest: $manifest"
+        if [ "$source" = independent ]; then
+            {
+                printf '# format=%s\n' "$IMMUTABLE_FORMAT_V3"
+                printf '# verified_at_utc\tbackup_file\tsha256\tbytes\tencryption\tkey_id\tmode\tmac_alg\tciphertext_mac\tmac_key_source\tmac_key_id\n'
+            } > "$manifest" || die "cannot create immutable manifest: $manifest"
+        else
+            printf '# format=%s\n' "$IMMUTABLE_FORMAT" > "$manifest" || die "cannot create immutable manifest: $manifest"
+        fi
         chmod 600 "$manifest" 2>/dev/null || true
     fi
-    verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
-        || die "cannot append immutable manifest record: $manifest"
+    IFS= read -r existing_fmt < "$manifest" || true
+    if [ "$existing_fmt" = "# format=$IMMUTABLE_FORMAT_V3" ]; then
+        verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" "$mac_alg" "$cmac" "$source" "$id" >> "$manifest" \
+            || die "cannot append immutable manifest record: $manifest"
+    elif [ "$existing_fmt" = "# format=$IMMUTABLE_FORMAT" ]; then
+        if [ "$source" = independent ]; then
+            die "existing immutable manifest uses '$IMMUTABLE_FORMAT' without MAC key source/id columns; cannot append independent MAC-key record: $manifest"
+        fi
+        verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
+            || die "cannot append immutable manifest record: $manifest"
+    else
+        die "invalid immutable manifest header: $manifest"
+    fi
     fsync_path "$manifest" || die "failed to fsync immutable manifest: $manifest"
     fsync_path "$dir" || die "failed to fsync offsite directory after immutable manifest append: $dir"
 }
@@ -952,6 +1109,50 @@ while [ $# -gt 0 ]; do
             KMS_UNWRAP_ARG_SET=1
             shift
             ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            MAC_KEY_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            MAC_KEY_ARG_SET=1
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            MAC_KMS_ARG_SET=1
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            MAC_KMS_ARG_SET=1
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            MAC_ENVELOPE_ARG_SET=1
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            MAC_ENVELOPE_ARG_SET=1
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
+            shift
+            ;;
         --dry-run|--check)
             DRY_RUN=1
             shift
@@ -998,6 +1199,15 @@ fi
 if [ "$KMS_UNWRAP_ARG_SET" -eq 1 ] && [ "$VERIFY_IMMUTABLE" -ne 1 ]; then
     usage_error "--kms-unwrap-command is only valid with --offsite-verify-immutable"
 fi
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
 
 if [ "$VERIFY_IMMUTABLE" -eq 1 ]; then
     [ -n "$OFFSITE_DIR" ] || usage_error "--offsite-verify-immutable requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
@@ -1006,6 +1216,9 @@ if [ "$VERIFY_IMMUTABLE" -eq 1 ]; then
     fi
     if [ ! -e "$OFFSITE_DIR" ] || [ ! -d "$OFFSITE_DIR" ]; then
         die "offsite directory does not exist or is not a directory: $OFFSITE_DIR"
+    fi
+    if ! mac_key_resolve_create "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT"; then
+        die "$MAC_KEY_ERROR"
     fi
     VERIFY_DIR=$(cd "$OFFSITE_DIR" && pwd -P) || die "cannot resolve offsite directory: $OFFSITE_DIR"
     verify_immutable_directory "$VERIFY_DIR"
@@ -1081,6 +1294,10 @@ case "$ENCRYPT_MODE" in
         if [ -n "$KMS_WRAP_COMMAND" ] && [ "$ENCRYPT_ARG_SET" -eq 0 ]; then
             usage_error "BACKUP_KMS_WRAP_COMMAND is set but encryption is disabled; set --encrypt kms-envelope or auto (or BACKUP_ENCRYPT)"
         fi
+        if [ -n "$MAC_KEY_FILE" ] || [ -n "$MAC_KMS_UNWRAP_COMMAND" ] || [ -n "$MAC_KMS_ENVELOPE_FILE" ] || [ -n "$MAC_KEY_ID_OPT" ] \
+            || [ "$MAC_KEY_ARG_SET" -eq 1 ] || [ "$MAC_KMS_ARG_SET" -eq 1 ] || [ "$MAC_ENVELOPE_ARG_SET" -eq 1 ] || [ "$MAC_KEY_ID_ARG_SET" -eq 1 ]; then
+            usage_error "independent MAC key options (--mac-key-file/--mac-kms-unwrap-command/--mac-key-id) require encryption to be enabled"
+        fi
         RESOLVED_ENCRYPT=none
         ;;
     auto)
@@ -1144,6 +1361,26 @@ elif [ "$RESOLVED_ENCRYPT" = openssl-aes-256-cbc ]; then
     KEY_ID_IMMUTABLE=none
 else
     KEY_ID_IMMUTABLE=none
+fi
+
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    if [ "$DRY_RUN" -eq 1 ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+        if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+            if [ -L "$MAC_KMS_ENVELOPE_FILE" ]; then
+                die "MAC KMS envelope file is a symlink (refusing): $MAC_KMS_ENVELOPE_FILE"
+            fi
+            if [ ! -f "$MAC_KMS_ENVELOPE_FILE" ] || [ ! -r "$MAC_KMS_ENVELOPE_FILE" ]; then
+                die "MAC KMS envelope file is missing or not a regular readable file: $MAC_KMS_ENVELOPE_FILE"
+            fi
+        fi
+        MAC_KEY_RESOLVED_SOURCE=independent
+        MAC_KEY_RESOLVED_PATH="<kms-unwrap-not-run-in-dry-run>"
+        MAC_KEY_RESOLVED_ID=${MAC_KEY_ID_OPT:-"<computed-on-unwrap>"}
+    else
+        if ! mac_key_resolve_create "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT"; then
+            die "$MAC_KEY_ERROR"
+        fi
+    fi
 fi
 
 if [ -n "$COMPRESS" ]; then
@@ -1343,9 +1580,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: compression=$COMPRESS"
     fi
     if [ "$RESOLVED_ENCRYPT" = openssl-aes-256-cbc ]; then
-        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG (streamed to ciphertext; passphrase file configured, value not printed)"
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID (streamed to ciphertext; passphrase file configured, value not printed)"
     elif [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
-        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG (random 32-byte DEK wrapped by configured operator command; command not printed)"
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID (random 32-byte DEK wrapped by configured operator command; command not printed)"
     fi
     if [ -n "$OFFSITE_DIR" ]; then
         info "dry-run: would replicate verified backup ($BASE + .sha256, .meta) to offsite directory: $OFFSITE_OUT_DIR"
@@ -1505,26 +1742,41 @@ write_backup_meta_body() {
             printf 'kms_key_id=%s\n' "$KMS_KEY_ID"
             printf 'wrapped_dek=%s\n' "$WRAPPED_DEK_B64"
         fi
+        printf 'mac_key_source=%s\n' "$MAC_KEY_RESOLVED_SOURCE"
+        printf 'mac_key_id=%s\n' "$MAC_KEY_RESOLVED_ID"
     fi
 }
 
 CIPHERTEXT_MAC=""
 ARTIFACT_MAC_ALG=none
 ARTIFACT_MAC=none
+ARTIFACT_MAC_KEY_SOURCE=none
+ARTIFACT_MAC_KEY_ID=none
 if [ "$RESOLVED_ENCRYPT" != none ]; then
     resolve_hmac_helper
-    if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        [ -f "$MAC_KEY_RESOLVED_PATH" ] && [ -r "$MAC_KEY_RESOLVED_PATH" ] || die "independent MAC key material is missing or unreadable; no backup published"
+        if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+            HMAC_KEY_FILE=$KMS_DEK_FILE
+            HMAC_KEY_MODE=raw
+        else
+            HMAC_KEY_FILE=$PASSPHRASE_FILE
+            HMAC_KEY_MODE=passphrase
+        fi
+    elif [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
         HMAC_KEY_FILE=$KMS_DEK_FILE
         HMAC_KEY_MODE=raw
     else
         HMAC_KEY_FILE=$PASSPHRASE_FILE
         HMAC_KEY_MODE=passphrase
     fi
-    [ -f "$HMAC_KEY_FILE" ] && [ -r "$HMAC_KEY_FILE" ] || die "MAC key material is missing or unreadable; no backup published"
+    [ "$MAC_KEY_RESOLVED_SOURCE" = independent ] || { [ -f "$HMAC_KEY_FILE" ] && [ -r "$HMAC_KEY_FILE" ]; } || die "MAC key material is missing or unreadable; no backup published"
     CIPHERTEXT_MAC=$(write_backup_meta_body | compute_backup_mac_from_context "$HMAC_KEY_FILE" "$HMAC_KEY_MODE" "$PARTIAL_FILE" "$BASE")
     is_mac_hex "$CIPHERTEXT_MAC" || die "ciphertext MAC computation failed; no backup published"
     ARTIFACT_MAC_ALG=$MAC_ALG
     ARTIFACT_MAC=$CIPHERTEXT_MAC
+    ARTIFACT_MAC_KEY_SOURCE=$MAC_KEY_RESOLVED_SOURCE
+    ARTIFACT_MAC_KEY_ID=$MAC_KEY_RESOLVED_ID
 fi
 
 mv -- "$PARTIAL_FILE" "$DUMP_PATH" || die "cannot move dump into place: $DUMP_PATH"
@@ -1553,9 +1805,9 @@ fi
 
 info "backup complete: $DUMP_PATH"
 if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
-    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG (sha256+hmac over ciphertext+metadata; DEK not logged)"
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID (sha256+hmac over ciphertext+metadata; DEK not logged)"
 elif [ "$RESOLVED_ENCRYPT" != none ]; then
-    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG (sha256+hmac over ciphertext+metadata)"
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID (sha256+hmac over ciphertext+metadata)"
 fi
 info "sha256=$SHA256 bytes=$DUMP_BYTES duration=${DURATION}s"
 
@@ -1617,7 +1869,7 @@ if [ -n "$OFFSITE_DIR" ]; then
         printf '%s: warning: offsite copy is unencrypted; consider --encrypt openssl-aes-256-cbc or kms-envelope\n' "$SCRIPT_NAME" >&2
     fi
     if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
-        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC"
+        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC" "$ARTIFACT_MAC_KEY_SOURCE" "$ARTIFACT_MAC_KEY_ID"
     fi
     info "replicating backup to offsite directory: $OFFSITE_OUT_DIR"
     SHA_SIDECAR_SHA=$(sha256_file "$DUMP_PATH.sha256") || die "failed to compute sha256 of checksum sidecar"
@@ -1646,7 +1898,7 @@ if [ -n "$OFFSITE_DIR" ]; then
         ensure_readonly_file "$OFFSITE_OUT_DIR/$BASE.meta"
         fsync_path "$OFFSITE_OUT_DIR" || die "failed to fsync offsite directory after chmod 0444"
         if [ "$IMMUTABLE_RECORD_EXISTS" -eq 0 ]; then
-            immutable_append_record "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "0444" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC"
+            immutable_append_record "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "0444" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC" "$ARTIFACT_MAC_KEY_SOURCE" "$ARTIFACT_MAC_KEY_ID"
         else
             info "immutable manifest record already present for $BASE; not appending duplicate"
         fi

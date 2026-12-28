@@ -20,6 +20,8 @@ umask 077
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 REQUIRED_PG_MAJOR=18
 DEFAULT_PORT=55432
 
@@ -30,6 +32,15 @@ REQUIRE_CHECKSUM=0
 PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
 KMS_UNWRAP_COMMAND=${BACKUP_KMS_UNWRAP_COMMAND:-}
 KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-}
+MAC_KEY_FILE=${BACKUP_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${BACKUP_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${BACKUP_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${BACKUP_MAC_KEY_ID:-}
+MAC_KEY_ID_ARG_SET=0
+META_MAC_KEY_SOURCE=""
+META_MAC_KEY_ID=""
+META_MAC_KEY_SOURCE_COUNT=0
+META_MAC_KEY_ID_COUNT=0
 OPENSSL_BIN=${OPENSSL_BIN:-}
 IS_ENCRYPTED=0
 ENCRYPTION_MODE=""
@@ -115,6 +126,31 @@ Dump integrity:
                           supplied it must match .meta kms_key_id, otherwise the
                           restore fails closed. The metadata key id is used for
                           KMS_KEY_ID when this option is omitted.
+  --mac-key-file FILE     Independent MAC key file for artifacts with
+                          mac_key_source=independent (raw >=32 bytes, regular
+                          non-symlink, owner-only mode such as 0600; or
+                          BACKUP_MAC_KEY_FILE). When omitted (or when metadata
+                          says mac_key_source=derived), the W226 derived MAC key
+                          is used. Supplying an independent key for a derived
+                          artifact or omitting it for an independent artifact
+                          fails closed. Key bytes are never printed or passed in
+                          argv.
+  --mac-kms-unwrap-command CMD
+                          Operator KMS/HSM unwrap hook for the independent MAC
+                          key (or BACKUP_MAC_KMS_UNWRAP_COMMAND), mutually
+                          exclusive with --mac-key-file: command reads optional
+                          envelope bytes on stdin (or EOF), writes raw >=32-byte
+                          MAC key to stdout, env MAC_KEY_ID is set; output is
+                          kept only in a private 0600 temp file and removed on
+                          exit; stderr suppressed.
+  --mac-kms-envelope-file FILE
+                          Optional envelope bytes on the KMS unwrap hook's stdin
+                          (or BACKUP_MAC_KMS_ENVELOPE_FILE).
+  --mac-key-id ID         Optional expected/recorded MAC key identifier
+                          [A-Za-z0-9._:@-]+ (or BACKUP_MAC_KEY_ID); must match
+                          metadata mac_key_id when metadata uses an independent
+                          key. When omitted for a file key, key id is the
+                          non-secret fingerprint sha256:<first 16 hex>.
 
 Target / mode:
   --mode local|docker     local (default): initdb + postgres on a non-default
@@ -323,6 +359,44 @@ while [ $# -gt 0 ]; do
             KMS_KEY_ID=${1#*=}
             shift
             ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
+            shift
+            ;;
         --mode)
             need_value "$1" "$#"
             MODE=$2
@@ -474,6 +548,15 @@ esac
 if [ "$TIMEOUT" -lt 1 ]; then
     usage_error "--timeout must be >= 1"
 fi
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
 if [ "$MODE" = docker ]; then
     if [ -n "$USER_DATA_DIR" ]; then
         usage_error "--data-dir is only valid with --mode local"
@@ -547,6 +630,16 @@ resolve_hmac_helper() {
 verify_meta_mac() {
     local meta=$1 data=$2 key_file=$3 key_mode=$4 label=$5
     resolve_hmac_helper
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        [ -n "$MAC_KEY_RESOLVED_PATH" ] && [ -f "$MAC_KEY_RESOLVED_PATH" ] && [ -r "$MAC_KEY_RESOLVED_PATH" ] \
+            || die "resolved independent MAC key material is missing or unreadable: $label"
+        if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+            | perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" \
+                --data "$data" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
+            die "ciphertext MAC verification failed (wrong MAC key or tampered ciphertext/metadata): $label"
+        fi
+        return 0
+    fi
     if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
         | perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" \
             --data "$data" --context-file - --check "$META_CIPHERTEXT_MAC" >/dev/null 2>&1; then
@@ -693,6 +786,9 @@ cleanup() {
     if [ -n "${DECRYPT_DIR:-}" ] && [ -d "$DECRYPT_DIR" ]; then
         rm -rf -- "$DECRYPT_DIR"
     fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
+    fi
     if [ "$MODE" = local ]; then
         stop_local_server
         if [ -n "${DATA_DIR:-}" ] && [ -f "$DATA_DIR/.pgrust_restore_drill_owned" ]; then
@@ -801,6 +897,22 @@ if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
     META_CIPHERTEXT_MAC=$(sed -n 's/^ciphertext_mac=//p' "$META_FILE" | head -n 1 | tr -d '\r')
     META_MAC_ALG_COUNT=$(grep -c '^mac_alg=' "$META_FILE" || true)
     META_CIPHERTEXT_MAC_COUNT=$(grep -c '^ciphertext_mac=' "$META_FILE" || true)
+    META_MAC_KEY_SOURCE_COUNT=$(grep -c '^mac_key_source=' "$META_FILE" || true)
+    META_MAC_KEY_ID_COUNT=$(grep -c '^mac_key_id=' "$META_FILE" || true)
+    if [ "$META_MAC_KEY_SOURCE_COUNT" -eq 0 ] && [ "$META_MAC_KEY_ID_COUNT" -eq 0 ]; then
+        META_MAC_KEY_SOURCE=derived
+        META_MAC_KEY_ID=none
+    elif [ "$META_MAC_KEY_SOURCE_COUNT" -eq 1 ] && [ "$META_MAC_KEY_ID_COUNT" -eq 1 ]; then
+        META_MAC_KEY_SOURCE=$(sed -n 's/^mac_key_source=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+        META_MAC_KEY_ID=$(sed -n 's/^mac_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    else
+        die "encrypted dump metadata must contain mac_key_source and mac_key_id together or neither (source=$META_MAC_KEY_SOURCE_COUNT id=$META_MAC_KEY_ID_COUNT): $META_FILE"
+    fi
+    if ! mac_key_validate_meta "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID"; then
+        die "$MAC_KEY_ERROR: $META_FILE"
+    fi
+    META_MAC_KEY_SOURCE=$MAC_KEY_META_SOURCE
+    META_MAC_KEY_ID=$MAC_KEY_META_ID
     if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
         META_KMS_KEY_ID=$(sed -n 's/^kms_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
         META_KMS_WRAP_SCHEME=$(sed -n 's/^kms_wrap_scheme=//p' "$META_FILE" | head -n 1 | tr -d '\r')
@@ -872,9 +984,21 @@ if [ "$IS_ENCRYPTED" -eq 1 ]; then
             die "openssl not found on PATH; install OpenSSL or set OPENSSL_BIN to restore an encrypted dump"
         fi
     fi
+    if ! mac_key_resolve_verify "$META_MAC_KEY_SOURCE" "$META_MAC_KEY_ID" \
+        "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT"; then
+        die "$MAC_KEY_ERROR: $DUMP_FILE"
+    fi
     REQUIRE_CHECKSUM=1
 elif [ -n "$PASSPHRASE_FILE" ]; then
     warn "passphrase file supplied but dump is not encrypted; ignoring"
+fi
+if [ "$IS_ENCRYPTED" -ne 1 ]; then
+    if [ -e "$META_FILE" ] && { [ "$(grep -c '^mac_key_source=' "$META_FILE" || true)" -ne 0 ] || [ "$(grep -c '^mac_key_id=' "$META_FILE" || true)" -ne 0 ]; }; then
+        die "plaintext dump metadata unexpectedly declares mac_key_source/mac_key_id fields: $META_FILE"
+    fi
+    if [ -n "$MAC_KEY_FILE" ] || [ -n "$MAC_KMS_UNWRAP_COMMAND" ] || [ -n "$MAC_KMS_ENVELOPE_FILE" ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+        warn "independent MAC key configuration supplied but dump is not encrypted; ignoring"
+    fi
 fi
 
 verify_dump_checksum "$DUMP_FILE"
@@ -967,9 +1091,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
     if [ "$IS_ENCRYPTED" -eq 1 ]; then
         if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
-            info "dry-run: encrypted=yes encryption=kms-envelope kms_key_id=$META_KMS_KEY_ID mac=hmac-sha256 (ciphertext sha256 + MAC verified before unwrap/decryption)"
+            info "dry-run: encrypted=yes encryption=kms-envelope kms_key_id=$META_KMS_KEY_ID mac=hmac-sha256 mac_key_source=$META_MAC_KEY_SOURCE mac_key_id=$META_MAC_KEY_ID (ciphertext sha256 + MAC verified before unwrap/decryption)"
         else
-            info "dry-run: encrypted=yes mac=hmac-sha256 (ciphertext sha256 + MAC verified before decryption)"
+            info "dry-run: encrypted=yes mac=hmac-sha256 mac_key_source=$META_MAC_KEY_SOURCE mac_key_id=$META_MAC_KEY_ID (ciphertext sha256 + MAC verified before decryption)"
         fi
     fi
     if [ "$MODE" = local ]; then
