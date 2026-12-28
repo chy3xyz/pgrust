@@ -383,6 +383,24 @@ key rotation), local 0444/append-only manifests are not cloud WORM/remote
 transport, and retention/transport/scheduled timer firing remain
 operator-managed/open.
 
+W214 adds encrypted basebackup + verified immutable offsite + end-to-end
+encrypted WAL PITR in `scripts/ops/basebackup_crypt.sh`
+(`backup`/`restore`/`verify`/`--verify-backup`, passphrase AES-256-CBC/PBKDF2,
+manifest `pgrust-basebackup-manifest-v1`, optional 0444 append-only
+`immutable-manifest.tsv`, stream-decrypting safe-tar restore with
+`pg_verifybackup` before atomic publish; details in
+[backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §5.1.2): 243
+offline cases pass in `scripts/ops/test_basebackup_crypt.sh`, and a disposable
+native PG18.7 `postgres:18 --network none` arm64 live run validated encrypted
+24.66 MB basebackup + 0444 immutable offsite + no plaintext temp, verify PASS,
+two PITR restores using `wal_archive_crypt.sh` restore_command (local and
+immutable-offsite fallback, markers/timeline 2), and wrong-passphrase/corrupt/
+missing/tampered/writable-immutable negatives with targets absent
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w214-encrypted-basebackup/`).
+Limits: passphrase-only (no AEAD/MAC or KMS/HSM hook/key rotation), local
+0444/append-only is not cloud WORM/remote transport, tablespace symlink layouts
+rejected, globals not included, retention/scheduling operator-managed.
+
 W204 extends local continuous-verification tooling (hosted Actions still
 disabled HTTP 422; no hosted run is claimed): sharded full-workspace
 check/test lane (`scripts/ci/workspace-tests-full.sh`, `fuzzgen` excluded,
