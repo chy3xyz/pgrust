@@ -2125,3 +2125,129 @@ Native PG18.7 publisher (port 55461, `appdb.t` 1-3, `w202_pub`) plus pgrust
   long-running load or stress); large scale, x86_64 and hosted CI remain
   open; both fixtures use small single-database/single-table setups and
   superuser subscription owners.
+
+## W228 TLS/SCRAM upgrade/migration/apply/encrypted-backup validation (2026-12-28)
+
+Status: **live Linux arm64 Docker validation** in disposable
+`postgres:18 --network none` as non-root `postgres` (official PG18.7;
+pgrust 0.4-beta arm64 artifact from
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art`, build
+`f1f6ea6`, also used for `cutover_drill` target/source). Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w228-tls-scram-migration/`
+(`README.md`, `env.txt`, `scripts/`, `logs/`, `reports/`, manifests,
+`object-hashes.txt`, `scripts-sha256.txt`, `sha256sums.txt`). Prior upgrade/
+migration/apply/backup live evidence used trust auth; W228 establishes a
+loopback TLS/SCRAM topology with ephemeral CA/server cert
+(CN=localhost, SAN DNS:localhost/IP:127.0.0.1), `ssl=on`,
+`hostssl ... scram-sha-256`, `hostnossl ... reject`, SCRAM role hashes,
+mode-0600 `PGPASSFILE`/password files, and `PGSSLMODE=verify-full` +
+`PGSSLROOTCERT`. Passwords/certs generated inside container `/tmp`, never in
+argv/logs/evidence; public cert copies only; secret sweeps passed.
+
+### Fixes (scripts only; no Rust changes)
+
+- `scripts/ops/basebackup_crypt.sh`: **real bug fixed** — local `verify` and
+  `restore` failed closed with `connection options (--host/--port/--user/
+  --password-file) are only valid with backup` whenever the operator shell
+  exported standard libpq env (`PGHOST`/`PGPORT`/`PGUSER`), which broke
+  encrypted restore/verify after any TLS/SCRAM backup. Explicit CLI connection
+  arguments are now tracked separately (`*_ARG_SET`) from env defaults:
+  `backup` still honors libpq env and CLI args; `restore`/`verify` are
+  local-only and ignore inherited PGHOST/PGPORT/PGUSER/PGPASSFILE/PGSSLMODE/
+  PGSSLROOTCERT; explicit CLI connection options outside `backup` are still
+  rejected; env `PGPORT` validation applies only to backup/explicit CLI.
+  Help documents TLS/SCRAM env and local-only restore/verify behavior.
+- `scripts/ops/apply_replication_plan.sh`: target psql now runs with `-w`
+  (never prompts; credentials only via libpq env/PGPASSFILE) and help
+  documents TLS env and unchanged conninfo `sslmode`/`sslrootcert` keywords.
+- `scripts/ops/{logical_upgrade,native_pg_migrate,cutover_drill,
+  pitr_encrypted_cadence}.sh`: temporary target/restore postgres processes are
+  started with `env -u PGPASSWORD -u PGPASSFILE`, so source credentials are
+  not inherited into the target server process environment (private 0700 Unix
+  socket trust auth unchanged). Helps document libpq TLS/SCRAM source env.
+- Tests: `test_basebackup_crypt.sh` **261 passed** (was 254; inherited
+  libpq/TLS env pass-through on verify/restore, explicit CLI still rejected,
+  backup invalid env port; help markers); `test_native_pg_migrate.sh` **98**
+  (was 97; TLS help + target server env-hygiene guards);
+  `test_pitr_encrypted_cadence.sh` **212** (2 new: inherited source TLS env
+  full drill PASS and stub postgres env proves PGPASSWORD/PGPASSFILE unset);
+  `test_apply_replication_plan.sh` **148** (updated psql argv assertion for
+  `-w` + help markers); `test_cutover_drill.sh` **23** (help/static env
+  hygiene). All existing tests green; `bash -n`/`shellcheck` clean on touched
+  scripts/tests.
+
+### Live flows (all PASS)
+
+1. **Native PG18.7 TLS/SCRAM source -> pgrust 0.4 target**:
+   `logical_upgrade.sh --globals --metadata --test-role-login app_owner/app_ro
+   --update-extensions --pre-dump-check --password-file` (source TCP
+   `verify-full`) exit 0, `LOGICAL_UPGRADE_OK`, `role_logins_tested=2`;
+   native source `log_connections` recorded 131 SCRAM auth + 131 TLS
+   (TLSv1.3) lines; target `PGRUST_FORMAT` 162 B, dump metadata/sha256
+   preserved. `cutover_drill.sh` native->pgrust with `PGPASSFILE` exit 0
+   `CUTOVER_DRILL_OK status=passed`, report `verification_ok=1`,
+   `rollback_ready=1`, switch write visible, source unchanged.
+2. **Pgrust 0.4 TLS/SCRAM source -> native PG18.7 target**:
+   pgrust TLS server with same cert/HBA/SCRAM roles; `psql` verified
+   `migrator|true|TLSv1.3`; `native_pg_migrate.sh --globals --metadata
+   --test-role-login ... --convert-columnar-to-heap --update-extensions`
+   exit 0 `NATIVE_PG_MIGRATE_OK columnar_converted=1 role_logins_tested=2`;
+   `cutover_drill.sh` pgrust->native exit 0 `CUTOVER_DRILL_OK status=passed`
+   (verification/rollback/switch checks, columnar converted). **Fail-closed
+   negatives (7/7 rc=1, no target/dump created):** logical wrong CA, wrong
+   password, `PGSSLMODE=disable`; native_pg_migrate wrong CA/wrong
+   password/`PGSSLMODE=disable`; cutover_drill wrong CA.
+3. **`apply_replication_plan.sh` TLS/SCRAM** (native PG18.7 TLS/SCRAM
+   publisher + target, `verify-full`, `PGPASSFILE`; conninfo file mode 0600
+   tab-delimited with space-separated libpq keywords incl.
+   `sslmode=verify-full sslrootcert=...`): `--check`/`--dry-run` PASS (masked
+   `CONNECTION 'REDACTED'`, no secret); apply #1 with
+   `--wait-sync-timeout 60 --require-worker-healthy --max-lag-bytes 104857600`
+   created 2 slots + 1 subscription, `subscription_sync ... status=synced
+   waited_ms=292 worker=active tables_total=1 tables_ready=1 lag_bytes=4856`,
+   report PASS, publisher walsender
+   `appdb|w228_sub|true|TLSv1.3|app_owner`; initial 3 rows synced + streamed
+   row 4; apply #2 idempotent skipped=3 synced; 6 negatives rc=1 with no
+   mutations (target wrong CA/wrong password/`sslmode=disable`; subscription
+   conninfo wrong password/wrong CA/`sslmode=disable`; only positive
+   subscription exists), source/target server logs show SCRAM+TLS, secret
+   sweep clean for script logs/reports/plans and sanitized public server logs
+   (PostgreSQL raw target logs failed `CREATE SUBSCRIPTION` statements with
+   conninfo text under default `log_min_error_statement=error`; W228 evidence
+   target log is password-redacted, and production should restrict/redact
+   target logs or use a target-owned `passfile=` conninfo option).
+4. **Encrypted backup/PITR from TLS/SCRAM source** (native PG18.7 TLS/SCRAM
+   source, encrypted WAL archive_command + immutable offsite):
+   `basebackup_crypt.sh backup --offsite-immutable --offsite-chattr` with
+   libpq env `PGHOST/PGPORT/PGUSER=repl/PGPASSFILE/PGSSLMODE=verify-full/
+   PGSSLROOTCERT` produced 32,655,392 B ciphertext (local 0600, offsite 0444,
+   manifests verified, no plaintext tar/workdir), source log confirms
+   `repl` SCRAM+TLS pg_basebackup; 3 negatives wrong CA/wrong
+   password/`sslmode=disable` rc=1 with no published label; 5 encrypted WAL
+   entries verified; `pitr_encrypted_cadence.sh` full T1 drill PASS while
+   inheriting source TLS env (`timeline=2`, `before_backup,before_target`,
+   items=20 MD5 match, RTO 2s/recovery 1s, report status PASS, history/JSON/MD
+   written); `basebackup_crypt.sh restore` from immutable offsite fallback +
+   direct W210 `restore_command` fetch recovered T2
+   (`after_target,before_backup,before_target`, items 20, timeline 2); secret
+   sweep clean for DB passwords and encryption passphrase.
+
+### Remaining gaps / non-claims
+
+- Single-container loopback (`--network none`, 127.0.0.1/::1) small fixture
+  only; no multi-host network/DNS/service switch, production cutover
+  certification, large scale, x86_64, or hosted CI.
+- Migration/cutover target temporary server and encrypted PITR restore target
+  remain private 0700 Unix-socket trust auth (no target TLS listener
+  configured/tested); production target `pg_hba.conf`/TLS install remains
+  manual. Live apply TLS/SCRAM used native PG18.7 target+publisher; pgrust 0.4
+  target TLS apply/outbound TLS subscription worker was not separately
+  exercised (pgrust TLS targets/migration and W211/W224 trust-target apply
+  are separate evidence).
+- `basebackup_crypt`/encrypted PITR TLS-source validation used native PG18.7;
+  pgrust-source encrypted basebackup/PITR over TLS/SCRAM was not separately
+  run (W219 pgrust source encrypted PITR used private socket/trust).
+  Passphrase-only AES-256-CBC/PBKDF2, local 0444 immutable offsite (not cloud
+  WORM/remote transport), no AEAD/KMS/rotation, timer not fired; ephemeral
+  certs/public cert copies only, no external PKI/CRL/mTLS or cert-rotation
+  drill in W228.

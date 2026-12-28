@@ -253,6 +253,7 @@ case "$out" in *"--switch-sql"*) ;; *) fail "help" "missing --switch-sql" ;; esa
 case "$out" in *"--rollback-probe-sql"*) ;; *) fail "help" "missing --rollback-probe-sql" ;; esac
 case "$out" in *"--evidence-dir"*) ;; *) fail "help" "missing --evidence-dir" ;; esac
 case "$out" in *"production_supported=false"*) ;; *) fail "help" "missing production_supported boundary" ;; esac
+case "$out" in *"PGSSLMODE=verify-full"*"PGSSLROOTCERT"*"PGPASSFILE"*) ;; *) fail "help" "missing TLS/SCRAM source env note" ;; esac
 pass "help"
 
 new_case "usage"
@@ -427,6 +428,8 @@ grep -q '"rto"' "$DRILL" || fail "static-markers" "missing rto field"
 grep -q '"rpo' "$DRILL" || fail "static-markers" "missing rpo field"
 grep -q 'rollback_ready' "$DRILL" || fail "static-markers" "missing rollback_ready"
 grep -q 'CUTOVER_DRILL_OK' "$DRILL" || fail "static-markers" "missing CUTOVER_DRILL_OK"
+grep -q 'env -u PGPASSWORD -u PGPASSFILE' "$DRILL" \
+    || fail "static-markers" "target verification server should unset PGPASSWORD/PGPASSFILE"
 pass "static-markers"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

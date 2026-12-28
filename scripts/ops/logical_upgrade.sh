@@ -185,6 +185,15 @@ Source connection (libpq defaults apply when omitted):
                             postgres). Mutually exclusive with --db/PGDATABASE.
   --password-file FILE      Read password from first line of FILE into
                             PGPASSWORD for child processes; never printed.
+  TLS/SCRAM source          Use libpq env (PGSSLMODE=verify-full,
+                            PGSSLROOTCERT=CA, PGPASSFILE mode 0600, PGUSER,
+                            PGHOST/PGPORT). Source psql/pg_dump/pg_dumpall
+                            inherit these; the script never forces sslmode or
+                            embeds credentials in argv/logs/dumps. Source
+                            connects over TCP TLS for a TCP --host; a Unix
+                            --host uses the local socket. The temporary
+                            target still uses temporary trust auth on a
+                            private 0700 Unix socket only (no target TLS).
   --source-datadir DIR      Optional path to the old/source data directory as a
                             safety guard (also checks PGDATA if set); refuses
                             if --new-datadir equals/overlaps it. Not modified.
@@ -2603,7 +2612,7 @@ info "starting new pgrust server on port $NEW_PORT (private Unix socket only)"
     ulimit -s "$STACK_LIMIT_KB" || exit 1
     export RUST_MIN_STACK="$RUST_MIN_STACK_VALUE"
     export PGRUST_PGSHAREDIR="$FOUND_SHARE_DIR"
-    exec "$POSTGRES_BIN" -D "$NEW_DATADIR_CANON" \
+    exec env -u PGPASSWORD -u PGPASSFILE "$POSTGRES_BIN" -D "$NEW_DATADIR_CANON" \
         -k "$SOCKET_DIR" -p "$NEW_PORT" \
         -c listen_addresses= \
         -c io_method=sync \

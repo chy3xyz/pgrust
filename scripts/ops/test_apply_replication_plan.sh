@@ -390,6 +390,9 @@ assert_contains help "$OUT" "--wait-sync-timeout"
 assert_contains help "$OUT" "--require-worker-healthy"
 assert_contains help "$OUT" "--max-lag-bytes"
 assert_contains help "$OUT" "subscription_sync"
+assert_contains help "$OUT" "PGSSLMODE=verify-full"
+assert_contains help "$OUT" "psql runs with -w"
+assert_contains help "$OUT" "sslmode=verify-full sslrootcert"
 pass_case help-options
 
 check_usage_substr usage-no-args "--plan FILE is required" "$APPLY"
@@ -632,7 +635,7 @@ log_has apply-creates-all "SQL SELECT pg_create_physical_replication_slot('w202_
 log_has apply-creates-all "SQL SELECT pg_create_logical_replication_slot('w202_log_slot', 'test_decoding');"
 log_has apply-creates-all "SQL CREATE SUBSCRIPTION \"w202_sub\" CONNECTION 'host=127.0.0.1 port=55461 user=postgres dbname=appdb password=$SECRET' PUBLICATION \"w202_pub\" WITH (slot_name = 'w202_sub_slot', create_slot = true, enabled = true, binary = false, streaming = parallel);"
 log_has apply-creates-all "SQL ALTER SUBSCRIPTION \"w202_sub\" OWNER TO \"app_owner\";"
-log_has apply-creates-all "INVOCATION db=appdb args=-X -q -A -t -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55462 -U postgres"
+log_has apply-creates-all "INVOCATION db=appdb args=-X -q -w -A -t -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55462 -U postgres"
 PHYS_LINE=$(grep -nF "pg_create_physical_replication_slot" "$STUB_LOG" | head -n 1 | cut -d: -f1)
 LOG_LINE=$(grep -nF "pg_create_logical_replication_slot" "$STUB_LOG" | head -n 1 | cut -d: -f1)
 SUB_LINE=$(grep -nF "CREATE SUBSCRIPTION \"w202_sub\"" "$STUB_LOG" | tail -n 1 | cut -d: -f1)

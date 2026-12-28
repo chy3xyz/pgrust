@@ -507,6 +507,28 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   pgrust 0.4 live small fixtures; 148 offline tests); see
   [upgrade runbook](docs/runbooks/upgrade.md) and
   [upgrade live results](docs/production/upgrade-live-results.md).
+- TLS/SCRAM migration/apply/backup validation (W228): live-validated
+  `verify-full` TLS + SCRAM authentication across `logical_upgrade.sh`/
+  `cutover_drill.sh`/`native_pg_migrate.sh` (native PG18.7 <-> pgrust 0.4),
+  `apply_replication_plan.sh` (TLS/SCRAM target+publisher), and
+  `basebackup_crypt.sh`/`pitr_encrypted_cadence.sh` (encrypted backup/WAL/PITR
+  from TLS/SCRAM source, offsite immutable fallback) in a disposable
+  `postgres:18 --network none` loopback container, with fail-closed wrong
+  CA/password/`sslmode=disable` negatives and secret sweeps. Fixed
+  `basebackup_crypt.sh` restore/verify rejecting inherited
+  `PGHOST`/`PGPORT`/`PGUSER`; hardened `apply_replication_plan.sh` psql
+  `-w` + target server env unset. Still single-container loopback: temporary
+  migration/cutover/PITR targets remain private Unix-socket trust auth (no
+  target TLS listener), pgrust-target TLS apply/outbound TLS worker and
+  pgrust-source TLS encrypted backup/PITR are not separately run, and DNS/
+  service switch, multi-host, production certification, large scale, x86_64,
+  hosted CI, and external PKI remain open; PostgreSQL logs failed
+  `CREATE SUBSCRIPTION` conninfo text under default
+  `log_min_error_statement=error` (W228 evidence target log is
+  password-redacted; restrict logs or use a target-owned `passfile=`
+  conninfo in production); see
+  [upgrade live results](docs/production/upgrade-live-results.md) W228 and
+  [backup runbook](docs/runbooks/backup-restore-pitr.md) §5.1.2.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

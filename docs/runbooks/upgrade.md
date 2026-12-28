@@ -139,7 +139,7 @@ copy of equivalent size. The main downtime drivers are:
 | Restore | `pg_restore --exit-on-error` re-creates schema, data, indexes, extensions; target `pgrcolumnar` tables ingest/compact; bounded by target disk speed, WAL/fsync, index builds, and single-process restore. Allocate ample free space on the target. |
 | Automatic verification | Row counts for every user table on source and target; deterministic MD5 checksums (`md5(string_agg(md5(t::text), ...))` sorts all rows) for every table by default. This can dominate large databases. Use `--checksum-row-limit N` or `--no-checksums` plus bounded `--verify-sql`/`--expect-*` assertions if the full checksum exceeds the window (row counts still run). |
 | Temporary new server start/stop | pgrust startup, catalog/columnar prewarm, graceful shutdown (`--stop-timeout`, default 90s). Watch logs for errors. |
-| Configuration/auth/globals | `logical_upgrade.sh` defaults to restore with `--no-owner --no-privileges --no-tablespaces` and temporary trust auth; pass `--globals --metadata` to restore/verify roles, database owners/ACLs/comments/settings and object owners/privileges/comments/publications (W177). W191: pass `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (repeated) to explicitly migrate non-default tablespaces, or `--slot-mode/--subscription-mode manifest --replication-plan FILE` to record slots/subscriptions (0600, conninfo redacted) for manual recreate; otherwise they fail closed before dump/target writes. Production `pg_hba.conf`, `postgresql.conf`, TLS files, tablespace paths, slot/subscription credentials, and role password policy/rotation remain manual cutover work. |
+| Configuration/auth/globals | `logical_upgrade.sh` defaults to restore with `--no-owner --no-privileges --no-tablespaces` and temporary trust auth; pass `--globals --metadata` to restore/verify roles, database owners/ACLs/comments/settings and object owners/privileges/comments/publications (W177). W191: pass `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (repeated) to explicitly migrate non-default tablespaces, or `--slot-mode/--subscription-mode manifest --replication-plan FILE` to record slots/subscriptions (0600, conninfo redacted) for manual recreate; otherwise they fail closed before dump/target writes. Production `pg_hba.conf`, `postgresql.conf`, target TLS files, tablespace paths, slot/subscription credentials, and role password policy/rotation remain manual cutover work; source-side TLS/SCRAM (`PGSSLMODE=verify-full`/`PGSSLROOTCERT`/`PGPASSFILE`) migration, cutover drill, and apply-plan validation are covered by W228 small-scale loopback evidence, while target temporary server remains private-socket trust auth. |
 | Cutover and clients | Stop new/old appropriately, swap service config/data dir/port/DNS/connection strings/poolers, restart clients, warm caches, run smoke tests. |
 | Rollback window | Keep old data dir, old binary/share, dumps, and verification output until the application has run cleanly for the agreed observation period. |
 
@@ -467,9 +467,34 @@ release notes and preflight show all format identifiers unchanged.
      Do not rely on implicit pg_dump transcoding (W174 showed checksum
      verification compares server-encoding bytes and catches the mismatch
      only after expensive work).
-6. Credentials: prefer `PGPASSFILE` (mode `0600`) or `--password-file` over
-   `PGPASSWORD` in shell history/wrappers. Never pass passwords on the command
-   line that is logged or stored in the ticket; the script never prints them.
+6. Credentials and TLS/SCRAM source auth: prefer `PGPASSFILE` (mode `0600`)
+   or `--password-file` over `PGPASSWORD` in shell history/wrappers. Never pass
+   passwords on the command line that is logged or stored in the ticket; the
+   script never prints them. For a TLS/SCRAM source, export standard libpq
+   environment for the source tools (and the script invocations below):
+
+   ```bash
+   export PGPASSFILE=/etc/pgrust-backup/pgpass      # mode 0600
+   export PGSSLMODE=verify-full
+   export PGSSLROOTCERT=/etc/pgrust/ssl/source-ca.crt
+   export PGUSER=pgrust_upgrade
+   export PGHOST=db-primary.internal PGPORT=5432
+   ```
+
+   `logical_upgrade.sh`, `native_pg_migrate.sh`, and `cutover_drill.sh` pass
+   `PGSSLMODE`/`PGSSLROOTCERT`/`PGPASSFILE` through to official `psql`,
+   `pg_dump`, and `pg_dumpall`; they never force `sslmode` or place passwords
+   in argv/logs/dumps. W228 live-validated native PG18.7 TLS/SCRAM source ->
+   pgrust 0.4 and pgrust 0.4 TLS/SCRAM source -> native PG18.7 targets (both
+   direct scripts and `cutover_drill.sh`) with `verify-full`, TLSv1.3, SCRAM
+   password hashes, `--globals --metadata --test-role-login`, and fail-closed
+   wrong-CA/wrong-password/`sslmode=disable` negatives. The temporary target
+   server is still trust auth on a private `0700` Unix socket only (not a TLS
+   listener); the temporary target server process is started with
+   `PGPASSWORD`/`PGPASSFILE` unset. W228 live evidence used a single
+   `--network none` loopback container; production target `pg_hba.conf`/TLS
+   installation, DNS/service switch, multi-host networking, large scale,
+   x86_64, and hosted CI remain manual/unverified.
 
 ### 7.2 Dry run
 
@@ -616,7 +641,20 @@ If a source/preflight shows items outside this support, handle them manually:
 - W202/W224 semi-automatic plan apply (after target is started and reachable):
   `scripts/ops/apply_replication_plan.sh --plan FILE --conninfo-file FILE`
   (plus target connection/user and `--pg-bin`/`--target-psql`; passwords via
-  libpq env/PGPASSFILE/pgpass, never argv) validates the plan and mode-0600
+  libpq env/PGPASSFILE/pgpass, never argv; the target connection honors
+  `PGSSLMODE=verify-full`/`PGSSLROOTCERT=CA` and `psql` runs with `-w` so it
+  never prompts; W228 live-validated TLS/SCRAM target + TLS/SCRAM publisher
+  where the operator conninfo file uses ordinary libpq keywords such as
+  `host=localhost port=... user=... password=... sslmode=verify-full
+  sslrootcert=/path/ca.crt` separated by spaces in the tab-delimited file,
+  with slots/subscription created/synced, idempotent rerun, and wrong
+  CA/password/`sslmode=disable` fail-closed negatives; conninfo is passed
+  unchanged and never downgraded/printed/logged/reported; note that PostgreSQL
+  itself logs a failed `CREATE SUBSCRIPTION` statement under default
+  `log_min_error_statement=error`, including the conninfo text, so restrict/
+  redact target server logs or use a libpq `passfile=...` conninfo option
+  owned by the target server user instead of an inline `password=...` for
+  production) validates the plan and mode-0600
   conninfo file, preflights target databases/owner roles/existing objects,
   then recreates planned slots first and subscriptions second idempotently
   (compatible existing objects skipped; mismatches/missing target objects
@@ -802,13 +840,19 @@ extensions (refused; preflight warns on source-vs-target-default version
 mismatches and `--update-extensions` ALTERs any restored extension below
 the target default, fail-closed — note `pg_restore` normally creates
 extensions directly at the target default),
-production service config/TLS/auth, and role password
+production service config/TLS/auth installation, and role password
 management/rotation (globals SQL is mode `0600`, never print; treat artifacts
 as secrets; verify application password login with
 `--test-role-login USER:PASSFILE` (requires `--globals`; hash-equality +
 live SCRAM login + wrong-password rejection, password env-only from the
-passfile, temporary target `pg_hba.conf` rule restored after the test)). Temporary target
-uses trust auth on a private socket; install production config/auth and
+passfile, temporary target `pg_hba.conf` rule restored after the test)).
+Source-side TLS/SCRAM (`PGSSLMODE=verify-full`, `PGSSLROOTCERT=CA`,
+`PGPASSFILE` 0600) for `logical_upgrade.sh`/`native_pg_migrate.sh` is
+live-validated in W228 small-scale single-container loopback, including
+pgrust 0.4 TLS/SCRAM source -> native target; no sslmode downgrade or
+credentials in argv/logs, and target server processes do not inherit
+`PGPASSWORD`/`PGPASSFILE`. The temporary target still uses trust auth on a
+private socket and no target TLS listener; install production config/auth and
 perform the Section 8 cutover manually. Rollback before cutover: keep serving
 from the old pgrust server/data dir; after cutover: stop the native server,
 point config back to the old pgrust data dir/binary, verify, and redirect
@@ -876,10 +920,15 @@ prints `extensions_preflight_missing=<N>`; this pgrust artifact bundles all
 used the clearly labelled synthetic SQL-only fixture
 `scripts/ops/fixtures/w211-test-share/extension/w211_fixture_ext.control`
 (not real PostGIS/contrib), while `pgcrypto`/`hstore`/`uuid-ossp` passed
-preflight live (and a live supported migration). These remain local
-arm64-Docker procedural drills (`production_supported=false`), not production
-cutover certification: TLS/SCRAM, DNS/service switching, large scale, x86_64
-and hosted CI remain open.
+preflight live (and a live supported migration). W228 adds native PG18.7
+TLS/SCRAM source -> pgrust and pgrust TLS/SCRAM source -> native PG18.7
+`cutover_drill.sh`/migration validation over `verify-full` TLSv1.3 + SCRAM
+with `PGPASSFILE`, including fail-closed wrong CA/password/no-SSL negatives
+and apply-plan TLS/SCRAM target+publisher validation over loopback. These
+remain local arm64-Docker procedural drills (`production_supported=false`),
+not production cutover certification: DNS/service switching, multi-host
+networks, target TLS configuration installation, large scale, x86_64 and
+hosted CI remain open.
 
 ## 8. Cutover (explicit manual step)
 
@@ -897,7 +946,10 @@ routing, or data. Perform cutover only after all gates pass:
 3. **Install production config in new data dir:** copy/adapt
    `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf`, `pg_ident.conf`,
    TLS/cert files, `pg_logical`/extension configs; remove/replace the temporary
-   trust-only auth; set production `port`, `listen_addresses`,
+   trust-only auth (migration/cutover tools validated source TLS/SCRAM only
+   and leave the temporary target on a private Unix socket with trust auth;
+   they do not install or test the production target TLS listener); set
+   production `port`, `listen_addresses`,
    `unix_socket_directories`, `io_method=sync`, `max_stack_depth=60000`;
    ensure ownership `postgres:postgres` and data dir mode `0700`.
 4. **Start new pgrust:** launch the new binary on the new data directory under
@@ -1066,8 +1118,11 @@ The scripts deliberately do **not** do the following; plan and assign owners:
 - final delta capture between dump snapshot and write freeze (freeze before the
   final dump or rerun; cross-database snapshots are not atomic);
 - production `postgresql.conf`/`pg_hba.conf`/TLS/extension config installation,
-  removing temporary trust auth, and role/extension update decisions;
-- service stop/start, systemd/supervisor changes, port/socket/DNS/connection
+  removing temporary trust auth, and role/extension update decisions
+  (source-side TLS/SCRAM auth for migration/apply/backup tools is validated
+  small-scale in W228 over libpq env/`PGPASSFILE` and operator conninfo;
+  installing/validating the production target TLS listener and HBA is still
+  manual cutover work);- service stop/start, systemd/supervisor changes, port/socket/DNS/connection
   pool cutover, client restarts, and application smoke tests;
 - offline data page checksum verification/toggling is available via the
   packaged `pg_checksums` CLI (`bin/pg_checksums` in release tarballs;

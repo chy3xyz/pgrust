@@ -272,6 +272,12 @@ Planning/output:
   -h, --help              Show this help.
 
 Environment: PITR_ENCRYPTED_* variables above, PG_BIN, OPENSSL_BIN, TMPDIR.
+The local restore target uses a private 0700 Unix socket and starts postgres
+with PGPASSWORD/PGPASSFILE unset; inherited source PGHOST/PGPORT/PGUSER/PGSSLMODE
+env (for example from a TLS/SCRAM backup source) does not affect the local
+psql checks or restore. The encrypted basebackup may have been captured from a
+TLS/SCRAM source via basebackup_crypt.sh libpq env (PGSSLMODE=verify-full,
+PGSSLROOTCERT, PGPASSFILE); verification/restore itself connects to no server.
 
 Limits (honest scope):
   - Passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000
@@ -1783,7 +1789,7 @@ run_drill() {
 
     info "starting disposable PostgreSQL 18 target on port $PORT (unix socket only)"
     DRILL_RECOVERY_START_EPOCH=$(date +%s)
-    "$PG_POSTGRES_BIN" -D "$DATA_DIR" > "$SERVER_LOG" 2>&1 &
+    env -u PGPASSWORD -u PGPASSFILE "$PG_POSTGRES_BIN" -D "$DATA_DIR" > "$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
     if ! wait_for_promotion; then
         DRILL_ERROR="encrypted PITR recovery failed or did not promote within ${TIMEOUT}s"
