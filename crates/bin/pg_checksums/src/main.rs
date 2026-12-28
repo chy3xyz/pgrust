@@ -12,6 +12,15 @@
 //! update for `--enable`/`--disable`, and the PG18 summary output and exit
 //! codes.
 //!
+//! Declared pgrust difference for crash-stopped standby copies: read-only
+//! `--check` (including `--wal-dir` checks) also accepts
+//! `DB_IN_ARCHIVE_RECOVERY` (a standby killed before it could record a clean
+//! shutdown state), with a warning that the copy has no clean-shutdown
+//! guarantee. Every checksum/columnar/WALGEN/WAL check still runs, and
+//! publisher status for recovery states stays fail-closed for in-progress
+//! transactions. Mutating modes (`--enable`, `--disable`, `--repair-walgen`)
+//! still require `DB_SHUTDOWNED` or `DB_SHUTDOWNED_IN_RECOVERY`.
+//!
 //! pgrust implementation notes:
 //! - `--check` is strictly read-only. `--enable` rewrites only page headers
 //!   whose `pd_checksum` differs from the computed checksum; `--disable`
@@ -46,7 +55,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use controldata_utils::{DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, PG_CONTROL_VERSION};
+use controldata_utils::{
+    DB_IN_ARCHIVE_RECOVERY, DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, PG_CONTROL_VERSION,
+};
 use pgrc_format::spool::{
     parse_archive_name, parse_pending_name, parse_spool_name, pending_name, SPOOL_DIR,
 };
@@ -1748,7 +1759,17 @@ fn main() {
         ));
         std::process::exit(1);
     }
-    if cf.state != DB_SHUTDOWNED && cf.state != DB_SHUTDOWNED_IN_RECOVERY {
+    if cf.state == DB_IN_ARCHIVE_RECOVERY && opt.mode == Mode::Check {
+        eprintln!(
+            "{PROGNAME}: warning: cluster is in archive recovery state; running read-only \
+             --check on an offline (stopped/crashed) standby copy (all checks remain enabled, \
+             but interrupted recovery may leave torn pages)"
+        );
+    }
+    if cf.state != DB_SHUTDOWNED
+        && cf.state != DB_SHUTDOWNED_IN_RECOVERY
+        && !(cf.state == DB_IN_ARCHIVE_RECOVERY && opt.mode == Mode::Check)
+    {
         pg_fatal("cluster must be shut down");
     }
     if cf.data_checksum_version == 0 && opt.mode == Mode::Check {

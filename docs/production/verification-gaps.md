@@ -625,7 +625,8 @@ verify. It is not a verification pass.
   the byte-identical effective `WALGEN`; `W188_LIVE_RESULT: PASS`, evidence
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w188-pgchecksums-xact/`.
   Remaining limits: recovery/standby used `DB_SHUTDOWNED_IN_RECOVERY`
-  state-patched copies of a real stopped PGDATA (no separately built live
+  state-patched copies of a real stopped PGDATA (real live standby stop
+  now covered by W200 below; previously no separately built live
   hot-standby stop); recovery in-progress still fail-closed; WAL has no full
   xid so correlation uses `nextXid`/`oldestXid` + LSN ordering and rejects
   ambiguity; prepared-file contents/partial `pg_subtrans` pages are not
@@ -3169,3 +3170,25 @@ pid kernel limitation remain open.
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`. Remaining:
   GSSAPI/SSPI/OAuth and pass-through SCRAM keys still fail-closed
   unimplemented; x86_64/release artifact and hosted CI not run.
+
+## W200 update (2026-12-28): real hot-standby stopped PGDATA pg_checksums
+
+`pg_checksums` read-only `--check` (including `--wal-dir` checks) accepts
+`DB_IN_ARCHIVE_RECOVERY` (state 5: immediate/crash-stopped standby) with a
+`cluster is in archive recovery state` warning; mutating modes still refuse
+`cluster must be shut down` byte-identically. `XactStatusOracle` trusts
+explicit CLOG COMMITTED/ABORTED and keeps IN_PROGRESS fail-closed. New
+`scripts/ops/standby_pgchecksums_drill.sh` builds a real primary -> physical
+hot standby (official PG18 pg_basebackup/pg_verifybackup, W168 pgrust arm64
+artifact) with columnar+heap committed/rolled-back/open-txn workload and
+checks stopped copies: **11 checks + 7 negatives PASS** on the rebuilt
+binary (`e5797c57...853f3c`): fast-stop state 2 and immediate-stop/kill
+state 5 copies pass read-only `--check --wal-dir` and plain `--check` with
+identical before/after hashes, 0 bad checksums/columnar/WAL generations,
+state-5 warning, `--enable` refused; negatives corrupt heap/columnar/WAL
+magic/truncated WAL/empty/missing `--wal-dir` fail closed. Offline
+`test_standby_pgchecksums_drill.sh` 9 pass (wired into script-dry-runs);
+`pg_checksums_cli` 26 unit + 74 CLI pass. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w200-standby-pgchecksums/`.
+Single-host experimental small-scale evidence (`production_supported=false`);
+multi-node/fencing/scale, x86_64/hosted CI and online checks remain open.
