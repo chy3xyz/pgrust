@@ -406,9 +406,39 @@ and NULL resident rows. **Honest gaps remain:** the ≤1 MB/conn target is still
 unmet (W123/W128 still measure ~1.08–1.26 MB/conn), no per-connection
 live/stack reduction was done in W223, `memctx` stack `high_water_kb` and the
 broker `thread_stacks`/`allocator_retained` gaps above remain, mimalloc fields
-remain mimalloc-specific, and no new `postgres_exporter` metric or Grafana
-dashboard panel was added (the optional view is queried from `queries.sql`
+remain mimalloc-specific, and W223 itself added no `postgres_exporter` metric
+or Grafana dashboard panel (the optional view is queried from `queries.sql`
 §11).
+
+## W229 follow-up: Hearth pool metrics + dashboard (2026-12-28)
+
+W229 surfaces the W223 `pgrust_memory_pool` accounting as production
+observability without changing behavior or memory use:
+`deploy/monitoring/postgres_exporter.yml` and `metrics_queries.sql` now export
+26 diagnostic
+`pgrust_memory_pool_*` gauges (claimed/warm_free/lazy_committed/in_use_total/
+resident/warm_target/moved_vmas bytes; warm split by `part`: zero/dirty/
+central/shelved/dead/stranded/parked/waste; in-use bytes by 16 `tag` labels;
+allocator/build/pool/idle-tail flags; cumulative idle-tail
+cuts/runs/bytes/defers/splits/stops/ns/max_ns; allocator info label
+`hearth`/`mimalloc`; resident sweep age; warm-free share of claimed bytes),
+requiring a superuser to
+apply `scripts/memory-broker-views.sql` first. The W217 Grafana dashboard
+gains a Hearth memory-pool row (10 panels, ids 55–64) and the static validator
+covers all 36 SQL names (10 original alert-contract metrics + 26 diagnostics;
+no new alert rule/threshold) plus a 105-expression `promtool check rules`
+pass in the cached digest-pinned Prometheus image. In the dashboard,
+`claimed_bytes` vs `warm_free_bytes`/`in_use_total_bytes`/`resident_bytes`
+and the warm split/per-tag panels expose the retained pool estate; idle-tail
+active/counters show whether `PGRUST_POOL_IDLE_TAIL` is giving tail bytes
+back (the W64/W128 ~0.94 MB/conn release at 500 connections), and the
+warm-free share stat summarizes retention at a glance. **Honest limits:**
+static validation only — no live `postgres_exporter`/Prometheus/Grafana
+scrape or render, no live Linux SQL execution of the new queries — and this is
+observability only: the ≤1 MB/conn target is still unmet (~1.08–1.26 MB/conn
+in W123/W128), no per-connection live/stack reduction was done, mimalloc
+fields remain mimalloc-specific (Hearth fields read zero/off under mimalloc),
+and multi-host/clean-host/x86_64/hosted validation remains open.
 
 ## Conclusions
 
@@ -499,7 +529,10 @@ dashboard panel was added (the optional view is queried from `queries.sql`
    `high_water_kb=368188` is distorted by `pagegive::pin_thread_stack`; the
    broker views' `thread_stacks` is unmeasured and `allocator_retained` is a
    coarse ledger term; no `postgres_exporter` metric or Grafana dashboard panel
-   was added (the pool view is an optional SQL surface for `queries.sql` §11);
+   was added in W223 (the pool view is an optional SQL surface for
+   `queries.sql` §11); W229 now exports the pool rows as diagnostic
+   `postgres_exporter` gauges and adds the Grafana Hearth memory-pool row
+   (static validation only, no new alert rule, no live scrape in W229).
    mimalloc fields remain mimalloc-specific. The ≤1 MB/conn target is still
    unmet and no per-connection live/stack reduction is claimed here.
 5. **Retain the W45/D4 gates:** fixed 34.5 KiB/max_connections cost, startup

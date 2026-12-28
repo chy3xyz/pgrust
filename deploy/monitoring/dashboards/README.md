@@ -1,11 +1,11 @@
-# pgrust Grafana dashboards (W217)
+# pgrust Grafana dashboards (W217, W229 memory pool)
 
 Production dashboard artifacts for the observability stack in
 `deploy/monitoring/`:
 
 | File | Purpose |
 |---|---|
-| `pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39): 53 panel entries (5 collapsed=false rows + 48 `stat`/`timeseries` panels) with 78 PromQL targets, 8 template variables. Covers all 10 SQL contract metrics, all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, `node_exporter` host capacity, and `up`. |
+| `pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39): 64 panel entries (6 rows + 58 `stat`/`timeseries` panels) with 105 PromQL targets, 8 template variables. Covers all 36 SQL metrics (10 alert contract + 26 W229 diagnostic `pgrust_memory_pool_*`), all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, `node_exporter` host capacity, and `up`. |
 | `dashboards-provisioning.yaml` | Example Grafana file-provisioning provider for `/var/lib/grafana/dashboards/pgrust` (no credentials, no datasource secrets). |
 | `README.md` | This document: scrape/job assumptions, variables, panel/metric mapping, provisioning steps, validation, and limits. |
 
@@ -24,7 +24,7 @@ names into alert rules unless you also relabel.
 
 | Job variable (default) | Source / scrape config | Metrics used by the dashboard |
 |---|---|---|
-| `job` (`pgrust`) | Prometheus scrape of external `postgres_exporter` (`postgres_exporter.yml` custom queries). `PgrustInstanceDown` uses `up{job="pgrust"}`. Target `instance` label is per deployment (example `pgrust-main`). | `pgrust_connections_current`, `pgrust_connections_max`, `pgrust_admission_gate_waiters`, `pgrust_active_queries_over_60s`, `pgrust_checksum_failures_total`, `pgrust_replication_lag_seconds`, `pgrust_replication_streaming_standbys`, `pgrust_replication_expected_standbys`, `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing`; `up`. |
+| `job` (`pgrust`) | Prometheus scrape of external `postgres_exporter` (`postgres_exporter.yml` custom queries). `PgrustInstanceDown` uses `up{job="pgrust"}`. Target `instance` label is per deployment (example `pgrust-main`). | `pgrust_connections_current`, `pgrust_connections_max`, `pgrust_admission_gate_waiters`, `pgrust_active_queries_over_60s`, `pgrust_checksum_failures_total`, `pgrust_replication_lag_seconds`, `pgrust_replication_streaming_standbys`, `pgrust_replication_expected_standbys`, `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing`; W229 diagnostic `pgrust_memory_pool_*` (requires optional view); `up`. |
 | `node_job` (`node`) | Prometheus scrape of external `node_exporter` with `--collector.textfile.directory` (watcher textfile) and filesystem/memory/systemd collectors. Watcher metrics arrive through the `node` job/instance labels, not through `pgrust`. | Host `node_filesystem_avail_bytes`, `node_filesystem_size_bytes`, `node_filesystem_files`, `node_filesystem_files_free`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_systemd_unit_state`; watcher `pgrust_healthcheck_exit_code`, `pgrust_crash_log_events_total`, memory watchdog/governor/cancel counters, admission queue/notice gauges, slow-query counter, disk gauges, TLS expiry, backup/restore/PITR reports, `pgrust_watcher_last_run_timestamp_seconds`. |
 | `aux_job` (`pgrust-aux`) | Direct Prometheus mTLS scrape of the opt-in `pgrust.instance_aux` native read-only `GET /metrics` endpoint (`honor_labels: true` recommended to preserve `identity_info{instance}`; otherwise Prometheus stores it as `exported_instance`). For `pgrust_aux_bridge.sh` textfile deployments set `aux_job=node` and `aux_instance` to the node_exporter target (the bridge file is collected by `node_exporter`). | All 29 `pgrust_instance_aux_*` gauges from `crates/backend/postmaster/instaux/src/metrics.rs`, plus bridge-only `pgrust_instance_aux_last_success_timestamp_seconds` / `_scrape_timestamp_seconds` when using the bridge. |
 
@@ -48,6 +48,14 @@ Important label caveats:
 - Backup/restore/PITR gauges are absent until report wiring exists
   (`--report-dir`/`--backup-report` etc, see `deploy/monitoring/README.md`
   §3.4).
+- W229 `pgrust_memory_pool_*` metrics are absent until a superuser applies
+  `scripts/memory-broker-views.sql` (the optional `pgrust_memory_pool` view,
+  OID 9082). If the view is missing the pool exporter queries error and the
+  pool panels show "No data"; apply the view (or remove the pool query keys
+  from a copy of the exporter config). `resident_bytes`/`resident_age_ms` are
+  additionally absent before the first purger present sweep and when the pool
+  is off; under `PGRUST_ALLOCATOR=mimalloc` Hearth pool fields read zero/off
+  and the allocator panel label is `mimalloc`.
 
 ## 2. Template variables
 
@@ -89,7 +97,7 @@ Rows and panel groups in `pgrust-overview.json`:
    `last_success_timestamp_seconds` / `scrape_timestamp_seconds`. TLS panel
    thresholds mirror the 14d warning / 3d critical alert baselines (authoritative
    alert metric is watcher `pgrust_tls_cert_expiry_timestamp_seconds`).
-3. **SQL contract (postgres_exporter)** — all 10 names from
+3. **SQL contract (postgres_exporter)** — the 10 alert-contract names from
    `postgres_exporter.yml`/`metrics_queries.sql`: connections current/max +
    80%/90% utilization (`PgrustConnectionsHigh/Critical`),
    `pgrust_admission_gate_waiters` (`PgrustAdmissionGateWaiting`),
@@ -99,7 +107,8 @@ Rows and panel groups in `pgrust-overview.json`:
    `pgrust_replication_streaming_standbys` vs
    `pgrust_replication_expected_standbys` (`PgrustReplicationBroken`),
    `pgrust_wal_receiver_connected` (`PgrustWalReceiverDown`),
-   `pgrust_wal_archiver_failing` (`PgrustWalArchiverFailing`).
+   `pgrust_wal_archiver_failing` (`PgrustWalArchiverFailing`); plus the 26
+   W229 `pgrust_memory_pool_*` diagnostics detailed in row 6 (no alert rule).
 4. **Watcher textfile (node_exporter)** — all 26 watcher metrics:
    `pgrust_healthcheck_exit_code` history, `pgrust_watcher_last_run_timestamp_seconds`
    freshness, `pgrust_crash_log_events_total` 15m increase
@@ -126,6 +135,40 @@ Rows and panel groups in `pgrust-overview.json`:
    (`PgrustDiskSpaceHigh/Critical`, `PgrustInodesHigh/Critical`, 80%/90%),
    host memory available/used %
    (`PgrustHostMemoryLow/Critical`, available <10%/<5% i.e. used >90%/>95%).
+6. **Hearth memory pool (W229, optional `pgrust_memory_pool` view)** —
+   postgres_exporter query keys `pgrust_memory_pool`,
+   `pgrust_memory_pool_resident`, `pgrust_memory_pool_warm`,
+   `pgrust_memory_pool_in_use`, `pgrust_memory_pool_allocator` (panels 55-64,
+   row id 54):
+   - **Memory pool bytes:** `claimed_bytes`, `warm_free_bytes`,
+     `in_use_total_bytes`, `lazy_committed_bytes`, `resident_bytes`,
+     `warm_target_bytes`, `moved_vmas_bytes`.
+   - **Memory pool warm free split:** `warm_bytes{part}` (zero/dirty/central/
+     shelved/dead/stranded/parked/waste).
+   - **Memory pool in-use by tag (top 10):** `in_use_bytes{tag}` (16 bounded
+     tags; sum equals `in_use_total_bytes`).
+   - **State & build flags:** `pool_allocates`, `pool_on`, `hearth_default`,
+     `global_build`; **Idle-tail flags:** `idle_tail_default`,
+     `idle_tail_switch`, `idle_tail_active`.
+   - **Idle-tail counters:** `idle_tail_bytes_total`, `idle_tail_runs_total`,
+     `idle_tail_cuts_total`, `idle_tail_defers_total`,
+     `idle_tail_splits_total`, `idle_tail_stops_total`, `idle_tail_ns_total`,
+     `idle_tail_max_ns` (cumulative since server start; exported as gauges
+     with `_total` names).
+   - **Allocator / resident / ratio:** `allocator_info{allocator}` (hearth or
+     mimalloc), `resident_age_ms`, and a warm-free share stat
+     `100 * warm_free_bytes / claimed_bytes` (visual diagnostic, no alert).
+   - Interpretation: `claimed_bytes` is pool RAM claimed from the OS;
+     `warm_free_bytes` is free-but-retained pool memory (split by `part`);
+     `in_use_total_bytes` is live tagged memory; `resident_bytes` is
+     present-less-metadata from the last purger sweep (age `resident_age_ms`).
+     High `warm_free_bytes`/`claimed_bytes` and `resident_bytes` while
+     `idle_tail_active=1` is the ~1 MB/conn retained-pool signal from
+     `docs/production/connection-memory-analysis.md`; `idle_tail_*_total`
+     counters show whether tail cuts are returning resident bytes. These
+     panels are diagnostic only — no alert rule, severity, or threshold
+     contract. Under mimalloc the Hearth fields are zero/off, resident series
+     are absent, and mimalloc-specific fields remain limited.
 
 Panel thresholds mirror the alert rule thresholds where an alert exists, but
 the alert rules in `alerts.yml` remain the alerting source of truth; dashboard
@@ -201,21 +244,30 @@ The validator parses the dashboard JSON and checks:
   watcher metrics, and `node_*`/`up` from alerts) and fails closed on unknown
   or misnamed metrics, parser/source drift, or duplicate/secret-like keys and
   credential patterns;
-- dashboard coverage of all 10 SQL, 29 native aux, 26 watcher, and 2 bridge
-  timestamp metrics;
+- dashboard coverage of all 36 SQL (10 alert + 26 W229 pool diagnostic), 29
+  native aux, 26 watcher, and 2 bridge timestamp metrics;
+- `queries.sql` still contains the expected observability queries including
+  `pgrust_memory_pool`; the exporter YAML still queries that view;
 - optional `promtool check rules` on a temporary generated file with all
   dashboard expressions when a local `promtool` binary is available; if
   `promtool` is absent the validator prints an explicit `SKIP` line and still
-  performs static checks. W217 also ran `promtool check rules` on the
-  generated 78-rule expression file inside the digest-pinned cached
-  `prom/prometheus@sha256:a6f2ddb4...` image: `SUCCESS: 78 rules found`.
+  performs static checks. W217 ran `promtool check rules` on the generated
+  78-expression file inside the digest-pinned cached
+  `prom/prometheus@sha256:a6f2ddb4...` image (`SUCCESS: 78 rules found`);
+  W229's 105-expression dashboard file was checked in the same cached image:
+  **`SUCCESS: 105 rules found`** (see §5 / `docs/production/observability-live-results.md` W229).
 
-Limits: W217 validated the dashboard statically only — no live Grafana server,
-datasource provisioning, rendering/screenshot, or browser UI was run. Live
-Grafana rendering/datasource wiring, live Alertmanager notification receivers,
-multi-host/clean-host deployments, x86_64/hosted CI, and optional
-`queries.sql` extension/memory-broker dashboards remain open. The dashboard
-does not include recording rules; add those separately if you need to reduce
-PromQL load on large fleets. `instance_aux` panels remain empty unless aux
-mTLS scraping or the bridge is deployed; absent metrics are shown as "No
-data", never fabricated as zero.
+Limits: W217/W229 validated the dashboard statically only — no live Grafana
+server, datasource provisioning, rendering/screenshot, or browser UI was run,
+and W229 did not run a live `postgres_exporter`/Prometheus scrape of the pool
+metrics. Live Grafana rendering/datasource wiring, live Alertmanager
+notification receivers, multi-host/clean-host deployments, x86_64/hosted CI,
+and optional extension/non-pool memory-broker dashboards
+(`pgrust_memory_budget`/`..._broker`/`..._ladder`/`..._settings`) remain open.
+The dashboard does not include recording rules; add those separately if you
+need to reduce PromQL load on large fleets. `instance_aux` panels remain empty
+unless aux mTLS scraping or the bridge is deployed; the Hearth memory-pool
+row remains empty until `scripts/memory-broker-views.sql` is applied; absent
+metrics are shown as "No data", never fabricated as zero. Hearth memory-pool
+metrics do not reduce the ≤1 MB/conn floor (still ~1.08–1.26 MB/conn in
+W123/W128) and mimalloc-specific fields remain limited.

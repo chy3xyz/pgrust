@@ -87,3 +87,94 @@ SELECT CASE
          ELSE 0
        END AS failing
 FROM pg_stat_archiver;
+
+-- ---------------------------------------------------------------------------
+-- W229 Hearth page-pool accounting (optional pgrust_memory_pool view)
+-- Dependencies: a superuser must apply scripts/memory-broker-views.sql once
+-- per database (OID 9082). Diagnostic gauges; no alert rule consumes them.
+-- Metric names:
+--   pgrust_memory_pool_pool_allocates
+--   pgrust_memory_pool_pool_on
+--   pgrust_memory_pool_hearth_default
+--   pgrust_memory_pool_global_build
+--   pgrust_memory_pool_claimed_bytes
+--   pgrust_memory_pool_warm_free_bytes
+--   pgrust_memory_pool_lazy_committed_bytes
+--   pgrust_memory_pool_in_use_total_bytes
+--   pgrust_memory_pool_moved_vmas_bytes
+--   pgrust_memory_pool_warm_target_bytes
+--   pgrust_memory_pool_idle_tail_default
+--   pgrust_memory_pool_idle_tail_switch
+--   pgrust_memory_pool_idle_tail_active
+--   pgrust_memory_pool_idle_tail_cuts_total
+--   pgrust_memory_pool_idle_tail_runs_total
+--   pgrust_memory_pool_idle_tail_bytes_total
+--   pgrust_memory_pool_idle_tail_defers_total
+--   pgrust_memory_pool_idle_tail_splits_total
+--   pgrust_memory_pool_idle_tail_stops_total
+--   pgrust_memory_pool_idle_tail_ns_total
+--   pgrust_memory_pool_idle_tail_max_ns
+--   pgrust_memory_pool_resident_bytes
+--   pgrust_memory_pool_resident_age_ms
+--   pgrust_memory_pool_warm_bytes
+--   pgrust_memory_pool_in_use_bytes
+--   pgrust_memory_pool_allocator_info
+
+WITH p AS (
+  SELECT kind, name, CAST(value AS double precision) AS num
+  FROM pgrust_memory_pool
+  WHERE kind IN ('pool', 'warm', 'idle_tail')
+     OR (kind = 'allocator' AND name IN ('hearth_default', 'global_build'))
+)
+SELECT
+  MAX(CASE WHEN kind = 'pool' AND name = 'allocates' THEN num END) AS pool_allocates,
+  MAX(CASE WHEN kind = 'pool' AND name = 'on' THEN num END) AS pool_on,
+  MAX(CASE WHEN kind = 'allocator' AND name = 'hearth_default' THEN num END) AS hearth_default,
+  MAX(CASE WHEN kind = 'allocator' AND name = 'global_build' THEN num END) AS global_build,
+  MAX(CASE WHEN kind = 'pool' AND name = 'claimed' THEN num END) AS claimed_bytes,
+  MAX(CASE WHEN kind = 'pool' AND name = 'warm_free' THEN num END) AS warm_free_bytes,
+  MAX(CASE WHEN kind = 'pool' AND name = 'lazy_committed' THEN num END) AS lazy_committed_bytes,
+  MAX(CASE WHEN kind = 'pool' AND name = 'in_use_total' THEN num END) AS in_use_total_bytes,
+  MAX(CASE WHEN kind = 'pool' AND name = 'moved_vmas' THEN num END) AS moved_vmas_bytes,
+  MAX(CASE WHEN kind = 'pool' AND name = 'warm_target' THEN num END) AS warm_target_bytes,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'default' THEN num END) AS idle_tail_default,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'switch' THEN num END) AS idle_tail_switch,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'active' THEN num END) AS idle_tail_active,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'cuts' THEN num END) AS idle_tail_cuts_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'runs' THEN num END) AS idle_tail_runs_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'bytes' THEN num END) AS idle_tail_bytes_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'defers' THEN num END) AS idle_tail_defers_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'splits' THEN num END) AS idle_tail_splits_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'stops' THEN num END) AS idle_tail_stops_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'ns' THEN num END) AS idle_tail_ns_total,
+  MAX(CASE WHEN kind = 'idle_tail' AND name = 'max_ns' THEN num END) AS idle_tail_max_ns
+FROM p;
+
+-- Resident bytes/age are NULL before the first present sweep (and when the pool
+-- is off). HAVING COUNT(*) > 0 makes rows absent instead of emitting NULL.
+SELECT
+  MAX(CASE WHEN name = 'bytes' THEN CAST(value AS double precision) END) AS bytes,
+  MAX(CASE WHEN name = 'age_ms' THEN CAST(value AS double precision) END) AS age_ms
+FROM pgrust_memory_pool
+WHERE kind = 'resident'
+  AND value IS NOT NULL
+HAVING COUNT(*) > 0;
+
+-- Warm-free split by pool part (zero/dirty/central/shelved/dead/stranded/parked/waste).
+SELECT name AS part,
+       CAST(value AS double precision) AS bytes
+FROM pgrust_memory_pool
+WHERE kind = 'warm';
+
+-- Live pool bytes by tag (16 bounded tags from pagepool::Tag::ALL).
+SELECT name AS tag,
+       CAST(value AS double precision) AS bytes
+FROM pgrust_memory_pool
+WHERE kind = 'in_use';
+
+-- Allocator choice as an info gauge.
+SELECT value AS allocator,
+       1 AS info
+FROM pgrust_memory_pool
+WHERE kind = 'allocator'
+  AND name = 'allocator';

@@ -4063,3 +4063,29 @@ unmet (~1.08–1.26 MB/conn W123/W128); no per-connection live/stack reduction;
   target-side receive estimate (not publisher retained WAL/commit lag) and
   waits are apply-time only (no continuous monitoring or long-running load/
   stress), large-scale/x86_64/hosted CI, superuser subscription-owner fixture.
+
+## W229 Hearth memory-pool metrics + dashboard (2026-12-28)
+
+Static validation only (no live Linux server/postgres_exporter/Prometheus/
+Grafana scrape in this round): added 26 diagnostic `pgrust_memory_pool_*`
+gauges via `deploy/monitoring/postgres_exporter.yml`/`metrics_queries.sql`
+reading the optional `pgrust_memory_pool` view (pool bytes/flags, warm split
+by `part`, in-use by `tag`, idle-tail flags/counters, resident bytes/age with
+non-NULL guard, allocator info; 10 alert-contract SQL metrics preserved; no
+new alert rule/threshold); added Hearth memory-pool row (10 panels, ids 55-64;
+dashboard 64 entries / 6 rows / 58 panels / 105 targets / 101 metrics) and
+updated validator/test contracts (36 SQL = 10 alert + 26 diagnostics, 10th
+self-test mutation, mirror checks). Results: validator PASS, self-test 10/0,
+unittest discovery 16 OK, offline `test_observability_live_drill.sh` 13/13,
+`test_memory_views.py` 89 checks OK, cached digest-pinned `promtool check
+rules` on 105 generated expressions `SUCCESS: 105 rules found`, native PG18
+disposable SQL smoke over the extracted queries/mock W223 table
+(`SQL_SMOKE_ON_OK`/`SQL_SMOKE_OFF_OK`), doc-paths/script-lint/security-ratchet
+PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w229-memory-pool-metrics/`.
+Remaining gaps: no live SQL view/exporter/Prometheus/Grafana scrape or render;
+optional view must be applied by superuser before pool metrics appear; pool
+panels diagnostic only; no ≤1 MB/conn reduction (W123/W128 ~1.08–1.26 MB/conn)
+or per-connection live/stack reduction; mimalloc-specific fields remain
+limited; non-pool memory views not dashboarded; multi-host/clean-host/x86_64/
+hosted CI remain open.
