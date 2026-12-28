@@ -2107,6 +2107,102 @@ official tools from local `postgres:18` image (`psql 18.7`). Evidence:
   `synchronous_standby_names`), single-host Linux arm64 evidence only, no
   x86_64/release/hosted CI or multi-host network partition/soak.
 
+## W206 — external fencing provider hook + failure-detector/RTO/RPO SLA reporting (2026-12-28)
+
+Improved code-level production-readiness seams in the existing **experimental
+single-Docker-host** multi-container HA drill; still not production HA/multi-host
+evidence. `scripts/replication/ha_multicontainer_drill.sh` adds:
+
+- **External fencing provider hook:** `--fencing-command CMD` + `--fencing-timeout S`
+  (1..120, default 10) replace built-in `docker stop` in the positive fencing
+  phase and negative-C injected fence failure. Contract: command runs via
+  `bash -c` with validated safe env identifiers `PGRUST_FENCE_NODE`,
+  `PGRUST_FENCE_EPOCH`, `PGRUST_FENCE_TARGET`, `PGRUST_FENCE_TARGET_IP`,
+  `PGRUST_FENCE_ROLE=old_primary`, `PGRUST_FENCE_REASON`; exit 0 within timeout
+  means confirmed fence (still followed by bounded write-probe rejection),
+  nonzero/timeout/missing command => fail-closed `FENCE_UNCONFIRMED`, no
+  promotion. Raw command never logged/in report; stdout/stderr captured
+  bounded (<=1024 B + truncation) and redacted; report adds `fencing_provider`
+  (`container_stop`|`external_command`), `fencing_command_configured`,
+  `fencing_kind`/`fencing_scope`, fence `provider/command_configured/
+  timeout_seconds/result/timed_out/evidence_captured/durations_ms/
+  output_excerpt` and negative-fence equivalents. Default with no
+  `--fencing-command` preserves container_stop behavior. No built-in
+  IPMI/cloud/STONITH provider, no consensus implementation, no multi-host
+  validation (`stonith_proof=false`, `production_fencing=false`,
+  `multi_host=false`, `consensus_simulation=true`).
+- **Bounded failure detector + RTO/RPO/SLA:** `--probe-interval-ms`
+  (50..10000, default 200), `--failure-threshold` (1..10 consecutive failed
+  probes, default 1, bounded by `--timeout`), `--promote-timeout-ms`
+  (100..600000, default derived from `--timeout`). Report records failure
+  detected -> fence start/confirm -> promote -> first successful client
+  write/read timestamps, `rto_rpo.rto_ms` (detected -> client success) alongside
+  legacy `failover_rto_ms`, and `rto_rpo.rpo` (acked committed 2, acked lost 0,
+  local-only row 902 excluded, unacked row 903 not committed, `rpo_rows_lost=0`).
+  Optional `--sla-rto-ms N` / `--sla-rpo-rows N` produce `sla` PASS/FAIL/
+  NOT_CONFIGURED checks that are **report-only** by default; `--enforce-sla`
+  requires a threshold and aborts fail-closed (exit 1, status FAIL) when
+  missed. These are operator lab thresholds, not production SLA claims.
+- **Validator/tests/docs:** `experimental_report.py ha-multicontainer` validates
+  the new optional fields and external-provider/SLA fail-closed rules while
+  keeping legacy W193/W181 reports without W206 fields valid;
+  `test_ha_multicontainer_report.py` now **24 tests** (17 -> 24, +7:
+  legacy compatibility, external positive, failure-detector/RTO/RPO/SLA
+  tamper and missing/malformed negatives, report-only FAIL accepted,
+  enforced-FAIL PASS rejected); `test_replication_drills.sh` now **122
+  passed/0 failed** (114 -> 122, +8); `bash -n` and shellcheck clean. Runbook
+  and GOALS/README/verification-gaps updated with honest single-host scope.
+
+**Live validation** (macOS arm64 + OrbStack Docker 29.8.2 linux/arm64, official
+`postgres:18`, W186-fixed arm64 artifact tar SHA-256
+`b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`; lease
+2000ms/renew 200ms/failure-timeout 500ms/timeout 30s; no published host ports;
+every run cleaned its own containers/network/5 volumes, leftovers 0/0/0):
+
+1. External hook stub, positive fence confirmed + negative exit-1 injected
+   failure: provider=external_command, command_configured=true, timeout_s=5,
+   result=confirmed, exit=0, evidence_captured=true; output excerpt
+   `fenced node=primary epoch=2 target=... password=[REDACTED] connection ok`
+   (injected fake `SUPERSECRET`/`abc123` absent from report/logs); failure
+   threshold 2/interval 100ms/promote timeout 15000ms; positive fence confirmed
+   before `pg_promote=t`, timeline 1->2; `rto_ms=5711`,
+   `failover_rto_ms=7708`, `rpo_rows_lost=0`; SLA limits 30000ms/0 rows PASS
+   with `--enforce-sla`. Negative C target `*-injected-missing` external hook
+   rc=1, timed_out=false, `unconfirmed_exit_rc_1` => `FENCE_UNCONFIRMED`, no
+   promote, old primary alive, timeline unchanged, replication resumed;
+   redacted excerpt `token=[REDACTED] ...`. Drill exit 0, validator PASS.
+2. External hook, negative timeout mode (`W206_FENCE_NEG_TIMEOUT=1`,
+   `--fencing-timeout 2`): positive confirmed (rto_ms=5774,
+   failover_rto_ms=6504, rpo 0); negative C rc=124 timed_out=true
+   `unconfirmed_timeout` => `FENCE_UNCONFIRMED`, no timeline bump, old primary
+   alive; SLA report-only PASS. Drill exit 0, validator PASS.
+3. Default `container_stop` regression: provider=container_stop,
+   command_configured=false, timeout_s=5, action `docker stop --timeout 5
+   container ...`, write probes rejected, timeline 1->2; rto_ms=5564,
+   failover_rto_ms=6331, rpo_rows_lost=0; optional SLA rto limit 1ms =>
+   `rto_check=FAIL`, `overall=FAIL`, `report_only=true`, drill status PASS
+   (report-only). Drill exit 0, validator PASS.
+4. Enforce-SLA fail-closed: default container_stop with rto limit 1ms and
+   `--enforce-sla` -> exit 1 status FAIL with error `SLA enforcement failed
+   (--enforce-sla): observed_rto_ms=5723 limit_rto_ms=1 (FAIL);
+   observed_rpo_rows=0 limit_rpo_rows=0 (PASS)`, cleanup 0/0/0; validator exit 1
+   refusing FAIL report.
+5. Artifact note: `/w199-nbd-fixed/art` is the W168 arm64 artifact (postgres
+   `f360a123...`), predating the W186 SyncRep lost-wakeup fix; it timed out in
+   the existing `syncrep_timeout_semantics` iteration 5 (rc=124 3044ms >2500ms
+   bound) before W206 negative/SynRep steps completed (log preserved as
+   `w199-w168-artifact-syncrep-hang-stderr.log`); full runs used the W186-fixed
+   artifact required by the existing W193 gate.
+
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w206-ha-fencing-sla/`
+(`README.md`, `env.txt`, stub scripts, `report-*.json`,
+`drill-*-stdout/stderr.log`, `validator-*`, `sha256sums.txt`). No pgrust Rust
+change needed. Remaining blockers: still single Docker host/local bridge;
+no multi-host network/high-load validation, no built-in IPMI/cloud/power
+STONITH provider integration or production consensus, no production failure
+detector/autonomous HA manager; external hook is an operator-supplied
+integration seam only; production multi-host RTO/RPO SLA still unverified/open.
+
 ## W193 — SyncRep timeout/cancel semantics as repeatable multi-container HA drill gate (2026-12-24)
 
 Date: 2026-12-24. Host: macOS arm64 + Docker (linux/arm64, local `postgres:18` image, `psql 18.7`). Worktree branch `swarm/w193-syncrep-timeout-drill` based on main `371177bf51` (includes W186 `b22619a35f`); no pgrust Rust code changed. Fresh W186 Linux arm64 dist artifact tarball SHA-256 `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662` (`postgres` SHA-256 `c574af7fa7787aecd9fd0c0925f58c4c7847d279526d27240fb7148b007d99e7`). Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`.

@@ -73,7 +73,20 @@
 #     (fencing_scope=local_docker_daemon, stonith_proof=false,
 #     production_fencing=false, multi_host=false, consensus_simulation=true).
 #   - RTO/RPO numbers are observations from this disposable lab run only and
-#     are not production SLA evidence.
+#     are not production SLA evidence. Optional operator-specified thresholds
+#     (--sla-rto-ms/--sla-rpo-rows) are evaluated report-only unless
+#     --enforce-sla is supplied (then a failed threshold aborts fail-closed).
+#   - Optional --fencing-command CMD/--fencing-timeout S replace the built-in
+#     local container_stop action in the fencing phase with an operator-supplied
+#     external command hook (STONITH-style integration seam). The hook receives
+#     only safe validated identifiers in env (PGRUST_FENCE_NODE,
+#     PGRUST_FENCE_EPOCH, PGRUST_FENCE_TARGET, PGRUST_FENCE_TARGET_IP,
+#     PGRUST_FENCE_ROLE, PGRUST_FENCE_REASON), must exit 0 within the timeout to
+#     mean a confirmed fence, and nonzero/timeout/missing command => fail-closed
+#     FENCE_UNCONFIRMED with no promotion. Raw commands are never logged or
+#     placed in the report; bounded redacted stdout/stderr is captured. This
+#     hook does not make the drill production multi-host HA or prove STONITH
+#     hardware/cloud fencing.
 #
 # Output: progress/diagnostics to stderr; one JSON report to stdout and
 # --report FILE (a copy is kept in the run dir with --keep).
@@ -95,6 +108,10 @@ FENCE_FAIL_EPOCH=4
 DEFAULT_LEASE_MS=3000
 DEFAULT_RENEW_MS=300
 DEFAULT_FAILURE_TIMEOUT_MS=1000
+DEFAULT_PROBE_INTERVAL_MS=200
+DEFAULT_FAILURE_THRESHOLD=1
+DEFAULT_PROMOTE_TIMEOUT_MS=0
+DEFAULT_FENCING_TIMEOUT_S=10
 
 DOCKER_BIN=${DOCKER_BIN:-docker}
 PG_IMAGE=${HMC_PG_IMAGE:-postgres:18}
@@ -111,6 +128,14 @@ TIMEOUT=${HMC_TIMEOUT:-60}
 LEASE_MS=${HMC_LEASE_MS:-$DEFAULT_LEASE_MS}
 RENEW_MS=${HMC_RENEW_MS:-$DEFAULT_RENEW_MS}
 FAILURE_TIMEOUT_MS=${HMC_FAILURE_TIMEOUT_MS:-$DEFAULT_FAILURE_TIMEOUT_MS}
+PROBE_INTERVAL_MS=${HMC_PROBE_INTERVAL_MS:-$DEFAULT_PROBE_INTERVAL_MS}
+FAILURE_THRESHOLD=${HMC_FAILURE_THRESHOLD:-$DEFAULT_FAILURE_THRESHOLD}
+PROMOTE_TIMEOUT_MS=${HMC_PROMOTE_TIMEOUT_MS:-$DEFAULT_PROMOTE_TIMEOUT_MS}
+FENCING_COMMAND=${HMC_FENCING_COMMAND:-}
+FENCING_TIMEOUT_S=${HMC_FENCING_TIMEOUT_S:-$DEFAULT_FENCING_TIMEOUT_S}
+SLA_RTO_MS=${HMC_SLA_RTO_MS:-}
+SLA_RPO_ROWS=${HMC_SLA_RPO_ROWS:-}
+ENFORCE_SLA=0
 PG_PORT=${HMC_PG_PORT:-55432}
 WITNESS_PORT=${HMC_WITNESS_PORT:-7000}
 
@@ -222,6 +247,11 @@ UNACKED_COMMITTED=0
 UNACKED_NO_SILENT_ACK=0
 UNACKED_OUT=""
 
+ACKED_ROWS_COMMITTED=0
+LOCAL_ONLY_ROWS_COMMITTED=0
+UNACKED_ROWS_COMMITTED=0
+RPO_ROWS_LOST=0
+
 OLD_TIMELINE=0
 NEW_TIMELINE=0
 TIMELINE_BUMPED=0
@@ -241,6 +271,14 @@ FENCE_PERFORMED=0
 FENCE_CONFIRMED=0
 FENCE_OUTPUT=""
 FENCE_EXIT_CODE=""
+FENCE_PROVIDER="container_stop"
+FENCE_RESULT="not_attempted"
+FENCE_TIMED_OUT=0
+FENCE_EVIDENCE_CAPTURED=0
+FENCE_OUTPUT_EXCERPT=""
+FENCE_DURATION_MS=0
+FENCE_TIMEOUT_USED=5
+FENCE_COMMAND_CONFIGURED=0
 FENCE_RUNNING_BEFORE=""
 FENCE_RUNNING_AFTER=""
 FENCE_BEFORE_PROMOTION=0
@@ -259,6 +297,12 @@ FENCE_FAIL_OLD_PRIMARY_RUNNING_AFTER=0
 FENCE_FAIL_PROBE=""
 FENCE_FAIL_STANDBY_ROWS_BEFORE=""
 FENCE_FAIL_STANDBY_ROWS_AFTER=""
+FENCE_FAIL_PROVIDER="container_stop"
+FENCE_FAIL_RESULT="not_attempted"
+FENCE_FAIL_TIMED_OUT=0
+FENCE_FAIL_EXIT_CODE=""
+FENCE_FAIL_EVIDENCE_CAPTURED=0
+FENCE_FAIL_OUTPUT_EXCERPT=""
 
 CLIENT_ATTEMPTS_FILE=""
 CLIENT_ATTEMPTS=0
@@ -287,9 +331,16 @@ FINAL_TIMELINE=0
 
 POSITIVE_INJECTED_MS=0
 POSITIVE_DETECTED_MS=0
+POSITIVE_FENCE_STARTED_MS=0
 POSITIVE_FENCE_COMPLETED_MS=0
+POSITIVE_PROMOTION_STARTED_MS=0
 POSITIVE_PROMOTION_COMPLETED_MS=0
+POSITIVE_FAILURE_PROBES=0
 FAILOVER_RTO_MS=0
+FAILOVER_RTO_DETECTED_TO_CLIENT_MS=0
+SLA_RTO_STATUS="NOT_CONFIGURED"
+SLA_RPO_STATUS="NOT_CONFIGURED"
+SLA_OVERALL_STATUS="NOT_CONFIGURED"
 
 SYNCT_BG_PID=""
 SYNCT_STATUS="FAIL"
@@ -438,6 +489,37 @@ Options:
                           50..10000, <= lease-ms).
   --failure-timeout-ms MS Bounded failure confirmation window in ms
                           (default 1000, 100..30000).
+  --probe-interval-ms MS  Failure-detector probe interval in ms (default 200,
+                          50..10000).
+  --failure-threshold N   Consecutive failed SQL probes required to declare
+                          failure (default 1, 1..10; bounded by --timeout).
+  --promote-timeout-ms MS Bounded pg_promote wait in ms (default 0 = derive
+                          from --timeout seconds; 100..600000).
+  --fencing-command CMD   Optional external fencing provider hook executed
+                          via `bash -c CMD` instead of built-in container
+                          stop. Env contract: PGRUST_FENCE_NODE (logical node),
+                          PGRUST_FENCE_EPOCH (lease epoch), PGRUST_FENCE_TARGET
+                          (container/host target), PGRUST_FENCE_TARGET_IP,
+                          PGRUST_FENCE_ROLE=old_primary, PGRUST_FENCE_REASON.
+                          Identifiers are validated ([A-Za-z0-9._-]); never
+                          embed secrets in CMD (visible in host argv) - use a
+                          wrapper script. Exit 0 within --fencing-timeout means
+                          confirmed fence; nonzero/timeout/missing command =>
+                          fail-closed FENCE_UNCONFIRMED, no promotion. Raw
+                          command is never logged; stdout/stderr is captured
+                          bounded/redacted. Not STONITH proof.
+  --fencing-timeout S     External fencing command timeout seconds (default
+                          10, 1..120). Built-in container_stop keeps 5s.
+  --sla-rto-ms N          Optional operator lab RTO threshold in ms (failure
+                          detected -> first successful client write/read on
+                          promoted primary). Report-only unless --enforce-sla;
+                          not a production SLA claim.
+  --sla-rpo-rows N        Optional operator lab RPO threshold in acked rows
+                          lost (committed/acked rows missing on promoted node).
+                          Report-only unless --enforce-sla.
+  --enforce-sla           Fail closed (nonzero exit, no PASS report) when any
+                          configured --sla-rto-ms/--sla-rpo-rows is missed.
+                          Requires at least one SLA threshold.
   --timeout SEC           Bounded wait timeout in seconds (default 60,
                           1..600).
   --work-dir DIR          Writable work dir for disposable run dirs/logs.
@@ -447,6 +529,13 @@ Options:
   --check, --dry-run      Validate options and print the planned topology;
                           create nothing and do not contact Docker.
   -h, --help              Show this help.
+
+Report SLA fields document observed lab values and whether the optional
+operator-specified lab thresholds were met (report-only default; --enforce-sla
+fails closed). They are NOT production HA/multi-host/SLA evidence. Default
+fencing remains local Docker-daemon container_stop (fencing_provider=
+container_stop); --fencing-command selects fencing_provider=external_command
+and still records stonith_proof=false/production_fencing=false.
 
 Exit codes: 0 PASS, 1 error, 2 usage/validation error, 3 gated.
 EOF
@@ -567,6 +656,73 @@ while [ $# -gt 0 ]; do
             FAILURE_TIMEOUT_MS=${1#*=}
             shift
             ;;
+        --probe-interval-ms)
+            need_value "$1" "$#"
+            PROBE_INTERVAL_MS=$2
+            shift 2
+            ;;
+        --probe-interval-ms=*)
+            PROBE_INTERVAL_MS=${1#*=}
+            shift
+            ;;
+        --failure-threshold)
+            need_value "$1" "$#"
+            FAILURE_THRESHOLD=$2
+            shift 2
+            ;;
+        --failure-threshold=*)
+            FAILURE_THRESHOLD=${1#*=}
+            shift
+            ;;
+        --promote-timeout-ms)
+            need_value "$1" "$#"
+            PROMOTE_TIMEOUT_MS=$2
+            shift 2
+            ;;
+        --promote-timeout-ms=*)
+            PROMOTE_TIMEOUT_MS=${1#*=}
+            shift
+            ;;
+        --fencing-command)
+            need_value "$1" "$#"
+            FENCING_COMMAND=$2
+            shift 2
+            ;;
+        --fencing-command=*)
+            FENCING_COMMAND=${1#*=}
+            shift
+            ;;
+        --fencing-timeout)
+            need_value "$1" "$#"
+            FENCING_TIMEOUT_S=$2
+            shift 2
+            ;;
+        --fencing-timeout=*)
+            FENCING_TIMEOUT_S=${1#*=}
+            shift
+            ;;
+        --sla-rto-ms)
+            need_value "$1" "$#"
+            SLA_RTO_MS=$2
+            shift 2
+            ;;
+        --sla-rto-ms=*)
+            SLA_RTO_MS=${1#*=}
+            shift
+            ;;
+        --sla-rpo-rows)
+            need_value "$1" "$#"
+            SLA_RPO_ROWS=$2
+            shift 2
+            ;;
+        --sla-rpo-rows=*)
+            SLA_RPO_ROWS=${1#*=}
+            shift
+            ;;
+        --enforce-sla)
+            ENFORCE_SLA=1
+            shift
+            ;;
         --timeout)
             need_value "$1" "$#"
             TIMEOUT=$2
@@ -638,6 +794,69 @@ case "$FAILURE_TIMEOUT_MS" in
 esac
 if [ "$FAILURE_TIMEOUT_MS" -lt 100 ] || [ "$FAILURE_TIMEOUT_MS" -gt 30000 ]; then
     usage_error "--failure-timeout-ms must be between 100 and 30000"
+fi
+case "$PROBE_INTERVAL_MS" in
+    ''|*[!0-9]*) usage_error "--probe-interval-ms must be an integer" ;;
+esac
+if [ "$PROBE_INTERVAL_MS" -lt 50 ] || [ "$PROBE_INTERVAL_MS" -gt 10000 ]; then
+    usage_error "--probe-interval-ms must be between 50 and 10000"
+fi
+case "$FAILURE_THRESHOLD" in
+    ''|*[!0-9]*) usage_error "--failure-threshold must be an integer" ;;
+esac
+if [ "$FAILURE_THRESHOLD" -lt 1 ] || [ "$FAILURE_THRESHOLD" -gt 10 ]; then
+    usage_error "--failure-threshold must be between 1 and 10"
+fi
+if [ "$PROMOTE_TIMEOUT_MS" = "0" ] || [ -z "$PROMOTE_TIMEOUT_MS" ]; then
+    PROMOTE_TIMEOUT_MS=$(( TIMEOUT * 1000 ))
+fi
+case "$PROMOTE_TIMEOUT_MS" in
+    ''|*[!0-9]*) usage_error "--promote-timeout-ms must be an integer" ;;
+esac
+if [ "$PROMOTE_TIMEOUT_MS" -lt 100 ] || [ "$PROMOTE_TIMEOUT_MS" -gt 600000 ]; then
+    usage_error "--promote-timeout-ms must be between 100 and 600000"
+fi
+if [ -n "$FENCING_COMMAND" ]; then
+    case "$FENCING_COMMAND" in
+        *$'\n'*|*$'\r'*) usage_error "--fencing-command must be a single-line command" ;;
+    esac
+    if [ -z "$(printf '%s' "$FENCING_COMMAND" | tr -d '[:space:]')" ]; then
+        usage_error "--fencing-command must not be empty or whitespace"
+    fi
+fi
+case "$FENCING_TIMEOUT_S" in
+    ''|*[!0-9]*) usage_error "--fencing-timeout must be an integer number of seconds" ;;
+esac
+if [ "$FENCING_TIMEOUT_S" -lt 1 ] || [ "$FENCING_TIMEOUT_S" -gt 120 ]; then
+    usage_error "--fencing-timeout must be between 1 and 120 seconds"
+fi
+if [ -n "$SLA_RTO_MS" ]; then
+    case "$SLA_RTO_MS" in
+        ''|*[!0-9]*) usage_error "--sla-rto-ms must be a positive integer" ;;
+    esac
+    if [ "$SLA_RTO_MS" -lt 1 ] || [ "$SLA_RTO_MS" -gt 600000 ]; then
+        usage_error "--sla-rto-ms must be between 1 and 600000"
+    fi
+fi
+if [ -n "$SLA_RPO_ROWS" ]; then
+    case "$SLA_RPO_ROWS" in
+        ''|*[!0-9]*) usage_error "--sla-rpo-rows must be a non-negative integer" ;;
+    esac
+    if [ "$SLA_RPO_ROWS" -lt 0 ] || [ "$SLA_RPO_ROWS" -gt 1000000 ]; then
+        usage_error "--sla-rpo-rows must be between 0 and 1000000"
+    fi
+fi
+if [ "$ENFORCE_SLA" -eq 1 ] && [ -z "$SLA_RTO_MS" ] && [ -z "$SLA_RPO_ROWS" ]; then
+    usage_error "--enforce-sla requires --sla-rto-ms and/or --sla-rpo-rows"
+fi
+if [ -n "$FENCING_COMMAND" ]; then
+    FENCE_PROVIDER="external_command"
+    FENCE_COMMAND_CONFIGURED=1
+    FENCE_TIMEOUT_USED=$FENCING_TIMEOUT_S
+else
+    FENCE_PROVIDER="container_stop"
+    FENCE_COMMAND_CONFIGURED=0
+    FENCE_TIMEOUT_USED=5
 fi
 validate_disposable_port "pg" "$PG_PORT"
 validate_disposable_port "witness" "$WITNESS_PORT"
@@ -759,9 +978,18 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     printf 'ports: pg=%s (container-internal only) witness=%s (container-internal only) published_host_ports=none\n' "$PG_PORT" "$WITNESS_PORT"
     printf 'bounded: lease_ms=%s renew_ms=%s failure_timeout_ms=%s timeout_seconds=%s\n' \
         "$LEASE_MS" "$RENEW_MS" "$FAILURE_TIMEOUT_MS" "$TIMEOUT"
+    printf 'failure_detector: probe_interval_ms=%s failure_threshold=%s promote_timeout_ms=%s bounded=true\n' \
+        "$PROBE_INTERVAL_MS" "$FAILURE_THRESHOLD" "$PROMOTE_TIMEOUT_MS"
+    printf 'sla: report_only_by_default=true enforce_sla=%s rto_ms=%s rpo_rows=%s production_sla_claim=false\n' \
+        "$ENFORCE_SLA" "${SLA_RTO_MS:-unset}" "${SLA_RPO_ROWS:-unset}"
     printf 'quorum: voters=%s majority=%s epochs initial=%s positive=%s minority_attempt=%s stale=%s fence_failure=%s model=container-perl-tcp-witness-simulation\n' \
         "$QUORUM_VOTERS" "$QUORUM_MAJORITY" "$INITIAL_EPOCH" "$POSITIVE_EPOCH" "$MINORITY_EPOCH" "$STALE_EPOCH" "$FENCE_FAIL_EPOCH"
-    printf 'fence: kind=container_stop scope=local_docker_daemon policy=automatic-container-stop stonith_proof=false production_fencing=false multi_host=false\n'
+    if [ -n "$FENCING_COMMAND" ]; then
+        printf 'fence: kind=external_command provider=external_command scope=operator_supplied_external_command command_configured=true timeout_s=%s policy=automatic-external-command stonith_proof=false production_fencing=false multi_host=false\n' \
+            "$FENCE_TIMEOUT_USED"
+    else
+        printf 'fence: kind=container_stop scope=local_docker_daemon policy=automatic-container-stop command_configured=false timeout_s=5 stonith_proof=false production_fencing=false multi_host=false\n'
+    fi
     printf 'scenarios: positive-network-partition-container-fence-promote client-retry rebuild-rejoin-basebackup-verifybackup negative-witness-minority-no-majority stale-epoch-refusal negative-injected-fence-failure-unconfirmed syncrep-timeout-commit-prepared-cancel-terminate\n'
     printf 'syncrep_timeout: normal-commit-statement_timeout=ignored commit-prepared-timeout=warning+local-commit big-prepared=5x8000-savepoints-1ms cancel-terminate-disconnect=warning+local-commit bounded=true\n'
     if [ "$EXPERIMENTAL_HA_MULTICONTAINER" -eq 1 ]; then
@@ -802,6 +1030,116 @@ json_bool() {
 
 now_ms() {
     "$PERL_BIN" -MTime::HiRes=time -e 'printf "%.0f\n", time() * 1000'
+}
+
+sleep_ms() {
+    local delay_ms=$1
+    if [ "$delay_ms" -le 0 ]; then
+        return 0
+    fi
+    sleep "$(printf '%d.%03d' $((delay_ms / 1000)) $((delay_ms % 1000)))"
+}
+
+validate_fence_identifier() {
+    local label=$1 value=$2
+    case "$value" in
+        ''|*[!A-Za-z0-9._:-]*)
+            die "unsafe fencing identifier $label (allowed [A-Za-z0-9._:-])"
+            ;;
+    esac
+}
+
+# shellcheck disable=SC2329
+redact_and_bound_fence_output() {
+    local out_file=$1
+    if [ ! -f "$out_file" ]; then
+        return 0
+    fi
+    # shellcheck disable=SC2016
+    "$PERL_BIN" -e '
+        use strict;
+        use warnings;
+        my $path = shift;
+        open my $fh, "<", $path or exit 0;
+        my $buf = "";
+        read($fh, $buf, 16384);
+        close $fh;
+        $buf =~ s/\r\n?/\n/g;
+        $buf =~ s/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]//g;
+        $buf =~ s{://[^/\s\@]+\@}{://[REDACTED]\@}g;
+        $buf =~ s/\b((?:password|passwd|pwd|secret|token|api[_-]?key|credential|authorization)[A-Za-z0-9_-]*)(\s*[=:]\s*)[^\s]+/${1}${2}[REDACTED]/gi;
+        $buf =~ s/\b((?:PGSERVICE|PGPASSWORD|PGPASSFILE)[A-Za-z0-9_]*)=[^\s]+/${1}=[REDACTED]/gi;
+        $buf =~ s/\s+/ /g;
+        $buf =~ s/^ //;
+        $buf =~ s/ $//;
+        my $truncated = 0;
+        if (length($buf) > 1024) {
+            $buf = substr($buf, 0, 1024);
+            $truncated = 1;
+        }
+        print $buf;
+        print " [truncated]" if $truncated;
+    ' "$out_file"
+}
+
+# Run operator-supplied fencing command with safe env identifiers, bounded
+# timeout (own process group) and output to a raw file that the caller must
+# immediately redact/bound and remove. Returns command exit code, or 124 on
+# timeout, 125 on spawn failure, 127 if shell command missing.
+run_external_fence_command() {
+    local epoch=$1 target=$2 target_ip=$3 reason=$4 raw_out=$5
+    validate_fence_identifier "PGRUST_FENCE_NODE" "primary"
+    validate_fence_identifier "PGRUST_FENCE_TARGET" "$target"
+    validate_fence_identifier "PGRUST_FENCE_TARGET_IP" "$target_ip"
+    validate_fence_identifier "PGRUST_FENCE_REASON" "$reason"
+    case "$epoch" in
+        ''|*[!0-9]*) die "unsafe fencing epoch '$epoch'" ;;
+    esac
+    # shellcheck disable=SC2016
+    PGRUST_FENCE_NODE="primary" \
+    PGRUST_FENCE_EPOCH="$epoch" \
+    PGRUST_FENCE_TARGET="$target" \
+    PGRUST_FENCE_TARGET_IP="$target_ip" \
+    PGRUST_FENCE_ROLE="old_primary" \
+    PGRUST_FENCE_REASON="$reason" \
+    "$PERL_BIN" -MPOSIX -e '
+        use strict;
+        use warnings;
+        my ($secs, $out, @cmd) = @ARGV;
+        my $pid = fork();
+        die "fork failed: $!\n" unless defined $pid;
+        if ($pid == 0) {
+            eval { POSIX::setpgid(0, 0); };
+            open(STDOUT, ">", $out) or exit 125;
+            open(STDERR, ">&STDOUT") or exit 125;
+            if (!exec { $cmd[0] } @cmd) {
+                print STDERR "fence command exec failed: $!\n";
+                exit 127;
+            }
+        }
+        my $timed_out = 0;
+        my $old_alarm = $SIG{ALRM};
+        $SIG{ALRM} = sub { die "__fence_timeout__\n"; };
+        eval {
+            alarm($secs);
+            waitpid($pid, 0);
+            alarm(0);
+        };
+        my $err = $@;
+        alarm(0);
+        $SIG{ALRM} = $old_alarm if defined $old_alarm;
+        if ($err && $err =~ /__fence_timeout__/) {
+            kill "TERM", -$pid;
+            select(undef, undef, undef, 0.2);
+            kill "KILL", -$pid;
+            waitpid($pid, 0);
+            exit 124;
+        }
+        my $status = $?;
+        exit 125 if $status == -1;
+        exit(128 + ($status & 127)) if $status & 127;
+        exit($status >> 8);
+    ' "$FENCING_TIMEOUT_S" "$raw_out" bash -c "$FENCING_COMMAND"
 }
 
 record_step() {
@@ -887,6 +1225,25 @@ emit_volumes_json() {
 # shellcheck disable=SC2329
 write_report_to() {
     local out=$1 now_utc duration error_json steps_json votes_json transitions_json
+    local sla_rto_json sla_rpo_json fence_scope fence_policy fence_action fence_confirmation nf_signal
+    if [ -n "$SLA_RTO_MS" ]; then sla_rto_json=$SLA_RTO_MS; else sla_rto_json=null; fi
+    if [ -n "$SLA_RPO_ROWS" ]; then sla_rpo_json=$SLA_RPO_ROWS; else sla_rpo_json=null; fi
+    if [ "$FENCE_PROVIDER" = "external_command" ]; then
+        fence_scope="operator_supplied_external_command"
+        fence_policy="automatic-external-command"
+        fence_action="external fence command (operator-supplied, raw command redacted): PGRUST_FENCE_NODE=primary PGRUST_FENCE_EPOCH=$POSITIVE_EPOCH PGRUST_FENCE_TARGET=$PRIMARY_C"
+        fence_confirmation="external fencing command exit 0 within timeout + bounded write probe rejected"
+    else
+        fence_scope="local_docker_daemon"
+        fence_policy="automatic-container-stop"
+        fence_action="docker stop --timeout 5 container $PRIMARY_C"
+        fence_confirmation="docker inspect State.Running=false + bounded write probe rejected"
+    fi
+    if [ -n "$FENCE_FAIL_SIGNAL" ]; then
+        nf_signal=$FENCE_FAIL_SIGNAL
+    else
+        nf_signal="primary_sql_probe_failed_network_partitioned: sql_probe=$FENCE_FAIL_PROBE; ${FENCE_PROVIDER}_injected_failure; fence unconfirmed"
+    fi
     now_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     duration=$(( $(date +%s) - START_EPOCH ))
     if [ -n "$ERROR_MESSAGE" ]; then
@@ -911,16 +1268,18 @@ write_report_to() {
         printf '  "production_supported": false,\n'
         printf '  "automatic_failover": true,\n'
         printf '  "automatic_fencing": true,\n'
-        printf '  "fencing_kind": "container_stop",\n'
-        printf '  "fencing_scope": "local_docker_daemon",\n'
+        printf '  "fencing_kind": "%s",\n' "$(json_escape "$FENCE_PROVIDER")"
+        printf '  "fencing_provider": "%s",\n' "$(json_escape "$FENCE_PROVIDER")"
+        printf '  "fencing_command_configured": %s,\n' "$(json_bool "$FENCE_COMMAND_CONFIGURED")"
+        printf '  "fencing_scope": "%s",\n' "$(json_escape "$fence_scope")"
         printf '  "multi_host": false,\n'
         printf '  "consensus_simulation": true,\n'
         printf '  "stonith_proof": false,\n'
         printf '  "production_fencing": false,\n'
         printf '  "topology": "single-Docker-host disposable containers on an isolated user-defined bridge network (separate containers/PID namespaces/network namespaces for primary, standby, 3 Perl TCP witness containers and coordinator; no published host ports; not multi-host/physical network separation, not production consensus, not STONITH/hardware fencing, not production failure detector or HA/SLA evidence)",\n'
         printf '  "gate": {"flag": "--experimental-ha-multicontainer", "default_exit_code": 3, "live_flag_enabled": true, "bounded_config": true},\n'
-        printf '  "config": {"timeout_seconds": %s, "lease_ms": %s, "renew_ms": %s, "failure_timeout_ms": %s, "bounded": true, "rto_scope": "single-Docker-host disposable lab observation only; not production SLA"},\n' \
-            "$TIMEOUT" "$LEASE_MS" "$RENEW_MS" "$FAILURE_TIMEOUT_MS"
+        printf '  "config": {"timeout_seconds": %s, "lease_ms": %s, "renew_ms": %s, "failure_timeout_ms": %s, "probe_interval_ms": %s, "failure_threshold": %s, "promote_timeout_ms": %s, "fencing_timeout_seconds": %s, "bounded": true, "rto_scope": "single-Docker-host disposable lab observation only; not production SLA"},\n' \
+            "$TIMEOUT" "$LEASE_MS" "$RENEW_MS" "$FAILURE_TIMEOUT_MS" "$PROBE_INTERVAL_MS" "$FAILURE_THRESHOLD" "$PROMOTE_TIMEOUT_MS" "$FENCE_TIMEOUT_USED"
         printf '  "docker": {"network": "%s", "network_driver": "bridge", "subnet": "%s", "containers": %s, "container_ips": {"primary": "%s", "standby": "%s"}, "volumes": %s, "published_host_ports": [], "server_user": "postgres", "pgrust_bin_mount": "read_only", "container_isolation": "separate containers with separate PID and network namespaces on user-defined Docker bridge", "single_docker_host": true, "multi_host": false},\n' \
             "$(json_escape "$NET_NAME")" "$(json_escape "$NET_SUBNET")" "$(emit_containers_json)" \
             "$(json_escape "$PRIMARY_IP")" "$(json_escape "$STANDBY_IP")" "$(emit_volumes_json)"
@@ -953,14 +1312,18 @@ write_report_to() {
         printf '  "state_machine": {"name": "experimental_multicontainer_failover_state_machine", "states": ["STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN"], "terminal_refusal_state": "REFUSED", "bounded": true, "transition_count": %s, "transitions": [%s]},\n' \
             "$(wc -l < "$TRANSITIONS_FILE" | tr -d ' ')" "$transitions_json"
         printf '  "failure_detection": {"model": "bounded-probe-disposable-auto-coordinator", "probes": ["primary_sql_bounded", "primary_container_network_state", "lease_renewal_majority", "lease_expiry", "sync_standby_state", "container_running_state"],\n'
-        printf '    "positive": {"detected": true, "signal": "primary_sql_probe_failed_lease_expired_replication_partitioned", "primary_sql_probe": "%s", "lease_expired": true, "replication_sync": false, "failure_timeout_ms": %s, "failure_injected_at_ms": %s, "detected_at_ms": %s},\n' \
-            "$(json_escape "$PRIMARY_SQL_PROBE")" "$FAILURE_TIMEOUT_MS" "$POSITIVE_INJECTED_MS" "$POSITIVE_DETECTED_MS"
+        printf '    "positive": {"detected": true, "signal": "primary_sql_probe_failed_lease_expired_replication_partitioned", "primary_sql_probe": "%s", "lease_expired": true, "replication_sync": false, "failure_timeout_ms": %s, "failure_threshold": %s, "consecutive_failed_probes": %s, "probe_interval_ms": %s, "failure_injected_at_ms": %s, "detected_at_ms": %s},\n' \
+            "$(json_escape "$PRIMARY_SQL_PROBE")" "$FAILURE_TIMEOUT_MS" "$FAILURE_THRESHOLD" "$POSITIVE_FAILURE_PROBES" "$PROBE_INTERVAL_MS" "$POSITIVE_INJECTED_MS" "$POSITIVE_DETECTED_MS"
         printf '    "minority": {"detected": true, "signal": "lease_renewal_majority_lost: grants=%s/3 code=%s; witness containers 2/3 stopped", "lease_grants": %s, "refusal_code": "%s"},\n' \
             "$MINORITY_RENEWAL_GRANTS" "$(json_escape "$MINORITY_RENEWAL_CODE")" "$MINORITY_RENEWAL_GRANTS" "$(json_escape "$MINORITY_RENEWAL_CODE")"
-        printf '    "fence_failure": {"detected": true, "signal": "primary_sql_probe_failed_network_partitioned; container_stop_injected_failure; fence unconfirmed", "lease_expired": false, "primary_sql_alive": false, "fence_injected_failure": true, "failure_injected_at_ms": %s, "detected_at_ms": %s}},\n' \
-            "$FENCE_FAIL_INJECTED_MS" "$FENCE_FAIL_DETECTED_MS"
-        printf '  "fence": {"kind": "container_stop", "scope": "local_docker_daemon", "policy": "automatic-container-stop", "action": "docker stop --timeout 5 container %s", "attempted": %s, "performed": %s, "confirmed": %s, "confirmation_method": "docker inspect State.Running=false + bounded write probe rejected", "container_running_before": %s, "container_running_after": %s, "exit_code": "%s", "before_promotion": %s, "fence_confirmed_before_promotion": %s, "post_fence_write_probe": "%s", "old_primary_accepted_write_after_fence": %s, "post_promotion_write_probe": "%s", "old_primary_accepted_write_after_promotion": %s},\n' \
-            "$(json_escape "$PRIMARY_C")" "$(json_bool "$FENCE_ATTEMPTED")" "$(json_bool "$FENCE_PERFORMED")" "$(json_bool "$FENCE_CONFIRMED")" \
+        printf '    "fence_failure": {"detected": true, "signal": "primary_sql_probe_failed_network_partitioned; %s_injected_failure; fence unconfirmed", "lease_expired": false, "primary_sql_alive": false, "fence_injected_failure": true, "failure_injected_at_ms": %s, "detected_at_ms": %s}},\n' \
+            "$(json_escape "$FENCE_PROVIDER")" "$FENCE_FAIL_INJECTED_MS" "$FENCE_FAIL_DETECTED_MS"
+        printf '  "fence": {"kind": "%s", "provider": "%s", "scope": "%s", "policy": "%s", "action": "%s", "command_configured": %s, "timeout_seconds": %s, "result": "%s", "timed_out": %s, "evidence_captured": %s, "durations_ms": %s, "output_excerpt": "%s", "attempted": %s, "performed": %s, "confirmed": %s, "confirmation_method": "%s", "container_running_before": %s, "container_running_after": %s, "exit_code": "%s", "before_promotion": %s, "fence_confirmed_before_promotion": %s, "post_fence_write_probe": "%s", "old_primary_accepted_write_after_fence": %s, "post_promotion_write_probe": "%s", "old_primary_accepted_write_after_promotion": %s},\n' \
+            "$(json_escape "$FENCE_PROVIDER")" "$(json_escape "$FENCE_PROVIDER")" "$(json_escape "$fence_scope")" "$(json_escape "$fence_policy")" \
+            "$(json_escape "$fence_action")" "$(json_bool "$FENCE_COMMAND_CONFIGURED")" "$FENCE_TIMEOUT_USED" \
+            "$(json_escape "$FENCE_RESULT")" "$(json_bool "$FENCE_TIMED_OUT")" "$(json_bool "$FENCE_EVIDENCE_CAPTURED")" \
+            "$FENCE_DURATION_MS" "$(json_escape "$FENCE_OUTPUT_EXCERPT")" \
+            "$(json_bool "$FENCE_ATTEMPTED")" "$(json_bool "$FENCE_PERFORMED")" "$(json_bool "$FENCE_CONFIRMED")" "$(json_escape "$fence_confirmation")" \
             "$(json_escape "$FENCE_RUNNING_BEFORE")" "$(json_escape "$FENCE_RUNNING_AFTER")" "$(json_escape "$FENCE_EXIT_CODE")" \
             "$(json_bool "$FENCE_BEFORE_PROMOTION")" "$(json_bool "$FENCE_CONFIRMED")" \
             "$(json_escape "$FENCE_POST_PROBE")" "$(json_bool "$FENCE_ACCEPTED_WRITE_AFTER_FENCE")" \
@@ -1026,10 +1389,13 @@ write_report_to() {
             "$(json_bool "$MINORITY_STANDBY_RECOVERY")" "$(json_bool "$MINORITY_TIMELINE_UNCHANGED")" \
             "$(json_bool "$STALE_REFUSED")" "$(json_escape "$STALE_CODE")" "$STALE_GRANTS" \
             "$(json_bool "$STALE_TIMELINE_UNCHANGED")" "$(json_bool "$STALE_STANDBY_RECOVERY")"
-        printf '  "negative_fence_failure": {"injected": true, "scenario": "partition current primary and inject container stop command failure (nonexistent target) with witness majority epoch %s available", "failure_signal": "primary_sql_probe_failed_network_partitioned; container_stop_injected_failure; fence unconfirmed", "quorum_granted": %s, "quorum_epoch": %s, "quorum_grants": %s, "fence_attempted": %s, "fence_confirmed": %s, "fence_action": "%s", "fence_error": "%s", "old_primary_running_after_fence": %s, "old_primary_alive": %s, "write_probe": "%s", "refused": %s, "refusal_code": "%s", "refusal_reason": "%s", "promotion_attempted": false, "promotion_not_attempted": %s, "promotion_performed": false, "standby_in_recovery": %s, "timeline_unchanged": %s, "no_dual_writable": %s, "standby_rejected_write_probe": %s, "restored": %s, "replication_resumed": %s},\n' \
-            "$FENCE_FAIL_EPOCH" "$(json_bool "$FENCE_FAIL_QUORUM_MAJORITY")" "$FENCE_FAIL_EPOCH" "$FENCE_FAIL_QUORUM_GRANTS" \
+        printf '  "negative_fence_failure": {"injected": true, "scenario": "partition current primary and inject %s fence command failure (nonexistent target) with witness majority epoch %s available", "failure_signal": "%s", "quorum_granted": %s, "quorum_epoch": %s, "quorum_grants": %s, "fence_provider": "%s", "fence_attempted": %s, "fence_confirmed": %s, "fence_action": "%s", "fence_error": "%s", "fence_exit_code": "%s", "fence_result": "%s", "fence_timed_out": %s, "fence_evidence_captured": %s, "fence_output_excerpt": "%s", "old_primary_running_after_fence": %s, "old_primary_alive": %s, "write_probe": "%s", "refused": %s, "refusal_code": "%s", "refusal_reason": "%s", "promotion_attempted": false, "promotion_not_attempted": %s, "promotion_performed": false, "standby_in_recovery": %s, "timeline_unchanged": %s, "no_dual_writable": %s, "standby_rejected_write_probe": %s, "restored": %s, "replication_resumed": %s},\n' \
+            "$(json_escape "$FENCE_PROVIDER")" "$FENCE_FAIL_EPOCH" "$(json_escape "$nf_signal")" \
+            "$(json_bool "$FENCE_FAIL_QUORUM_MAJORITY")" "$FENCE_FAIL_EPOCH" "$FENCE_FAIL_QUORUM_GRANTS" "$(json_escape "$FENCE_FAIL_PROVIDER")" \
             "$(json_bool "$FENCE_FAIL_ATTEMPTED")" "$(json_bool "$FENCE_FAIL_CONFIRMED")" \
             "$(json_escape "$FENCE_FAIL_ACTION")" "$(json_escape "$FENCE_FAIL_ERROR")" \
+            "$(json_escape "$FENCE_FAIL_EXIT_CODE")" "$(json_escape "$FENCE_FAIL_RESULT")" \
+            "$(json_bool "$FENCE_FAIL_TIMED_OUT")" "$(json_bool "$FENCE_FAIL_EVIDENCE_CAPTURED")" "$(json_escape "$FENCE_FAIL_OUTPUT_EXCERPT")" \
             "$(json_bool "$FENCE_FAIL_OLD_PRIMARY_RUNNING_AFTER")" "$(json_bool "$FENCE_FAIL_OLD_PRIMARY_ALIVE")" \
             "$(json_escape "$FENCE_FAIL_PROBE")" "$(json_bool "$FENCE_FAIL_REFUSED")" \
             "$(json_escape "$FENCE_FAIL_CODE")" "$(json_escape "$FENCE_FAIL_REASON")" \
@@ -1047,10 +1413,18 @@ write_report_to() {
             "$(json_bool "$REJOIN_ACKED_OK")" "$(json_bool "$REJOIN_LOCAL_EXCLUDED")" \
             "$(json_escape "$NEW_SYNC_ROWS")" "$(json_escape "$NEW_SYNC_CHECKSUM")" \
             "$(json_bool "$REJOIN_NEW_SYNC_OK")" "$(json_escape "$FINAL_CHECKSUM")" "$FINAL_TIMELINE"
-        printf '  "rto_rpo": {"scope": "single-Docker-host disposable lab observation only; not production SLA", "failure_injected_at_ms": %s, "failure_detected_at_ms": %s, "fence_completed_at_ms": %s, "promotion_completed_at_ms": %s, "failover_rto_ms": %s, "client_reconnect_ms": %s, "acked_rpo_rows_lost": 0, "acked_rows_preserved": %s, "local_only_rows_excluded_on_promoted": %s},\n' \
-            "$POSITIVE_INJECTED_MS" "$POSITIVE_DETECTED_MS" "$POSITIVE_FENCE_COMPLETED_MS" \
-            "$POSITIVE_PROMOTION_COMPLETED_MS" "$FAILOVER_RTO_MS" "$CLIENT_ELAPSED_MS" \
+        printf '  "rto_rpo": {"scope": "single-Docker-host disposable lab observation only; not production SLA", "failure_injected_at_ms": %s, "failure_detected_at_ms": %s, "fence_started_at_ms": %s, "fence_completed_at_ms": %s, "promotion_started_at_ms": %s, "promotion_completed_at_ms": %s, "client_success_at_ms": %s, "rto_ms": %s, "rto_definition": "failure_detected_at_ms to first successful client write/read on promoted primary (row 904)", "failover_rto_ms": %s, "client_reconnect_ms": %s, "acked_rows_committed": %s, "local_only_rows_committed": %s, "unacked_rows_committed": %s, "acked_rpo_rows_lost": %s, "rpo_rows_lost": %s, "acked_rows_preserved": %s, "local_only_rows_excluded_on_promoted": %s, "rpo": {"acked_rows_committed": %s, "acked_rows_lost": %s, "local_only_rows_excluded": %s, "unacked_rows_committed": %s, "rpo_rows_lost": %s, "acked_rows_preserved": %s, "local_only_rows_excluded_on_promoted": %s}},\n' \
+            "$POSITIVE_INJECTED_MS" "$POSITIVE_DETECTED_MS" "$POSITIVE_FENCE_STARTED_MS" "$POSITIVE_FENCE_COMPLETED_MS" \
+            "$POSITIVE_PROMOTION_STARTED_MS" "$POSITIVE_PROMOTION_COMPLETED_MS" "$CLIENT_SUCCESS_MS" "$FAILOVER_RTO_DETECTED_TO_CLIENT_MS" \
+            "$FAILOVER_RTO_MS" "$CLIENT_ELAPSED_MS" \
+            "$ACKED_ROWS_COMMITTED" "$LOCAL_ONLY_ROWS_COMMITTED" "$UNACKED_ROWS_COMMITTED" "$RPO_ROWS_LOST" "$RPO_ROWS_LOST" \
+            "$(json_bool "$ACKED_ROWS_PRESERVED")" "$(json_bool "$LOCAL_ONLY_ABSENT_ON_PROMOTED")" \
+            "$ACKED_ROWS_COMMITTED" "$RPO_ROWS_LOST" "$LOCAL_ONLY_ROWS_COMMITTED" "$UNACKED_ROWS_COMMITTED" "$RPO_ROWS_LOST" \
             "$(json_bool "$ACKED_ROWS_PRESERVED")" "$(json_bool "$LOCAL_ONLY_ABSENT_ON_PROMOTED")"
+        printf '  "sla": {"scope": "operator-specified lab threshold evaluation only; report-only unless --enforce-sla; not production SLA", "rto_ms_limit": %s, "rpo_rows_limit": %s, "observed_rto_ms": %s, "observed_rpo_rows": %s, "rto_check": "%s", "rpo_check": "%s", "overall": "%s", "enforce": %s, "report_only": %s, "rto_definition": "failure detected to first successful client write/read on promoted primary", "rpo_definition": "acked committed rows lost on promoted primary after injected local-only/unacked gap"},\n' \
+            "$sla_rto_json" "$sla_rpo_json" "$FAILOVER_RTO_DETECTED_TO_CLIENT_MS" "$RPO_ROWS_LOST" \
+            "$(json_escape "$SLA_RTO_STATUS")" "$(json_escape "$SLA_RPO_STATUS")" "$(json_escape "$SLA_OVERALL_STATUS")" \
+            "$(json_bool "$ENFORCE_SLA")" "$(json_bool "$((1 - ENFORCE_SLA))")"
         printf '  "cleanup": {"performed": %s, "kept": %s, "containers_removed": %s, "network_removed": %s, "volumes_removed": %s, "published_host_ports": [], "leftover_containers": %s, "leftover_networks": %s, "leftover_volumes": %s, "error": "%s"},\n' \
             "$(json_bool "$CLEANUP_PERFORMED")" "$(json_bool "$CLEANUP_KEPT")" \
             "$(json_bool "$CLEANUP_CONTAINERS_REMOVED")" "$(json_bool "$CLEANUP_NETWORK_REMOVED")" \
@@ -1842,6 +2216,7 @@ info "failure injected: primary container $PRIMARY_C disconnected from isolated 
 PROBE_FAIL_OUT="$LOG_DIR/positive-primary-probe.log"
 probe_deadline_ms=$(( $(now_ms) + TIMEOUT * 1000 ))
 PRIMARY_SQL_PROBE=""
+POSITIVE_FAILURE_PROBES=0
 while :; do
     if bounded_sql "$PRIMARY_IP" "SELECT 1" 2 "$PROBE_FAIL_OUT"; then
         die "primary SQL probe unexpectedly succeeded after network disconnect"
@@ -1857,7 +2232,14 @@ while :; do
     else
         PRIMARY_SQL_PROBE="failed_rc=$probe_rc"
     fi
-    break
+    POSITIVE_FAILURE_PROBES=$((POSITIVE_FAILURE_PROBES + 1))
+    if [ "$POSITIVE_FAILURE_PROBES" -ge "$FAILURE_THRESHOLD" ]; then
+        break
+    fi
+    if [ "$(now_ms)" -ge "$probe_deadline_ms" ]; then
+        die "timed out waiting for $FAILURE_THRESHOLD consecutive failed SQL probes"
+    fi
+    sleep_ms "$PROBE_INTERVAL_MS"
 done
 PROBE_FAIL_MS=$(now_ms)
 DETECTED_MS=$PROBE_FAIL_MS
@@ -1878,6 +2260,8 @@ if [ "$(psql_coord standby -c "SELECT count(*) FROM sync_drill_items WHERE id = 
     die "local-only row 902 unexpectedly present on standby"
 fi
 LOCAL_ONLY_ROWS="902"
+LOCAL_ONLY_ROWS_COMMITTED=1
+ACKED_ROWS_COMMITTED=2
 
 UNACKED_OUT="$LOG_DIR/unacked-sync-attempt.log"
 set +e
@@ -1960,24 +2344,75 @@ if [ "$QV_MAJORITY" -ne 1 ] || [ "$QV_GRANTS" -lt "$QUORUM_MAJORITY" ]; then
     die "standby promotion epoch $POSITIVE_EPOCH did not get witness majority (grants=$QV_GRANTS)"
 fi
 POSITIVE_GRANTED=1
-record_transition "positive_auto_failover" "SUSPECT" "FENCING" \
-    "quorum_majority=true epoch=$POSITIVE_EPOCH candidate=standby grants=$POSITIVE_GRANTS/3; kind=container_stop scope=local_docker_daemon; invoking automatic container-stop fence on old primary container"
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    record_transition "positive_auto_failover" "SUSPECT" "FENCING" \
+        "quorum_majority=true epoch=$POSITIVE_EPOCH candidate=standby grants=$POSITIVE_GRANTS/3; kind=external_command scope=operator_supplied_external_command; invoking external fencing command hook on old primary container (command redacted, timeout_s=$FENCING_TIMEOUT_S)"
+else
+    record_transition "positive_auto_failover" "SUSPECT" "FENCING" \
+        "quorum_majority=true epoch=$POSITIVE_EPOCH candidate=standby grants=$POSITIVE_GRANTS/3; kind=container_stop scope=local_docker_daemon; invoking automatic container-stop fence on old primary container"
+fi
 
-# External container fencing BEFORE promotion.
+# External fencing BEFORE promotion: built-in container_stop by default, or
+# the operator-supplied external fencing command hook when configured.
 FENCE_ATTEMPTED=1
+POSITIVE_FENCE_STARTED_MS=$(now_ms)
 FENCE_RUNNING_BEFORE=$(container_running "$PRIMARY_C" && printf 'true' || printf 'false')
-if ! "$DOCKER_BIN" stop --timeout 5 "$PRIMARY_C" >"$LOG_DIR/fence-container-stop.log" 2>&1; then
-    FENCE_OUTPUT=$(tr '\n\t\r' '   ' < "$LOG_DIR/fence-container-stop.log")
-    die "container_stop fence command failed for $PRIMARY_C: $FENCE_OUTPUT"
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    FENCE_TIMEOUT_USED=$FENCING_TIMEOUT_S
+    fence_external_raw="$LOG_DIR/fence-external.raw.log"
+    set +e
+    run_external_fence_command "$POSITIVE_EPOCH" "$PRIMARY_C" "$PRIMARY_IP" "positive_auto_failover_fence" "$fence_external_raw"
+    fence_external_rc=$?
+    set -e
+    FENCE_OUTPUT_EXCERPT=$(redact_and_bound_fence_output "$fence_external_raw")
+    printf '%s\n' "$FENCE_OUTPUT_EXCERPT" > "$LOG_DIR/fence-external.log"
+    rm -f -- "$fence_external_raw"
+    FENCE_EVIDENCE_CAPTURED=1
+    FENCE_DURATION_MS=$(( $(now_ms) - POSITIVE_FENCE_STARTED_MS ))
+    FENCE_EXIT_CODE="$fence_external_rc"
+    FENCE_TIMED_OUT=0
+    if [ "$fence_external_rc" -eq 124 ]; then
+        FENCE_TIMED_OUT=1
+        FENCE_RESULT="unconfirmed_timeout"
+    elif [ "$fence_external_rc" -ne 0 ]; then
+        FENCE_RESULT="unconfirmed_exit_rc_${fence_external_rc}"
+    else
+        FENCE_RESULT="confirmed"
+    fi
+    if [ "$fence_external_rc" -ne 0 ]; then
+        FENCE_PERFORMED=0
+        FENCE_CONFIRMED=0
+        die "FENCE_UNCONFIRMED: external fencing command provider failed for target $PRIMARY_C epoch $POSITIVE_EPOCH (exit=$fence_external_rc timed_out=$FENCE_TIMED_OUT timeout_s=$FENCING_TIMEOUT_S); promotion refused fail-closed; output_excerpt='$FENCE_OUTPUT_EXCERPT'"
+    fi
+    # shellcheck disable=SC2034
+    FENCE_OUTPUT="$FENCE_OUTPUT_EXCERPT"
+    FENCE_RUNNING_AFTER=$(container_running "$PRIMARY_C" && printf 'true' || printf 'false')
+    FENCE_STATUS=$(container_status_line "$PRIMARY_C")
+    info "external fencing command provider did not fail (exit=0, target=$PRIMARY_C); collected bounded redacted output ($(printf '%s' "$FENCE_OUTPUT_EXCERPT" | wc -c | tr -d ' ') bytes)"
+else
+    FENCE_TIMEOUT_USED=5
+    if ! "$DOCKER_BIN" stop --timeout 5 "$PRIMARY_C" >"$LOG_DIR/fence-container-stop.log" 2>&1; then
+        FENCE_OUTPUT_EXCERPT=$(redact_and_bound_fence_output "$LOG_DIR/fence-container-stop.log")
+        FENCE_RESULT="unconfirmed_exit_rc"
+        FENCE_EXIT_CODE="1"
+        die "FENCE_UNCONFIRMED: container_stop fence command failed for $PRIMARY_C: $FENCE_OUTPUT_EXCERPT"
+    fi
+    wait_container_stopped "fenced old primary" "$PRIMARY_C" "$TIMEOUT"
+    FENCE_RUNNING_AFTER=$(container_running "$PRIMARY_C" && printf 'true' || printf 'false')
+    FENCE_STATUS=$(container_status_line "$PRIMARY_C")
+    FENCE_EXIT_CODE=$(printf '%s' "$FENCE_STATUS" | sed -n 's/.*exit=\([0-9-]*\).*/\1/p')
+    if [ "$FENCE_RUNNING_AFTER" = "true" ]; then
+        die "old primary container $PRIMARY_C still running after container_stop fence"
+    fi
+    FENCE_OUTPUT_EXCERPT=$(redact_and_bound_fence_output "$LOG_DIR/fence-container-stop.log")
+    printf '%s\n' "$FENCE_OUTPUT_EXCERPT" > "$LOG_DIR/fence-container-stop.redacted.log"
+    # shellcheck disable=SC2034
+    FENCE_OUTPUT="$FENCE_OUTPUT_EXCERPT"
+    FENCE_EVIDENCE_CAPTURED=1
+    FENCE_RESULT="confirmed"
+    FENCE_TIMED_OUT=0
+    FENCE_DURATION_MS=$(( $(now_ms) - POSITIVE_FENCE_STARTED_MS ))
 fi
-wait_container_stopped "fenced old primary" "$PRIMARY_C" "$TIMEOUT"
-FENCE_RUNNING_AFTER=$(container_running "$PRIMARY_C" && printf 'true' || printf 'false')
-FENCE_STATUS=$(container_status_line "$PRIMARY_C")
-FENCE_EXIT_CODE=$(printf '%s' "$FENCE_STATUS" | sed -n 's/.*exit=\([0-9-]*\).*/\1/p')
-if [ "$FENCE_RUNNING_AFTER" = "true" ]; then
-    die "old primary container $PRIMARY_C still running after container_stop fence"
-fi
-FENCE_OUTPUT=$(tr '\n\t\r' '   ' < "$LOG_DIR/fence-container-stop.log")
 FENCE_COMPLETED_MS=$(now_ms)
 POSITIVE_FENCE_COMPLETED_MS=$FENCE_COMPLETED_MS
 FENCE_POST_OUT="$LOG_DIR/post-fence-write-probe.log"
@@ -1986,6 +2421,7 @@ fprobe=$(probe_write "$PRIMARY_IP" 905 "$FENCE_POST_OUT" 2)
 fprobe_rc=$?
 set -e
 if [ "$fprobe_rc" -eq 0 ] || [ "$fprobe" = "accepted_rc=0" ]; then
+    FENCE_RESULT="unconfirmed_write_probe_accepted"
     die "fenced old primary unexpectedly accepted write probe row 905"
 fi
 FENCE_POST_PROBE=$fprobe
@@ -1994,8 +2430,13 @@ FENCE_ACCEPTED_WRITE_AFTER_FENCE=0
 FENCE_PERFORMED=1
 FENCE_CONFIRMED=1
 FENCE_BEFORE_PROMOTION=1
-record_transition "positive_auto_failover" "FENCING" "PROMOTING" \
-    "fence_confirmed=true kind=container_stop container_stop_running_after=$FENCE_RUNNING_AFTER exit_code=$FENCE_EXIT_CODE write_probe=$FENCE_POST_PROBE; quorum_majority=true"
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    record_transition "positive_auto_failover" "FENCING" "PROMOTING" \
+        "fence_confirmed=true kind=external_command provider=external_command exit_code=$FENCE_EXIT_CODE timed_out=false timeout_s=$FENCING_TIMEOUT_S write_probe=$FENCE_POST_PROBE; quorum_majority=true"
+else
+    record_transition "positive_auto_failover" "FENCING" "PROMOTING" \
+        "fence_confirmed=true kind=container_stop container_stop_running_after=$FENCE_RUNNING_AFTER exit_code=$FENCE_EXIT_CODE write_probe=$FENCE_POST_PROBE; quorum_majority=true"
+fi
 
 # Start bounded client retry loop against standby container IP while standby
 # is still in recovery; early attempts fail, later attempts succeed only
@@ -2013,8 +2454,14 @@ if [ "$POSITIVE_MAJORITY" -ne 1 ] || [ "$FENCE_BEFORE_PROMOTION" -ne 1 ] || [ "$
     die "promotion gate not satisfied (quorum_majority=$POSITIVE_MAJORITY fence=$FENCE_BEFORE_PROMOTION confirmed=$FENCE_CONFIRMED)"
 fi
 PROMOTION_ALLOWED=1
-PROMOTION_ALLOWED_REASON="quorum majority epoch $POSITIVE_EPOCH granted ($POSITIVE_GRANTS/3 witness containers) and external container_stop fence confirmed before promote"
-promote_out=$(psql_coord standby -c "SELECT pg_promote(true, $TIMEOUT)" 2>&1 || true)
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    PROMOTION_ALLOWED_REASON="quorum majority epoch $POSITIVE_EPOCH granted ($POSITIVE_GRANTS/3 witness containers) and external_command fence confirmed before promote (provider exit 0 within timeout, write probe rejected)"
+else
+    PROMOTION_ALLOWED_REASON="quorum majority epoch $POSITIVE_EPOCH granted ($POSITIVE_GRANTS/3 witness containers) and external container_stop fence confirmed before promote"
+fi
+POSITIVE_PROMOTION_STARTED_MS=$(now_ms)
+promote_timeout_s=$(( (PROMOTE_TIMEOUT_MS + 999) / 1000 ))
+promote_out=$(psql_coord standby -c "SELECT pg_promote(true, $promote_timeout_s)" 2>&1 || true)
 if [ "$promote_out" != "t" ]; then
     die "pg_promote on standby failed: $promote_out"
 fi
@@ -2078,6 +2525,10 @@ CLIENT_LAST_ERROR=$(printf '%s' "$CLIENT_LAST_ERROR" | tr '\n\t\r' '   ')
 if [ -z "$CLIENT_SUCCESS_MS" ]; then CLIENT_SUCCESS_MS=$(now_ms); fi
 CLIENT_ELAPSED_MS=$((CLIENT_SUCCESS_MS - POSITIVE_FENCE_COMPLETED_MS))
 if [ "$CLIENT_ELAPSED_MS" -lt 0 ]; then CLIENT_ELAPSED_MS=0; fi
+FAILOVER_RTO_DETECTED_TO_CLIENT_MS=$((CLIENT_SUCCESS_MS - POSITIVE_DETECTED_MS))
+if [ "$FAILOVER_RTO_DETECTED_TO_CLIENT_MS" -lt 0 ]; then
+    die "invalid positive RTO timestamp ordering (client_success=$CLIENT_SUCCESS_MS detected=$POSITIVE_DETECTED_MS)"
+fi
 if [ "$(psql_coord "$STANDBY_IP" -c "SELECT count(*) FROM sync_drill_items WHERE id = 904" 2>/dev/null || true)" != "1" ]; then
     die "post-promotion client row 904 missing on promoted node"
 fi
@@ -2104,7 +2555,33 @@ if [ "$POSITIVE_PROMOTION_COMPLETED_MS" -lt "$POSITIVE_INJECTED_MS" ]; then
     die "invalid positive promotion timestamp ordering"
 fi
 FAILOVER_RTO_MS=$((POSITIVE_PROMOTION_COMPLETED_MS - POSITIVE_INJECTED_MS))
-record_step "positive_container_fence_promotion" "PASS" "primary container network disconnect failure injected (tzero ms=$POSITIVE_INJECTED_MS); probe=$PRIMARY_SQL_PROBE detected (ms=$POSITIVE_DETECTED_MS); local-only row 902 committed on isolated old primary; sync row 903 timed out with wait_event=$UNACKED_WAIT_EVENT (no silent ack, unacked_rows=[]); bounded failure timeout ($FAILURE_TIMEOUT_MS ms) + lease expiry waited; station standby epoch $POSITIVE_EPOCH majority $POSITIVE_GRANTS/3 granted; container_stop fence docker stop old primary confirmed running_after=$FENCE_RUNNING_AFTER exit=$FENCE_EXIT_CODE, write probe rejected ($FENCE_POST_PROBE) BEFORE pg_promote=$PROMOTION_PG_RESULT; timeline $OLD_TIMELINE->$NEW_TIMELINE; acked rows=[$ACKED_ROWS] checksum=$ACKED_CHECKSUM preserved; local-only row 902 absent; copied sync names='$COPIED_SYNC_NAMES' cleared; post-promotion row 904 committed; old-primary post-promotion probe rejected ($FENCE_POST_PROMOTION_PROBE); observed failover_rto_ms=$FAILOVER_RTO_MS (single-Docker-host lab only, not SLA); no dual-writable accepted rows" "$(( ($(now_ms) - t0) / 1000 ))"
+RPO_ROWS_LOST=0
+if [ -n "$SLA_RTO_MS" ]; then
+    if [ "$FAILOVER_RTO_DETECTED_TO_CLIENT_MS" -le "$SLA_RTO_MS" ]; then
+        SLA_RTO_STATUS="PASS"
+    else
+        SLA_RTO_STATUS="FAIL"
+    fi
+fi
+if [ -n "$SLA_RPO_ROWS" ]; then
+    if [ "$RPO_ROWS_LOST" -le "$SLA_RPO_ROWS" ]; then
+        SLA_RPO_STATUS="PASS"
+    else
+        SLA_RPO_STATUS="FAIL"
+    fi
+fi
+SLA_OVERALL_STATUS="NOT_CONFIGURED"
+if [ -n "$SLA_RTO_MS" ] || [ -n "$SLA_RPO_ROWS" ]; then
+    if [ "$SLA_RTO_STATUS" = "FAIL" ] || [ "$SLA_RPO_STATUS" = "FAIL" ]; then
+        SLA_OVERALL_STATUS="FAIL"
+    else
+        SLA_OVERALL_STATUS="PASS"
+    fi
+fi
+if [ "$ENFORCE_SLA" -eq 1 ] && [ "$SLA_OVERALL_STATUS" = "FAIL" ]; then
+    die "SLA enforcement failed (--enforce-sla): observed_rto_ms=$FAILOVER_RTO_DETECTED_TO_CLIENT_MS limit_rto_ms=${SLA_RTO_MS:-unset} (${SLA_RTO_STATUS}); observed_rpo_rows=$RPO_ROWS_LOST limit_rpo_rows=${SLA_RPO_ROWS:-unset} (${SLA_RPO_STATUS})"
+fi
+record_step "positive_container_fence_promotion" "PASS" "primary container network disconnect failure injected (tzero ms=$POSITIVE_INJECTED_MS); bounded probe_interval_ms=$PROBE_INTERVAL_MS failure_threshold=$FAILURE_THRESHOLD consecutive_failed_probes=$POSITIVE_FAILURE_PROBES probe=$PRIMARY_SQL_PROBE detected (ms=$POSITIVE_DETECTED_MS); local-only row 902 committed on isolated old primary; sync row 903 timed out with wait_event=$UNACKED_WAIT_EVENT (no silent ack, unacked_rows=[]); bounded failure timeout ($FAILURE_TIMEOUT_MS ms) + lease expiry waited; station standby epoch $POSITIVE_EPOCH majority $POSITIVE_GRANTS/3 granted; fence_provider=$FENCE_PROVIDER fence_result=$FENCE_RESULT exit=$FENCE_EXIT_CODE timeout_s=$FENCE_TIMEOUT_USED timed_out=$FENCE_TIMED_OUT evidence_captured=$FENCE_EVIDENCE_CAPTURED confirmed, write probe rejected ($FENCE_POST_PROBE) BEFORE pg_promote=$PROMOTION_PG_RESULT (promote_timeout_ms=$PROMOTE_TIMEOUT_MS); timeline $OLD_TIMELINE->$NEW_TIMELINE; acked rows=[$ACKED_ROWS] checksum=$ACKED_CHECKSUM preserved; local-only row 902 absent; copied sync names='$COPIED_SYNC_NAMES' cleared; post-promotion row 904 committed; old-primary post-promotion probe rejected ($FENCE_POST_PROMOTION_PROBE); observed rto_ms=$FAILOVER_RTO_DETECTED_TO_CLIENT_MS (detected->client success) failover_rto_ms=$FAILOVER_RTO_MS (injected->promotion) rpo_rows_lost=$RPO_ROWS_LOST sla=$SLA_OVERALL_STATUS rto_check=$SLA_RTO_STATUS rpo_check=$SLA_RPO_STATUS enforce=$ENFORCE_SLA (single-Docker-host lab observation only, not production SLA); no dual-writable accepted rows" "$(( ($(now_ms) - t0) / 1000 ))"
 record_step "client_reconnect_retry" "PASS" "bounded host-orchestrated client retry loop from coordinator container to standby container IP $STANDBY_IP: attempts=$CLIENT_ATTEMPTS failed_attempts=$CLIENT_FAILED_ATTEMPTS elapsed_ms=$CLIENT_ELAPSED_MS succeeded=$CLIENT_SUCCEEDED row=904; transient errors observed before promotion/sync-name clear: $CLIENT_LAST_ERROR" 0
 
 # --- Step 5: Rejoin old primary via official pg_basebackup + pg_verifybackup -
@@ -2295,7 +2772,7 @@ fence_fail_deadline_ms=$(( $(now_ms) + TIMEOUT * 1000 ))
 FENCE_FAIL_DETECTED_MS=0
 FENCE_FAIL_PROBE=""
 probe_attempts=0
-while [ "$probe_attempts" -lt 5 ]; do
+while [ "$probe_attempts" -lt "$FAILURE_THRESHOLD" ]; do
     probe_attempts=$((probe_attempts + 1))
     if bounded_sql "$STANDBY_OLD_IP" "SELECT 1" 2 "$FENCE_FAIL_PROBE_OUT"; then
         die "current primary SQL probe unexpectedly succeeded after negative-C network disconnect"
@@ -2312,7 +2789,12 @@ while [ "$probe_attempts" -lt 5 ]; do
         FENCE_FAIL_PROBE="failed_rc=$probe_rc"
     fi
     FENCE_FAIL_DETECTED_MS=$(now_ms)
-    break
+    if [ "$probe_attempts" -lt "$FAILURE_THRESHOLD" ]; then
+        if [ "$FENCE_FAIL_DETECTED_MS" -ge "$fence_fail_deadline_ms" ]; then
+            die "negative-C failure detection exceeded timeout"
+        fi
+        sleep_ms "$PROBE_INTERVAL_MS"
+    fi
 done
 if [ "$FENCE_FAIL_DETECTED_MS" -eq 0 ]; then
     die "failed to detect current primary failure for negative-C scenario"
@@ -2320,7 +2802,7 @@ fi
 if [ "$(now_ms)" -gt "$fence_fail_deadline_ms" ]; then
     die "negative-C failure detection exceeded timeout"
 fi
-FENCE_FAIL_SIGNAL="primary_sql_probe_failed_network_partitioned: sql_probe=$FENCE_FAIL_PROBE; container_stop_injected_failure; fence unconfirmed"
+FENCE_FAIL_SIGNAL="primary_sql_probe_failed_network_partitioned: sql_probe=$FENCE_FAIL_PROBE; ${FENCE_PROVIDER}_injected_failure; fence unconfirmed"
 record_transition "negative_fence_failure" "STABLE" "SUSPECT" \
     "failure_signal=$FENCE_FAIL_SIGNAL; lease_age_ms=$(now_ms); replication_sync=false"
 sleep "$(printf '%d.%03d' $((FAILURE_TIMEOUT_MS / 1000)) $((FAILURE_TIMEOUT_MS % 1000)))"
@@ -2334,22 +2816,66 @@ FENCE_FAIL_QUORUM_MAJORITY=$QV_MAJORITY
 if [ "$QV_MAJORITY" -ne 1 ] || [ "$QV_GRANTS" -lt "$QUORUM_MAJORITY" ]; then
     die "negative-C witness majority epoch $FENCE_FAIL_EPOCH was not available (grants=$QV_GRANTS)"
 fi
-record_transition "negative_fence_failure" "SUSPECT" "FENCING" \
-    "quorum_majority=true epoch=$FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3; kind=container_stop; invoking automatic container-stop fence with injected command failure"
+FENCE_FAIL_PROVIDER=$FENCE_PROVIDER
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    record_transition "negative_fence_failure" "SUSPECT" "FENCING" \
+        "quorum_majority=true epoch=$FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3; kind=external_command; invoking external fencing command hook with injected failure (nonexistent target, command redacted)"
+else
+    record_transition "negative_fence_failure" "SUSPECT" "FENCING" \
+        "quorum_majority=true epoch=$FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3; kind=container_stop; invoking automatic container-stop fence with injected command failure"
+fi
 
-# Inject container-stop command failure by targeting a nonexistent container
-# name; the old primary container remains running/alive and fence confirmation
-# must therefore fail closed.
+# Inject fencing command failure by targeting a nonexistent container name;
+# the old primary container remains running/alive and fence confirmation must
+# therefore fail closed.
 FENCE_FAIL_ATTEMPTED=1
 fence_missing_target="${STANDBY_C}-injected-missing"
-set +e
-"$DOCKER_BIN" stop --timeout 5 "$fence_missing_target" >"$LOG_DIR/negative-fence-injected-stop.log" 2>&1
-fence_inject_rc=$?
-set -e
-FENCE_FAIL_ERROR=$(tr '\n\t\r' '   ' < "$LOG_DIR/negative-fence-injected-stop.log")
-FENCE_FAIL_ACTION="container_stop (injected failure: docker stop $fence_missing_target failed rc=$fence_inject_rc; real target $STANDBY_C not stopped)"
+if [ "$FENCE_PROVIDER" = "external_command" ]; then
+    FENCE_TIMEOUT_USED=$FENCING_TIMEOUT_S
+    fence_fail_external_raw="$LOG_DIR/negative-fence-external.raw.log"
+    set +e
+    run_external_fence_command "$FENCE_FAIL_EPOCH" "$fence_missing_target" "$STANDBY_OLD_IP" "negative_fence_failure_injected_missing_target" "$fence_fail_external_raw"
+    fence_inject_rc=$?
+    set -e
+    FENCE_FAIL_OUTPUT_EXCERPT=$(redact_and_bound_fence_output "$fence_fail_external_raw")
+    printf '%s\n' "$FENCE_FAIL_OUTPUT_EXCERPT" > "$LOG_DIR/negative-fence-external.log"
+    rm -f -- "$fence_fail_external_raw"
+    FENCE_FAIL_EVIDENCE_CAPTURED=1
+    FENCE_FAIL_EXIT_CODE="$fence_inject_rc"
+    FENCE_FAIL_TIMED_OUT=0
+    if [ "$fence_inject_rc" -eq 124 ]; then
+        FENCE_FAIL_TIMED_OUT=1
+        FENCE_FAIL_RESULT="unconfirmed_timeout"
+    else
+        FENCE_FAIL_RESULT="unconfirmed_exit_rc_${fence_inject_rc}"
+    fi
+    if [ -z "$FENCE_FAIL_OUTPUT_EXCERPT" ]; then
+        FENCE_FAIL_ERROR="injected external fence command failed rc=$fence_inject_rc (output empty)"
+    else
+        FENCE_FAIL_ERROR="$FENCE_FAIL_OUTPUT_EXCERPT"
+    fi
+    FENCE_FAIL_ACTION="external_command (injected failure: redacted operator command rc=$fence_inject_rc timeout_s=$FENCING_TIMEOUT_S timed_out=$FENCE_FAIL_TIMED_OUT; real target $STANDBY_C not passed/stopped)"
+else
+    set +e
+    "$DOCKER_BIN" stop --timeout 5 "$fence_missing_target" >"$LOG_DIR/negative-fence-injected-stop.log" 2>&1
+    fence_inject_rc=$?
+    set -e
+    FENCE_FAIL_OUTPUT_EXCERPT=$(redact_and_bound_fence_output "$LOG_DIR/negative-fence-injected-stop.log")
+    printf '%s\n' "$FENCE_FAIL_OUTPUT_EXCERPT" > "$LOG_DIR/negative-fence-injected-stop.redacted.log"
+    FENCE_FAIL_EVIDENCE_CAPTURED=1
+    FENCE_FAIL_EXIT_CODE="$fence_inject_rc"
+    FENCE_FAIL_TIMED_OUT=0
+    if [ "$fence_inject_rc" -eq 124 ]; then
+        FENCE_FAIL_TIMED_OUT=1
+        FENCE_FAIL_RESULT="unconfirmed_timeout"
+    else
+        FENCE_FAIL_RESULT="unconfirmed_exit_rc_${fence_inject_rc}"
+    fi
+    FENCE_FAIL_ERROR=$(tr '\n\t\r' '   ' < "$LOG_DIR/negative-fence-injected-stop.log")
+    FENCE_FAIL_ACTION="container_stop (injected failure: docker stop $fence_missing_target failed rc=$fence_inject_rc; real target $STANDBY_C not stopped)"
+fi
 if [ "$fence_inject_rc" -eq 0 ]; then
-    die "negative-C injected container stop unexpectedly succeeded for nonexistent target"
+    die "negative-C injected fence command unexpectedly succeeded for nonexistent target"
 fi
 if container_running "$STANDBY_C"; then
     FENCE_FAIL_OLD_PRIMARY_RUNNING_AFTER=1
@@ -2405,14 +2931,14 @@ if [ "$(psql_coord primary -c "SELECT count(*) FROM sync_drill_items WHERE id = 
 fi
 FENCE_FAIL_REFUSED=1
 FENCE_FAIL_CODE="FENCE_UNCONFIRMED"
-FENCE_FAIL_REASON="refusal=FENCE_UNCONFIRMED: fence_attempted=true kind=container_stop injected stop failure rc=$fence_inject_rc confirmed=false; promotion_attempted=false; old_primary_alive=true"
+FENCE_FAIL_REASON="refusal=FENCE_UNCONFIRMED: fence_attempted=true kind=${FENCE_PROVIDER} provider=${FENCE_PROVIDER} injected failure rc=$fence_inject_rc timed_out=$FENCE_FAIL_TIMED_OUT confirmed=false; promotion_attempted=false; old_primary_alive=true"
 FENCE_FAIL_PROMOTE_NOT_ATTEMPTED=1
 FENCE_FAIL_TIMELINE_UNCHANGED=1
 FENCE_FAIL_STANDBY_RECOVERY=1
 FENCE_FAIL_OLD_PRIMARY_ALIVE=1
 FENCE_FAIL_NO_DUAL_WRITE=1
 record_transition "negative_fence_failure" "FENCING" "REFUSED" \
-    "refusal=FENCE_UNCONFIRMED: injected container stop command failed rc=$fence_inject_rc; fence_confirmed=false; promotion_attempted=false; old_primary_alive=true; timeline_unchanged=true"
+    "refusal=FENCE_UNCONFIRMED: injected ${FENCE_PROVIDER} fence command failed rc=$fence_inject_rc timed_out=$FENCE_FAIL_TIMED_OUT; fence_confirmed=false; promotion_attempted=false; old_primary_alive=true; timeline_unchanged=true"
 
 info "restoring current primary container network and verifying replication resumes"
 if ! "$DOCKER_BIN" network connect --alias standby "$NET_NAME" "$STANDBY_C" >/dev/null 2>&1; then
@@ -2432,7 +2958,7 @@ if [ "$(psql_coord standby -c "$FULL_SQL" 2>/dev/null || true)" != "$(psql_coord
 fi
 FENCE_FAIL_RESTORED=1
 FENCE_FAIL_REPLICATION_RESUMED=1
-record_step "negative_fence_unconfirmed_refusal" "PASS" "current primary container network disconnected (probe=$FENCE_FAIL_PROBE) and container-stop command injected failure (target=$fence_missing_target rc=$fence_inject_rc error='$FENCE_FAIL_ERROR') with witness majority epoch $FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3 granted; coordinator REFUSED promotion code=$FENCE_FAIL_CODE fence_confirmed=false; old primary container still running/alive; no pg_promote attempted; standby in recovery, timeline unchanged $NEW_TIMELINE and no timeline 3 history; standby rejected write row 907 (read-only) so no dual-writable accepted rows; restored network and replication sync state resumed" "$(( ($(now_ms) - t0) / 1000 ))"
+record_step "negative_fence_unconfirmed_refusal" "PASS" "current primary container network disconnected (probe=$FENCE_FAIL_PROBE) and ${FENCE_PROVIDER} fence command injected failure (target=$fence_missing_target rc=$fence_inject_rc timed_out=$FENCE_FAIL_TIMED_OUT error='$FENCE_FAIL_ERROR') with witness majority epoch $FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3 granted; coordinator REFUSED promotion code=$FENCE_FAIL_CODE fence_confirmed=false; old primary container still running/alive; no pg_promote attempted; standby in recovery, timeline unchanged $NEW_TIMELINE and no timeline 3 history; standby rejected write row 907 (read-only) so no dual-writable accepted rows; restored network and replication sync state resumed" "$(( ($(now_ms) - t0) / 1000 ))"
 # --- Step 8: SyncRep timeout/cancel semantics regression (W186) -------------
 
 t0=$(now_ms)
@@ -2816,7 +3342,7 @@ SYNCT_NO_SILENT_SYNC_ACK=1
 SYNCT_C_CONTRACT_VERIFIED=1
 SYNCT_STATUS="PASS"
 record_step "syncrep_timeout_semantics" "PASS" "standby container $PRIMARY_C network-disconnected: normal sync commit statement_timeout=500ms ignored/blocked >${SYNCT_NORMAL_OBSERVED_MS}ms wait_event=$SYNCT_NORMAL_WAIT_EVENT row_before_release=$SYNCT_NORMAL_ROW_BEFORE_RELEASE then pg_cancel_backend warning+local commit (rc=$SYNCT_NORMAL_RELEASE_RC ${SYNCT_NORMAL_RELEASE_MS}ms); COMMIT PREPARED statement_timeout=500ms warning+local COMMIT PREPARED ${SYNCT_CP_500_ELAPSED_MS}ms prepared_left=$SYNCT_CP_500_PREPARED_LEFT; big COMMIT PREPARED ${SYNCT_BIG_SAVEPOINTS} savepoints statement_timeout=1ms x${SYNCT_CP_ITERATIONS} all rc=0 warning+local commit min/max ${SYNCT_CP_BIG_DURATION_MIN_MS}/${SYNCT_CP_BIG_DURATION_MAX_MS}ms waiters=$SYNCT_CP_WAITERS_FINAL prepared=$SYNCT_CP_PREPARED_FINAL; cancel rc=$SYNCT_CANCEL_RC ${SYNCT_CANCEL_ELAPSED_MS}ms warning+local commit; terminate rc=$SYNCT_TERMINATE_RC ${SYNCT_TERMINATE_ELAPSED_MS}ms warning+connection_lost+local commit backend_gone=$SYNCT_TERMINATE_BACKEND_GONE; client_disconnect backend_still_waiting=$SYNCT_DISCONNECT_BACKEND_STILL_WAITING; before_resume primary_rows=$SYNCT_PRIMARY_ROWS_BEFORE_RESUME standby_rows=$SYNCT_STANDBY_ROWS_BEFORE_RESUME; restored network sync reattached row 930 healthy sync ok; rows 920..929 checksum=$SYNCT_ROWS_CHECKSUM full checksum=$SYNCT_PRIMARY_CHECKSUM matched; waiters_final=$SYNCT_WAITERS_FINAL prepared_final=$SYNCT_PREPARED_FINAL; no silent sync ack (W186 C contract verified)" "$(( ($(now_ms) - t0) / 1000 ))"
-record_step "ha_multicontainer_drill_complete" "PASS" "EXPERIMENTAL single-Docker-host multi-container HA+quorum+container-fencing drill passed: separate containers on isolated bridge network (no published host ports), lease epochs $INITIAL_EPOCH->$POSITIVE_EPOCH, container-stop fence confirmed before pg_promote, timeline $OLD_TIMELINE->$NEW_TIMELINE, rejoin verified, negative NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals, SyncRep timeout/cancel C-contract regression verified; NOT multi-host/STONITH/production consensus/HA/SLA evidence" 0
+record_step "ha_multicontainer_drill_complete" "PASS" "EXPERIMENTAL single-Docker-host multi-container HA+quorum+fencing drill passed: separate containers on isolated bridge network (no published host ports), lease epochs $INITIAL_EPOCH->$POSITIVE_EPOCH, fencing_provider=$FENCE_PROVIDER (fencing_kind=$FENCE_PROVIDER) fence confirmed before pg_promote, timeline $OLD_TIMELINE->$NEW_TIMELINE, rejoin verified, negative NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals, SyncRep timeout/cancel C-contract regression verified; observed rto_ms=$FAILOVER_RTO_DETECTED_TO_CLIENT_MS rpo_rows_lost=$RPO_ROWS_LOST sla=$SLA_OVERALL_STATUS enforce_sla=$ENFORCE_SLA; NOT multi-host/STONITH/production consensus/HA/SLA evidence" 0
 FINAL_STATUS="PASS"
 FINAL_EXIT=0
 exit 0

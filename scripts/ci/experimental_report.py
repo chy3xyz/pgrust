@@ -1341,8 +1341,6 @@ def render_ha_multicontainer(report, path):
             ("production_supported", False),
             ("automatic_failover", True),
             ("automatic_fencing", True),
-            ("fencing_kind", "container_stop"),
-            ("fencing_scope", "local_docker_daemon"),
             ("multi_host", False),
             ("consensus_simulation", True),
             ("stonith_proof", False),
@@ -1354,6 +1352,32 @@ def render_ha_multicontainer(report, path):
             ok = isinstance(actual, str) and actual == expected
         check(ok, "HA multi-container %s must be %r, got %r"
               % (field, expected, actual))
+    # W206 external fencing provider hook is an optional schema extension;
+    # legacy reports without fencing_provider are container_stop.
+    fence_provider = report.get("fencing_provider", "container_stop")
+    check(fence_provider in ("container_stop", "external_command"),
+          "HA multi-container fencing_provider must be container_stop or external_command, got %r"
+          % fence_provider)
+    expected_fence_kind = fence_provider
+    expected_fence_scope = ("operator_supplied_external_command"
+                            if fence_provider == "external_command"
+                            else "local_docker_daemon")
+    check(report.get("fencing_kind") == expected_fence_kind,
+          "HA multi-container fencing_kind must be %r for provider %r, got %r"
+          % (expected_fence_kind, fence_provider, report.get("fencing_kind")))
+    check(report.get("fencing_scope") == expected_fence_scope,
+          "HA multi-container fencing_scope must be %r for provider %r, got %r"
+          % (expected_fence_scope, fence_provider, report.get("fencing_scope")))
+    if "fencing_command_configured" in report:
+        cmd_cfg = report.get("fencing_command_configured")
+        check(isinstance(cmd_cfg, bool),
+              "HA multi-container fencing_command_configured must be bool, got %r"
+              % cmd_cfg)
+        check(cmd_cfg is (fence_provider == "external_command"),
+              "HA multi-container fencing_command_configured=%r inconsistent with provider %r"
+              % (cmd_cfg, fence_provider))
+    elif fence_provider == "external_command":
+        fail("HA multi-container external_command report must record fencing_command_configured")
     topology = str(report.get("topology", "")).lower()
     for needle in ("single-docker-host", "isolated", "bridge", "no published host ports",
                    "not multi-host", "not production", "not stonith", "consensus"):
@@ -1384,6 +1408,19 @@ def render_ha_multicontainer(report, path):
           "HA multi-container config.renew_ms must be <= lease_ms")
     check(cfg.get("bounded") is True,
           "HA multi-container config must record bounded=true")
+    for key, lo, hi in (("probe_interval_ms", 50, 10000),
+                        ("failure_threshold", 1, 10),
+                        ("promote_timeout_ms", 100, 600000),
+                        ("fencing_timeout_seconds", 1, 120)):
+        if key in cfg:
+            val = cfg.get(key)
+            check(isinstance(val, int) and not isinstance(val, bool)
+                  and lo <= val <= hi,
+                  "HA multi-container config.%s must be bounded integer %d..%d, got %r"
+                  % (key, lo, hi, val))
+    if fence_provider == "external_command":
+        check("fencing_timeout_seconds" in cfg,
+              "HA multi-container external_command report must record config.fencing_timeout_seconds")
     rto_scope = str(cfg.get("rto_scope", "")).lower()
     check("single-docker-host" in rto_scope and "not production" in rto_scope,
           "HA multi-container config.rto_scope lost single-docker-host/not-production marker: %r"
@@ -1629,10 +1666,15 @@ def render_ha_multicontainer(report, path):
           "HA multi-container positive SUSPECT reason must cite sql probe + lease: %r"
           % pos_suspect.get("reason"))
     pos_fence = [t for t in pos if t.get("from") == "SUSPECT" and t.get("to") == "FENCING"][0]
-    check("quorum_majority=true" in str(pos_fence.get("reason", ""))
-          and "container_stop" in str(pos_fence.get("reason", "")),
-          "HA multi-container positive FENCING transition must cite quorum_majority + container_stop: %r"
-          % pos_fence.get("reason"))
+    pos_fence_reason = str(pos_fence.get("reason", ""))
+    check("quorum_majority=true" in pos_fence_reason
+          and fence_provider in pos_fence_reason,
+          "HA multi-container positive FENCING transition must cite quorum_majority + %s: %r"
+          % (fence_provider, pos_fence.get("reason")))
+    if fence_provider == "external_command":
+        check("command redacted" in pos_fence_reason.lower(),
+              "HA multi-container external FENCING transition must note redacted command: %r"
+              % pos_fence.get("reason"))
     pos_promote = [t for t in pos if t.get("from") == "FENCING" and t.get("to") == "PROMOTING"][0]
     check("fence_confirmed=true" in str(pos_promote.get("reason", "")),
           "HA multi-container positive promotion transition must require fence_confirmed=true: %r"
@@ -1686,6 +1728,17 @@ def render_ha_multicontainer(report, path):
           "HA multi-container positive detection must record lease_expired=true replication_sync=false")
     check(fdp.get("failure_timeout_ms") == cfg.get("failure_timeout_ms"),
           "HA multi-container failure_detection failure_timeout_ms must match config")
+    for key in ("failure_threshold", "probe_interval_ms"):
+        if key in fdp:
+            check(fdp.get(key) == cfg.get(key),
+                  "HA multi-container failure_detection.positive.%s must match config" % key)
+    if "consecutive_failed_probes" in fdp:
+        val = fdp.get("consecutive_failed_probes")
+        check(isinstance(val, int) and not isinstance(val, bool) and val >= 1,
+              "HA multi-container consecutive_failed_probes must be >=1 int: %r" % val)
+        if "failure_threshold" in cfg:
+            check(val >= cfg.get("failure_threshold"),
+                  "HA multi-container consecutive_failed_probes must reach failure_threshold")
     check("sql" in str(fdp.get("signal", "")).lower()
           and "lease" in str(fdp.get("signal", "")).lower(),
           "HA multi-container positive failure signal must cite SQL probe + lease: %r"
@@ -1711,28 +1764,78 @@ def render_ha_multicontainer(report, path):
           "HA multi-container negative fence detection must follow injection")
     fence = report.get("fence", {})
     check(isinstance(fence, dict), "HA multi-container fence block must be an object")
-    check(fence.get("kind") == "container_stop",
-          "HA multi-container fence.kind must be container_stop, got %r" % fence.get("kind"))
-    check(fence.get("scope") == "local_docker_daemon",
-          "HA multi-container fence.scope must be local_docker_daemon, got %r" % fence.get("scope"))
-    check(fence.get("policy") == "automatic-container-stop",
-          "HA multi-container fence.policy must be automatic-container-stop")
-    action = str(fence.get("action", ""))
-    check("docker stop" in action and "container" in action,
-          "HA multi-container fence action must be docker stop container: %r" % action)
+    fence_block_provider = fence.get("provider", "container_stop")
+    check(fence_block_provider == fence_provider,
+          "HA multi-container fence.provider %r must match report fencing_provider %r"
+          % (fence_block_provider, fence_provider))
+    check(fence.get("kind") == fence_provider,
+          "HA multi-container fence.kind must be %r, got %r"
+          % (fence_provider, fence.get("kind")))
+    if fence_provider == "container_stop":
+        check(fence.get("scope") == "local_docker_daemon",
+              "HA multi-container fence.scope must be local_docker_daemon, got %r" % fence.get("scope"))
+        check(fence.get("policy") == "automatic-container-stop",
+              "HA multi-container fence.policy must be automatic-container-stop")
+        action = str(fence.get("action", ""))
+        check("docker stop" in action and "container" in action,
+              "HA multi-container fence action must be docker stop container: %r" % action)
+        cm = str(fence.get("confirmation_method", "")).lower()
+        check("docker inspect" in cm and "state.running=false" in cm and "write probe" in cm,
+              "HA multi-container fence confirmation_method invalid: %r"
+              % fence.get("confirmation_method"))
+        check(fence.get("container_running_before") is True
+              and fence.get("container_running_after") is False,
+              "HA multi-container fence container running state invalid: %r -> %r"
+              % (fence.get("container_running_before"), fence.get("container_running_after")))
+        check(fence.get("exit_code") == "0",
+              "HA multi-container fence exit_code must be 0, got %r" % fence.get("exit_code"))
+    else:
+        check(fence.get("scope") == "operator_supplied_external_command",
+              "HA multi-container external fence.scope must be operator_supplied_external_command, got %r"
+              % fence.get("scope"))
+        check(fence.get("policy") == "automatic-external-command",
+              "HA multi-container external fence.policy must be automatic-external-command")
+        action = str(fence.get("action", ""))
+        check("external" in action.lower() and "redacted" in action.lower()
+              and "PGRUST_FENCE_NODE" in action and "PGRUST_FENCE_TARGET" in action,
+              "HA multi-container external fence action must document redacted env contract: %r"
+              % action)
+        check(fence.get("command_configured") is True,
+              "HA multi-container external fence must record command_configured=true")
+        check(fence.get("confirmation_method") ==
+              "external fencing command exit 0 within timeout + bounded write probe rejected",
+              "HA multi-container external fence confirmation_method invalid: %r"
+              % fence.get("confirmation_method"))
+        check(fence.get("result") == "confirmed" and fence.get("timed_out") is False,
+              "HA multi-container external fence must record result=confirmed timed_out=false: %r"
+              % fence)
+        check(fence.get("exit_code") == "0",
+              "HA multi-container external fence exit_code must be 0, got %r"
+              % fence.get("exit_code"))
+        to_val = fence.get("timeout_seconds")
+        check(isinstance(to_val, int) and not isinstance(to_val, bool)
+              and 1 <= to_val <= 120 and to_val == cfg.get("fencing_timeout_seconds"),
+              "HA multi-container external fence timeout_seconds invalid/mismatch: %r"
+              % to_val)
+        check(isinstance(fence.get("container_running_before"), bool)
+              and isinstance(fence.get("container_running_after"), bool),
+              "HA multi-container external fence container running state must be bool: %r -> %r"
+              % (fence.get("container_running_before"), fence.get("container_running_after")))
     check(fence.get("attempted") is True and fence.get("performed") is True
           and fence.get("confirmed") is True,
           "HA multi-container fence must record attempted+performed+confirmed")
-    cm = str(fence.get("confirmation_method", "")).lower()
-    check("docker inspect" in cm and "state.running=false" in cm and "write probe" in cm,
-          "HA multi-container fence confirmation_method invalid: %r"
-          % fence.get("confirmation_method"))
-    check(fence.get("container_running_before") is True
-          and fence.get("container_running_after") is False,
-          "HA multi-container fence container running state invalid: %r -> %r"
-          % (fence.get("container_running_before"), fence.get("container_running_after")))
-    check(fence.get("exit_code") == "0",
-          "HA multi-container fence exit_code must be 0, got %r" % fence.get("exit_code"))
+    if fence_provider == "external_command":
+        check(fence.get("evidence_captured") is True,
+              "HA multi-container external fence must record evidence_captured=true")
+        excerpt = fence.get("output_excerpt")
+        check(isinstance(excerpt, str) and len(excerpt.encode("utf-8")) <= 1280,
+              "HA multi-container external fence output_excerpt must be bounded string: %r"
+              % excerpt)
+        durations = fence.get("durations_ms")
+        check(isinstance(durations, int) and not isinstance(durations, bool) and durations >= 0,
+              "HA multi-container external fence durations_ms invalid: %r" % durations)
+        check(fence.get("timed_out") is False,
+              "HA multi-container external fence positive result must not time out")
     check(fence.get("before_promotion") is True
           and fence.get("fence_confirmed_before_promotion") is True,
           "HA multi-container fence must be confirmed before promotion")
@@ -1747,10 +1850,10 @@ def render_ha_multicontainer(report, path):
     check(promo.get("allowed") is True and promo.get("performed") is True,
           "HA multi-container promotion must record allowed+performed")
     allowed_reason = str(promo.get("allowed_reason", "")).lower()
-    check("majority" in allowed_reason and "container_stop" in allowed_reason
+    check("majority" in allowed_reason and fence_provider in allowed_reason
           and "confirmed" in allowed_reason and "before promote" in allowed_reason,
-          "HA multi-container promotion.allowed_reason must cite majority+container_stop fence before promote: %r"
-          % promo.get("allowed_reason"))
+          "HA multi-container promotion.allowed_reason must cite majority+%s fence before promote: %r"
+          % (fence_provider, promo.get("allowed_reason")))
     check(promo.get("pg_promote_result") == "t",
           "HA multi-container pg_promote_result must be t, got %r"
           % promo.get("pg_promote_result"))
@@ -1985,16 +2088,31 @@ def render_ha_multicontainer(report, path):
     check(nf.get("injected") is True and bool(nf.get("scenario")),
           "HA multi-container negative_fence_failure must record injected scenario")
     nf_signal = str(nf.get("failure_signal", "")).lower()
-    check("sql" in nf_signal and "fence" in nf_signal and "container_stop" in nf_signal,
+    check("sql" in nf_signal and "fence" in nf_signal and fence_provider in nf_signal,
           "HA multi-container negative_fence_failure signal invalid: %r"
           % nf.get("failure_signal"))
     check(nf.get("quorum_granted") is True and nf.get("quorum_epoch") == 4
           and (nf.get("quorum_grants") or 0) >= 2,
           "HA multi-container negative_fence_failure must record majority epoch 4 quorum")
     check(nf.get("fence_attempted") is True and nf.get("fence_confirmed") is False
-          and "container_stop" in str(nf.get("fence_action", "")).lower()
+          and fence_provider in str(nf.get("fence_action", "")).lower()
           and bool(nf.get("fence_error")),
-          "HA multi-container negative_fence_failure must record unconfirmed container_stop attempt")
+          "HA multi-container negative_fence_failure must record unconfirmed %s attempt"
+          % fence_provider)
+    if fence_provider == "external_command":
+        check(nf.get("fence_provider") == "external_command"
+              and nf.get("fence_exit_code") != "0"
+              and isinstance(nf.get("fence_timed_out"), bool)
+              and nf.get("fence_result") in (
+                  "unconfirmed_timeout",
+                  "unconfirmed_exit_rc_%s" % nf.get("fence_exit_code"))
+              and nf.get("fence_evidence_captured") is True
+              and isinstance(nf.get("fence_output_excerpt"), str)
+              and len(nf.get("fence_output_excerpt", "").encode("utf-8")) <= 1280,
+              "HA multi-container external negative_fence_failure must record unconfirmed exit/timeout evidence: %r"
+              % {k: nf.get(k) for k in (
+                  "fence_provider", "fence_exit_code", "fence_timed_out",
+                  "fence_result", "fence_evidence_captured", "fence_output_excerpt")})
     check(nf.get("old_primary_running_after_fence") is True
           and nf.get("old_primary_alive") is True,
           "HA multi-container negative_fence_failure must record old primary alive/unstopped")
@@ -2080,6 +2198,102 @@ def render_ha_multicontainer(report, path):
           and rto.get("acked_rows_preserved") is True
           and rto.get("local_only_rows_excluded_on_promoted") is True,
           "HA multi-container must record acked RPO=0/lost=0 + local-only excluded: %r" % rto)
+    # W206 optional RTO/RPO definitions + SLA block (legacy reports may omit).
+    if "rto_ms" in rto:
+        for key in ("fence_started_at_ms", "promotion_started_at_ms",
+                    "client_success_at_ms", "rto_ms"):
+            val = rto.get(key)
+            check(isinstance(val, int) and not isinstance(val, bool) and val > 0,
+                  "HA multi-container rto_rpo.%s must be a positive integer, got %r"
+                  % (key, val))
+        check(rto.get("rto_definition") and "failure_detected" in str(rto.get("rto_definition"))
+              and "client" in str(rto.get("rto_definition")).lower(),
+              "HA multi-container rto_ms must document failure_detected->client definition")
+        check(rto.get("failure_injected_at_ms") <= rto.get("failure_detected_at_ms")
+              <= rto.get("fence_started_at_ms") <= rto.get("fence_completed_at_ms")
+              <= rto.get("promotion_started_at_ms") <= rto.get("promotion_completed_at_ms")
+              <= rto.get("client_success_at_ms"),
+              "HA multi-container rto_rpo timestamps out of order: %r" % rto)
+        check(rto.get("rto_ms") ==
+              rto.get("client_success_at_ms") - rto.get("failure_detected_at_ms"),
+              "HA multi-container rto_ms must equal client_success_at_ms - failure_detected_at_ms")
+        rpo = rto.get("rpo")
+        check(isinstance(rpo, dict),
+              "HA multi-container rto_rpo.rpo must be an object when rto_ms is present")
+        for key in ("acked_rows_committed", "local_only_rows_excluded",
+                    "unacked_rows_committed", "rpo_rows_lost"):
+            val = rpo.get(key)
+            check(isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+                  "HA multi-container rto_rpo.rpo.%s must be non-negative int, got %r"
+                  % (key, val))
+        check(rpo.get("acked_rows_lost") == 0 and rpo.get("rpo_rows_lost") == 0
+              and rpo.get("unacked_rows_committed") == 0
+              and rpo.get("acked_rows_preserved") is True
+              and rpo.get("local_only_rows_excluded_on_promoted") is True
+              and rpo.get("acked_rows_committed") == rto.get("acked_rows_committed")
+              and rpo.get("local_only_rows_excluded") == rto.get("local_only_rows_committed")
+              and rpo.get("rpo_rows_lost") == rto.get("rpo_rows_lost"),
+              "HA multi-container rto_rpo.rpo inconsistent: %r vs %r" % (rpo, rto))
+        check(rto.get("ack_rpo_rows_lost") is None
+              or rto.get("acked_rpo_rows_lost") == 0,
+              "HA multi-container RPO lost must remain 0")
+    if "sla" in report:
+        sla = report.get("sla")
+        check(isinstance(sla, dict), "HA multi-container sla block must be an object")
+        sla_scope = str(sla.get("scope", "")).lower()
+        check("not production" in sla_scope and "report-only" in sla_scope,
+              "HA multi-container sla.scope must be lab/report-only/not-production: %r"
+              % sla.get("scope"))
+        rto_lim = sla.get("rto_ms_limit")
+        rpo_lim = sla.get("rpo_rows_limit")
+        if rto_lim is not None:
+            check(isinstance(rto_lim, int) and not isinstance(rto_lim, bool)
+                  and 1 <= rto_lim <= 600000,
+                  "HA multi-container sla.rto_ms_limit invalid: %r" % rto_lim)
+        if rpo_lim is not None:
+            check(isinstance(rpo_lim, int) and not isinstance(rpo_lim, bool)
+                  and 0 <= rpo_lim <= 1000000,
+                  "HA multi-container sla.rpo_rows_limit invalid: %r" % rpo_lim)
+        check(sla.get("rto_ms_limit") is not None or sla.get("rpo_rows_limit") is not None
+              or (sla.get("rto_check") == "NOT_CONFIGURED"
+                  and sla.get("rpo_check") == "NOT_CONFIGURED"),
+              "HA multi-container sla must configure a threshold or record NOT_CONFIGURED checks")
+        if "rto_ms" in rto:
+            check(sla.get("observed_rto_ms") == rto.get("rto_ms"),
+                  "HA multi-container sla.observed_rto_ms must match rto_rpo.rto_ms")
+            check(sla.get("observed_rpo_rows") == rto.get("rpo_rows_lost"),
+                  "HA multi-container sla.observed_rpo_rows must match rto_rpo.rpo_rows_lost")
+        if rto_lim is None:
+            check(sla.get("rto_check") == "NOT_CONFIGURED",
+                  "HA multi-container sla.rto_check must be NOT_CONFIGURED without limit")
+        else:
+            expected_rto = ("PASS" if sla.get("observed_rto_ms") <= rto_lim else "FAIL")
+            check(sla.get("rto_check") == expected_rto,
+                  "HA multi-container sla.rto_check %r != %r"
+                  % (sla.get("rto_check"), expected_rto))
+        if rpo_lim is None:
+            check(sla.get("rpo_check") == "NOT_CONFIGURED",
+                  "HA multi-container sla.rpo_check must be NOT_CONFIGURED without limit")
+        else:
+            expected_rpo = ("PASS" if sla.get("observed_rpo_rows") <= rpo_lim else "FAIL")
+            check(sla.get("rpo_check") == expected_rpo,
+                  "HA multi-container sla.rpo_check %r != %r"
+                  % (sla.get("rpo_check"), expected_rpo))
+        configured = rto_lim is not None or rpo_lim is not None
+        expected_overall = ("NOT_CONFIGURED" if not configured else
+                            ("FAIL" if "FAIL" in (sla.get("rto_check"), sla.get("rpo_check"))
+                             else "PASS"))
+        check(sla.get("overall") == expected_overall,
+              "HA multi-container sla.overall %r != %r"
+              % (sla.get("overall"), expected_overall))
+        enforce_val = sla.get("enforce")
+        report_only_val = sla.get("report_only")
+        check(isinstance(enforce_val, bool) and isinstance(report_only_val, bool)
+              and report_only_val is (not enforce_val),
+              "HA multi-container sla.enforce/report_only invalid: %r/%r"
+              % (enforce_val, report_only_val))
+        check(not (enforce_val and sla.get("overall") == "FAIL"),
+              "HA multi-container enforced failing SLA must not produce PASS report")
     cleanup = report.get("cleanup", {})
     check(isinstance(cleanup, dict), "HA multi-container cleanup block must be an object")
     check(cleanup.get("performed") is True and cleanup.get("kept") is False,
@@ -2110,8 +2324,9 @@ def render_ha_multicontainer(report, path):
         check(step_status.get(name) == "PASS",
               "HA multi-container step %s must be PASS, got %r"
               % (name, step_status.get(name)))
-    summary_header("Experimental single-Docker-host multi-container HA/quorum/container-stop fencing drill", path)
-    print("- Result: **PASS** (exit_code=0); `experimental_ha_multicontainer=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=container_stop`, `fencing_scope=local_docker_daemon`, `multi_host=false`, `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; separate containers on an isolated bridge of a **single Docker host**, **not** multi-host/physical network separation, production consensus, STONITH/hardware fencing or HA/SLA evidence.")
+    summary_header("Experimental single-Docker-host multi-container HA/quorum/fencing drill", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_ha_multicontainer=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=%s` (`fencing_provider=%s`, `fencing_command_configured=%s`), `fencing_scope=%s`, `multi_host=false`, `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; separate containers on an isolated bridge of a **single Docker host**, **not** multi-host/physical network separation, production consensus, STONITH/hardware fencing or HA/SLA evidence."
+          % (fence_provider, fence_provider, report.get("fencing_command_configured", False), expected_fence_scope))
     print("- Topology: network=%s subnet=%s containers=%s volumes=5 published_host_ports=none; official tools `%s`; pgrust `%s` / `%s`."
           % (docker.get("network"), docker.get("subnet"),
              ", ".join("%s=%s" % (k, containers.get(k)) for k in
@@ -2127,10 +2342,12 @@ def render_ha_multicontainer(report, path):
              mpro.get("grants"), mpro.get("refusal_code"),
              stale.get("grants"), stale.get("refusal_code"),
              ffq.get("grants")))
-    print("- Positive failover/fence: detected probe=`%s`; container_stop `%s` confirmed=%s (running %s->%s exit=%s, post-fence probe=`%s`, post-promotion probe=`%s`); fence_before_promote=%s; pg_promote=%s timeline %s->%s; acked_rows=%s checksum=`%s` preserved=%s; local_only_rows=%s absent_on_promoted=%s; unacked row 903 SyncRep no_silent_ack=%s committed=%s; copied_sync_names=%s cleared=%s; post_promote_rows=%s; client retry attempts=%s failed=%s elapsed_ms=%s succeeded=%s; failover_rto_ms=%s (single-Docker-host lab observation, not SLA)."
-          % (fdp.get("primary_sql_probe"), fence.get("action"), fence.get("confirmed"),
+    print("- Positive failover/fence: detected probe=`%s`; provider=%s action=`%s` confirmed=%s (running %s->%s exit=%s, timeout_s=%s, result=%s, evidence_captured=%s, post-fence probe=`%s`, post-promotion probe=`%s`); fence_before_promote=%s; pg_promote=%s timeline %s->%s; acked_rows=%s checksum=`%s` preserved=%s; local_only_rows=%s absent_on_promoted=%s; unacked row 903 SyncRep no_silent_ack=%s committed=%s; copied_sync_names=%s cleared=%s; post_promote_rows=%s; client retry attempts=%s failed=%s elapsed_ms=%s succeeded=%s; failover_rto_ms=%s rto_ms=%s (single-Docker-host lab observation, not SLA)."
+          % (fdp.get("primary_sql_probe"), fence_provider, fence.get("action"), fence.get("confirmed"),
              fence.get("container_running_before"), fence.get("container_running_after"),
-             fence.get("exit_code"), fence.get("post_fence_write_probe"),
+             fence.get("exit_code"), fence.get("timeout_seconds"),
+             fence.get("result"), fence.get("evidence_captured"),
+             fence.get("post_fence_write_probe"),
              fence.get("post_promotion_write_probe"), fence.get("before_promotion"),
              promo.get("pg_promote_result"), report.get("old_timeline"),
              report.get("new_timeline"), report.get("acked_rows"),
@@ -2139,7 +2356,8 @@ def render_ha_multicontainer(report, path):
              unacked.get("no_silent_ack"), unacked.get("committed"),
              promo.get("copied_sync_names"), promo.get("copied_sync_names_cleared"),
              promo.get("post_promote_rows"), cr.get("attempts"), cr.get("failed_attempts"),
-             cr.get("elapsed_ms"), cr.get("succeeded"), rto.get("failover_rto_ms")))
+             cr.get("elapsed_ms"), cr.get("succeeded"), rto.get("failover_rto_ms"),
+             rto.get("rto_ms", "n/a")))
     print("- Negatives: minority `%s` (fence_attempted=%s promote_attempted=%s timeline_unchanged=%s), stale epoch `%s` (grants=%s), fence failure `%s` (quorum_grants=%s fence_confirmed=%s old_primary_alive=%s no_dual_writable=%s restored=%s replication_resumed=%s)."
           % (nm.get("refusal_code"), nm.get("fence_attempted"),
              nm.get("promotion_attempted"), nm.get("timeline_unchanged"),
@@ -2153,6 +2371,12 @@ def render_ha_multicontainer(report, path):
              rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
              rejoin.get("new_sync_rows"), rejoin.get("final_checksum"),
              cleanup.get("performed")))
+    if "sla" in report:
+        sla = report["sla"]
+        print("- SLA (optional operator lab thresholds, report-only unless enforced): rto_ms_limit=%s observed_rto_ms=%s (%s); rpo_rows_limit=%s observed_rpo_rows=%s (%s); overall=%s enforce=%s report_only=%s; not production SLA."
+              % (sla.get("rto_ms_limit"), sla.get("observed_rto_ms"), sla.get("rto_check"),
+                 sla.get("rpo_rows_limit"), sla.get("observed_rpo_rows"), sla.get("rpo_check"),
+                 sla.get("overall"), sla.get("enforce"), sla.get("report_only")))
     print("- SyncRep timeout/cancel (W186 C contract, single-host lab): normal commit statement_timeout=500ms ignored/blocked (observed_ms=%s wait_event=%s) then %s rc=%s; COMMIT PREPARED 500ms warning+local commit elapsed_ms=%s; big COMMIT PREPARED %sx%s savepoints statement_timeout=1ms rc_all_zero=%s warning=%s local=%s duration=%s..%s ms; cancel rc=%s warning=%s local=%s; terminate rc=%s warning=%s connection_lost=%s local=%s backend_gone=%s; client_disconnect backend_still_waiting=%s; pre-resume rows primary=%s standby=%s; restored=%s replication_resumed=%s post_resume_sync_ok=%s; rows_checksum=`%s` full checksum=`%s` matched=%s; waiters_final=%s prepared_final=%s; no_silent_sync_ack=%s."
           % (nsc.get("observed_ms"), nsc.get("wait_event"), nsc.get("release"),
              nsc.get("release_rc"), cp500.get("elapsed_ms"), iters, cp.get("big_savepoints"),
