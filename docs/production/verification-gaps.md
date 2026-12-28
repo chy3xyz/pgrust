@@ -662,7 +662,8 @@ verify. It is not a verification pass.
   (950 files/2875 blocks) and heap+index+`pgrcolumnar` + by-reference archive
   (982 files/2903 blocks/34 columnar files/0 bad) clusters, with corrupt
   part/manifest/v0.3 copies each exiting 1. Remaining: no pgrust/native WAL
-  cross-verification/replay drill; hosted release workflow/preflight with
+  replay drill (dump-level cross-verification added by W201 below); hosted
+  release workflow/preflight with
   packaged binaries still unexecuted (W137 added `.github/workflows/release-dry-run.yml`
   branch dry-run path and shared `scripts/release/smoke_release_tarball.sh`,
   locally validated only; first hosted dry-run and tag-triggered runs remain
@@ -3122,3 +3123,36 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   x86_64/hosted CI and scheduled pgrust-mode timer firing; pgrust self-PITR
   remains gated experimental (`production_supported=false`), not production
   PITR evidence.
+
+## W201 update (2026-12-28): pg_waldump live cross-verification
+
+New `scripts/ops/pgwaldump_crossverify_drill.sh` + comparator
+`scripts/ops/pgwaldump_crossverify.py` + offline
+`scripts/ops/test_pgwaldump_crossverify.sh` (**22 PASS**, wired into
+`verify-all.sh --lane script-dry-runs`). Live on disposable `postgres:18
+--network none` with W168 pgrust arm64 artifact and current-tree candidate
+`pg_waldump` (sha256 `72d9b064...b1fd53`):
+- native official PG18.7 workload (heap/index hash/brin/gin/gist/spgist,
+  vacuum/full, DDL, savepoints, 2PC, logical messages, tablespace, reindex):
+  **15/15 probes byte-identical** (stdout/stderr/rc) across official PG18.7,
+  candidate and bundled W168 `pg_waldump`; **28,333 records**; 0 diffs.
+- pgrust pgrcolumnar workload (`pgrc_flush`/`pgrc_compact`/WALGEN/archive
+  parts): **15/15 probes PASS**, **26,926 records**; candidate vs bundled
+  byte-exact; official structural match with only declared pgrust extension
+  diffs normalized: **21** total (pgrc rmid 150 18 = DIR_CREATE 1,
+  ROWID_RESERVE 2, ROWID_EXTENTS 2, PUBLISH 3, FILE_REF 4, ROW_UPDATE 6;
+  Storage TABLE_DIR_GEN 3), stats labels normalized, official unknowns 21
+  matched / 0 unexpected.
+- clean zero-tail on fresh native and pgrust initdb clusters: unbounded
+  official rc=1 (`invalid record length ... got 0` at `0/1773AA8` native,
+  `0/1766A98` pgrust) while candidate/bundled rc=0 with empty stderr and
+  byte-identical stdout (4,412,387 / 4,479,152 bytes); bounded `--limit=1`
+  all three tools identical (345 bytes, 1 record, rc=0).
+- pgrust-only `-D/--pgdata/--path/--stats-only` options compared against
+  `-p/--stats` (equiv PASS).
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w201-pgwaldump-crossverify/final/`
+(`report.json`, `run.env`, `native/`, `pgrust/`). Limits: not WAL replay or
+data-recovery verification; official does not semantically decode pgrc/
+Storage extension payloads (headers/LSN/length/tx/prev/stats compared);
+not every RMGR/option; other PG minor versions, large scale, x86_64,
+hosted CI remain open.

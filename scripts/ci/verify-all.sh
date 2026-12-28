@@ -586,6 +586,18 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/ops/test_powerloss_nbd_drill.sh offline tests OK"
 
+    if ! out="$(bash scripts/ops/test_pgwaldump_crossverify.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_pgwaldump_crossverify.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^pgwaldump-crossverify offline test: [0-9]+ PASS, 0 FAIL$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_pgwaldump_crossverify.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_pgwaldump_crossverify.sh offline tests OK"
+
     # The LD_PRELOAD shim self-test needs a C compiler and Linux /proc/self/fd
     # for fd-path matching; on macOS it prints an explicit SKIP line. Accept
     # only the documented PASS or SKIP shapes so failures cannot look green.
