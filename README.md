@@ -610,6 +610,23 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   WAL retention cleanup, or cutover; see
   [upgrade runbook](docs/runbooks/upgrade.md) and
   [upgrade live results](docs/production/upgrade-live-results.md) W233.
+- Replication plan cleanup against pgrust 0.4 target (W240):
+  live-validated `cleanup_replication_plan.sh` against a pgrust 0.4 TLS/SCRAM
+  target with a native PG18.7 TLS/SCRAM publisher in a disposable
+  `postgres:18 --network none` arm64 loopback container (official PG18 `psql`
+  TLS client, `verify-full`, `PGPASSFILE`): pgrust catalogs and `ALTER
+  SUBSCRIPTION DISABLE`/`DROP SUBSCRIPTION` auto-slot-drop compatible (no
+  cleanup script change); apply synced/health + streamed row + idempotent
+  rerun; cleanup check/dry-run; fail-closed no-confirm/active-sub/active-slot/
+  bounded-timeout/wrong-CA/password/`sslmode=disable` negatives; simulated
+  cutover -> cleanup all PASS (target subscription/publisher slots gone, rows
+  retained) -> idempotent rerun; secret sweep; **136 offline tests** (2 new
+  pgrust/PG18 catalog cases). Limits: single-container loopback small fixture,
+  explicit `--confirm-cutover` guard, no auto resync/publication/WAL retention/
+  backend termination, pgrust beta, no multi-host/DNS/production cutover/large
+  scale/x86_64/hosted CI; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w240-pgrust-target-cleanup/`;
+  see [upgrade live results](docs/production/upgrade-live-results.md) W240.
 - Local encrypted backup retention/prune (W236): new
   `scripts/ops/prune_backup_stores.sh` safely prunes local mutable
   `basebackup_crypt.sh` encrypted basebackups and `wal_archive_crypt.sh`
