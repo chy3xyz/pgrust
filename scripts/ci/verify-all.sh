@@ -566,6 +566,17 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_wal_archive_crypt.sh offline tests OK"
+    if ! out="$(bash scripts/ops/test_basebackup_crypt.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_basebackup_crypt.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_basebackup_crypt.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_basebackup_crypt.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_basebackup_crypt.sh offline tests OK"
 
     if ! out="$(bash scripts/ops/test_backup_cadence.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
