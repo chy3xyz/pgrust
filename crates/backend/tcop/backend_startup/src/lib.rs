@@ -87,7 +87,9 @@ pub fn backend_main(startup_data: &StartupData) -> ! {
     let top = init_small::globals::TopMemoryContext();
     // mcxt.c:375-379: ErrorContext sits under TopMemoryContext (errors are
     // PgResult here, so it only carries the pg_backend_memory_contexts row).
-    let _error_context = top.new_child("ErrorContext");
+    // W239: it is unused at idle; C's 8 KiB default keeper is pure per-session
+    // slack, so start it with the 1 KiB small first block (grows on demand).
+    let _error_context = top.new_child_small("ErrorContext");
     let result = (|| -> PgResult<()> {
         backend_initialize(top.mcx(), &client_sock, bsdata.can_accept_connections)?;
         // Between here and PostgresMain's install_thread_signal_handlers

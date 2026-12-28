@@ -95,9 +95,10 @@ struct State {
 }
 
 fn state_new() -> State {
-    let ctx = mcx::session_root_mut(gravity_driver::mem::root::context_wholesale(
+    // W239: unused at idle after the run resets; start with the 1 KiB small
+    // keeper instead of the 8 KiB default (still grows to MAX_BLOCK_SIZE).
+    let ctx = mcx::session_root_mut(mcx::MemoryContext::new_start_small_wholesale(
         "GravityPointRun",
-        true,
     ));
     State {
         ctx,

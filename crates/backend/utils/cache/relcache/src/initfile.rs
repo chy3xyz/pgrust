@@ -1234,6 +1234,13 @@ fn load_entries_via_l2(bytes: &[u8], shared: bool, gens: &[u64]) -> PgResult<boo
         };
         match core {
             Some(core) => {
+                // W239: publish/adopt the shared core for every entry, but keep only nailed entries in L1 now.
+                // Non-nailed entries stay one L2 lookup away (`miss_via_l2` builds the shell on first use, the
+                // same path idle passivation takes), so an idle backend does not carry ~100 prewarmed catalog
+                // shells it never opened. The shared L2 core set is unchanged.
+                if !nailed {
+                    continue;
+                }
                 let rel = Rc::new(shell_from_core(&core, false)?);
                 store::insert(Rc::clone(&rel), nailed, false)?;
                 rel.rd_isvalid.set(true);
