@@ -49,8 +49,8 @@ pub static EXTRA_BUILTINS: [&[types_fmgr::FmgrBuiltin]; 13] = [
     // by CREATE FUNCTION ... LANGUAGE internal).
     pgrc_am::planner_facts::PLANNER_FACTS_BUILTINS,
     bufmgr::BUFPOOL_BUILTINS,
-    // pgrust-native (reserved-range oids 9070..=9081): the memory broker's, the memory ledger's, the ladder's and the memory
-    // settings' views (created on demand by scripts/memory-broker-views.sql).
+    // pgrust-native (reserved-range oids 9070..=9082): the memory broker's, the memory ledger's, the ladder's, the memory
+    // settings' and the pool accounting views (created on demand by scripts/memory-broker-views.sql).
     gravity_exec::MEMBROKER_BUILTINS,
     pgrc_front::builtins::FRONT_BUILTINS,
     pgrc_am::inval::CACHE_BUILTINS,

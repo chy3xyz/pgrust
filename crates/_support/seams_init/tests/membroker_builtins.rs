@@ -1,5 +1,5 @@
 //! Memory step 6a: the memory broker's view functions resolve on their reserved oids and names once the
-//! builtin tables are installed: no earlier extra table holds 9070..=9076 (the first table with an oid wins its lookup).
+//! builtin tables are installed: no earlier extra table holds 9070..=9082 (the first table with an oid wins its lookup).
 
 #[test]
 fn the_memory_broker_view_functions_own_their_reserved_oids() {

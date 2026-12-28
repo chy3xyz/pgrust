@@ -6,6 +6,7 @@
 //! and nothing else runs; the view says off.
 
 pub mod curves;
+pub mod pool;
 mod raw;
 pub mod settings;
 pub mod signals;

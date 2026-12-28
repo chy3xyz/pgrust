@@ -382,6 +382,19 @@ fn memctx_dump() -> PgResult<()> {
         ))?;
     }
 
+    // W223: process-wide Hearth page-pool accounting (allocator choice, claimed/warm/resident bytes,
+    // in-use by tag and the idle-tail switch/counters). Bounded: four fixed lines; pool off reports zeros/off.
+    let pool = pagepool::accounting();
+    let mut pool_lines = String::new();
+    match pagepool::write_memctx_pool(&mut pool_lines, &pool) {
+        Ok(()) => {
+            for line in pool_lines.lines() {
+                say(format!("memctx: {line}"))?;
+            }
+        }
+        Err(_) => say("memctx: pool accounting unavailable".to_string())?,
+    }
+
     tcop_dest::NullCommand(elog::config::where_to_send_output())
 }
 

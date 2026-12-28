@@ -93,6 +93,8 @@ fn the_memory_switches_read_back_through_their_readers_with_their_source() {
         "allocator",
         "pool_mcx",
         "pool_gravity",
+        "pool_idle_tail",
+        "pool_peak_release",
     ] {
         assert!(names.contains(&n), "no env row {n}: {names:?}");
     }
@@ -128,4 +130,116 @@ fn the_memory_switches_read_back_through_their_readers_with_their_source() {
         matches!(alloc.value, Val::S("hearth" | "mimalloc")),
         "{alloc:?}"
     );
+    let idle_tail = *row(&all(), "env", "pool_idle_tail");
+    assert!(
+        matches!(idle_tail.value, Val::N(0 | 1))
+            && matches!(idle_tail.default, Val::N(0 | 1))
+            && idle_tail.set_by == "PGRUST_POOL_IDLE_TAIL",
+        "{idle_tail:?}"
+    );
+    let peak = *row(&all(), "env", "pool_peak_release");
+    assert!(
+        matches!(peak.value, Val::N(0 | 1)) && peak.default == Val::N(0),
+        "{peak:?}"
+    );
+}
+
+#[test]
+fn pool_accounting_rows_cover_allocator_pool_warm_in_use_and_idle_tail() {
+    if !crate::test_filter_present() {
+        return;
+    }
+    use gravity_hosts::membroker::pool::{rows as pool_rows, Row, Val as PoolVal, POOL_COLS};
+    let mut out = Vec::new();
+    pool_rows(&mut |r| out.push(r));
+    assert_eq!(POOL_COLS, 5);
+    let mut keys: Vec<(&str, &str)> = out.iter().map(|r| (r.kind, r.name)).collect();
+    let total = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), total, "each kind/name row once");
+    let get = |kind: &str, name: &str| -> Option<Row> {
+        out.iter()
+            .find(|r| r.kind == kind && r.name == name)
+            .copied()
+    };
+    for (kind, name) in [
+        ("allocator", "allocator"),
+        ("allocator", "allocator_env"),
+        ("allocator", "allocator_env_unknown"),
+        ("allocator", "hearth_default"),
+        ("allocator", "global_build"),
+        ("pool", "allocates"),
+        ("pool", "on"),
+        ("pool", "claimed"),
+        ("pool", "warm_free"),
+        ("pool", "lazy_committed"),
+        ("pool", "in_use_total"),
+        ("warm", "zero"),
+        ("warm", "dirty"),
+        ("warm", "central"),
+        ("warm", "shelved"),
+        ("warm", "dead"),
+        ("warm", "stranded"),
+        ("warm", "parked"),
+        ("warm", "waste"),
+        ("resident", "bytes"),
+        ("resident", "age_ms"),
+        ("idle_tail", "default"),
+        ("idle_tail", "switch"),
+        ("idle_tail", "active"),
+        ("idle_tail", "cuts"),
+        ("idle_tail", "runs"),
+        ("idle_tail", "bytes"),
+        ("idle_tail", "defers"),
+        ("idle_tail", "splits"),
+        ("idle_tail", "stops"),
+        ("idle_tail", "ns"),
+        ("idle_tail", "max_ns"),
+    ] {
+        assert!(get(kind, name).is_some(), "missing {kind}.{name}");
+    }
+    assert_eq!(
+        out.iter().filter(|r| r.kind == "in_use").count(),
+        pagepool::Tag::COUNT,
+        "one row for every pool tag"
+    );
+    for t in pagepool::Tag::ALL {
+        assert!(
+            get("in_use", t.name()).is_some(),
+            "missing in_use.{}",
+            t.name()
+        );
+    }
+    let num = |r: Row| match r.value {
+        Some(PoolVal::N(n)) => Some(n),
+        Some(PoolVal::S(_)) => None,
+        None => None,
+    };
+    let alloc = get("allocator", "allocator");
+    assert!(
+        matches!(
+            alloc.and_then(|r| r.value),
+            Some(PoolVal::S("hearth" | "mimalloc"))
+        ),
+        "allocator choice is hearth or mimalloc"
+    );
+    let pool_on = get("pool", "on").and_then(num);
+    assert!(matches!(pool_on, Some(0 | 1)), "pool on is 0/1");
+    if pool_on == Some(0) {
+        for name in ["claimed", "warm_free", "lazy_committed", "in_use_total"] {
+            assert_eq!(
+                get("pool", name).and_then(num),
+                Some(0),
+                "pool off: pool.{name} is zero"
+            );
+        }
+        assert_eq!(
+            get("idle_tail", "active").and_then(num),
+            Some(0),
+            "pool off: idle tail inactive"
+        );
+        assert!(get("resident", "bytes").is_some_and(|r| r.value.is_none()));
+        assert!(get("resident", "age_ms").is_some_and(|r| r.value.is_none()));
+    }
 }
