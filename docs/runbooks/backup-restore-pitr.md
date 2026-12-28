@@ -85,6 +85,7 @@ Details and caveats:
 | Script | Required binaries | Where they must come from |
 |---|---|---|
 | `scripts/ops/backup_logical.sh` | `pg_dump`, `psql`; `openssl` when `--encrypt` is enabled | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
+| `scripts/ops/wal_archive_crypt.sh` | `bash`, `openssl` (AES-256-CBC/PBKDF2), `sha256sum` or `shasum`; `python3` optional for fsync (falls back to `sync`); no database connection | OpenSSL from `PATH` or `OPENSSL_BIN`; no PostgreSQL client/server binaries required |
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql`; `openssl` for encrypted `.dump.enc` dumps | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
@@ -103,6 +104,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | Script | Purpose | Dry-run/check | Exit codes |
 |---|---|---|---|
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command, verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv`, `--offsite-verify-immutable`, optional `--offsite-chattr`), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
+| `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file with OpenSSL AES-256-CBC/PBKDF2 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v1`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite validation; push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection or passphrase | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
@@ -954,10 +956,103 @@ Retention rule: a base backup is usable only while every WAL segment from its
 backup start/end through the PITR target is present in the archive. Retain WAL
 from the oldest retained base backup onward, plus an offsite copy. Do not delete
 WAL merely because a newer base backup exists until the older base backup is
-also retired. The logical-backup encryption/offsite directory flow in §3.4 does
-not encrypt or replicate WAL archives or base backups; `pitr_drill.sh` reads a
-local `--wal-archive` read-only, so WAL archive encryption/offsite and retention
-tooling remain external/operator-managed.
+also retired. `pitr_drill.sh` reads a local `--wal-archive` read-only (unencrypted
+plain segments); W210 adds an encrypted/immutable-offsite WAL archive helper
+`wal_archive_crypt.sh` described below. Archive retention, offsite transport
+and scheduling remain operator-managed, and basebackup/globals encryption is
+still not covered by this script.
+
+#### 5.1.1 Encrypted WAL archive + immutable offsite (`wal_archive_crypt.sh`, W210)
+
+`scripts/ops/wal_archive_crypt.sh` is a self-contained `archive_command` /
+`restore_command` helper (no WAL format changes, no database connection for
+push/fetch/verify):
+
+- `push --archive-dir DIR --passphrase-file FILE --source PATH --filename NAME
+  [--manifest-dir DIR] [--offsite-dir DIR [--offsite-immutable
+  [--offsite-chattr]]]` is the `archive_command`. Accepted `%f` names are
+  completed WAL segments `[0-9A-F]{24}`, timeline history
+  `[0-9A-F]{8}.history`, and PostgreSQL backup history/label files
+  `[0-9A-F]{24}.[0-9A-F]{8}.backup` (PostgreSQL 18 invokes `archive_command`
+  for these too; refusing them stalls archiving). `.partial` and non-WAL names
+  fail closed. Plaintext is streamed directly from `--source` through OpenSSL
+  AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations) into a
+  mode-0600 temp in `--archive-dir` (never a plaintext temp); ciphertext is
+  fsynced, SHA-256 verified, atomically linked into `<filename>.enc` without
+  overwrite, and the directory fsynced. `wal-archive-manifest.tsv` (format
+  `pgrust-wal-archive-manifest-v1`; tab-separated `received_at_utc, filename,
+  stored_name, plaintext_sha256, plaintext_bytes, ciphertext_sha256,
+  ciphertext_bytes, encryption, key_id, status`) is created/append-only with
+  fsync. Re-pushing the same filename with identical plaintext SHA-256/bytes is
+  idempotent (exit 0, no re-encryption, no duplicate record); differing
+  existing content, an existing object without a manifest record, symlinks,
+  unsafe/traversal filenames, or a missing/empty/symlink passphrase file fail
+  closed. The passphrase file should be mode 0600 and stored separately; its
+  value is never printed, passed in argv, or written to manifests.
+- With `--offsite-dir DIR` the encrypted object is staged, fsynced, SHA-256
+  verified and published without overwrite into the offsite directory, then
+  recorded in `DIR/wal-archive-manifest.tsv`. With `--offsite-immutable` the
+  object is mode 0444 (no write bits), the directory fsynced, and an append-only
+  `DIR/immutable-manifest.tsv` (format
+  `pgrust-wal-archive-immutable-manifest-v1`; verified_at_utc, filename,
+  stored_name, ciphertext_sha256, ciphertext_bytes, encryption, key_id, mode)
+  is validated/appended; conflicting records/objects fail closed and nothing is
+  pruned (`--offsite-prune` is explicitly a usage error). Optional
+  `--offsite-chattr` attempts `chattr +i` on objects and warns honestly when
+  unsupported (objects remain 0444). `push` returns 0 only after all requested
+  local and offsite objects/manifests are durable.
+- `fetch --archive-dir DIR --passphrase-file FILE --filename NAME --target PATH
+  [--manifest-dir DIR] [--offsite-dir DIR]` is the `restore_command`. It
+  validates the manifest record and encrypted object SHA-256/bytes, decrypts to
+  a mode-0600 temp in the target directory, verifies decrypted plaintext
+  SHA-256/bytes against the manifest, fsyncs, and atomically publishes the exact
+  `--target` path (`%p/%f`). An existing identical target is idempotent after
+  decryption verification; differing/symlink targets are refused. Wrong
+  passphrase, corrupt/missing object, or hash mismatch fails closed without
+  publishing the target. If the local object is absent, `--offsite-dir` is used
+  only after its manifest record and hash/size verify (read-only 0444 objects are
+  accepted); a present-but-corrupt local object is never masked by offsite.
+- `verify` (or `--verify-archive`) is read-only fail-closed validation of the
+  manifest header/records/duplicates, every encrypted object (regular file, no
+  symlink, ciphertext hash/size, encryption/key metadata), and no unexpected
+  files/symlinks; with `--offsite-dir` it validates the offsite manifest/objects
+  and, when immutable (or `--offsite-immutable`), the append-only immutable
+  manifest, cross-entry consistency, and absence of write bits on all offsite
+  objects. Run `verify` while the archiver is quiescent: an in-flight `push`
+  temporarily creates a `.<name>.enc.partial.*` file that verify intentionally
+  rejects as unexpected. `--check`/`--dry-run` validate arguments/tools/files
+  without writing or decrypting.
+
+Example `postgresql.conf` on a native PostgreSQL 18 source (adapt paths; the
+Postgres OS user must own/access the archive/offsite directories and read the
+separate mode-0600 passphrase file):
+
+```conf
+wal_level = replica
+archive_mode = on
+archive_timeout = 60s
+# %p/%f are quoted so paths with unusual characters stay one argv entry.
+archive_command = '/opt/pgrust/scripts/ops/wal_archive_crypt.sh push --archive-dir /srv/pgwal-crypt --offsite-dir /srv/pgwal-offsite --offsite-immutable --passphrase-file /etc/pgrust/wal-archive.pass --source "%p" --filename "%f"'
+```
+
+Recovery target example (`restore_command` may use `%r` too; `%f`/`%p` shown):
+
+```conf
+restore_command = '/opt/pgrust/scripts/ops/wal_archive_crypt.sh fetch --archive-dir /srv/pgwal-crypt --offsite-dir /srv/pgwal-offsite --passphrase-file /etc/pgrust/wal-archive.pass --filename "%f" --target "%p"'
+recovery_target_time = '2026-12-28 12:00:00+00'
+recovery_target_action = 'promote'
+```
+
+Key handling and honest limits: encryption is passphrase-only in this round
+(AES-256-CBC + PBKDF2, salted, no AEAD/MAC; there is no KMS/HSM hook or
+automatic WAL-archive key rotation; `--kms-*` options are rejected with usage
+error). Offsite mode is a local second directory with mode-0444 files and
+append-only local manifests (plus optional `chattr +i`), **not** cloud
+object-lock/WORM or remote transport; replication/transport, retention
+(including keeping all WAL needed by the oldest base backup), monitoring of
+`pg_stat_archiver` failures, and scheduled PITR drills remain operator-managed.
+The passphrase and its backups must be stored separately from the archive;
+losing it makes all archived objects unrecoverable.
 
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
@@ -2013,13 +2108,21 @@ Rules for every branch:
   `immutable-manifest.tsv`, optional `chattr +i`); `rekey_backup_envelope.sh`
   rewraps local wrapped DEKs; and `backup_cadence.sh` verifies the staging copy
   (including readonly 0444 immutable artifacts and kms-envelope metadata) plus
-  RPO/RTO and retention cadence. However the scripts do not upload to remote
-  object storage, enforce cloud object-lock/WORM retention, implement an
-  external KMS/HSM client or key policy, use AEAD, or encrypt/replicate WAL
-  archives/base backups. Add an external versioned/immutable offsite transport
-  and key-rotation/HSM policy before relying on a backup for disaster recovery;
-  `backup_cadence.sh` reports/history are local files unless shipped to
-  central alerting/logging. Scheduled cadence timers remain unchanged.
+  RPO/RTO and retention cadence. W210 adds `wal_archive_crypt.sh`: streamed
+  passphrase AES-256-CBC/PBKDF2 encryption of WAL segments/timeline
+  history/backup-history files with verified manifest, atomic `restore_command`
+  decryption (offsite fallback supported), read-only `verify`, and optional
+  local mode-0444 append-only immutable offsite delivery (format
+  `pgrust-wal-archive-manifest-v1` / `pgrust-wal-archive-immutable-manifest-v1`,
+  optional `chattr +i`). However the scripts do not upload to remote object
+  storage, enforce cloud object-lock/WORM retention, implement an external
+  KMS/HSM client or key policy, use AEAD, or encrypt/replicate base backups or
+  globals. WAL archive encryption has no KMS hook, no automatic key rotation,
+  and no scheduled retention/transport management; add an external
+  versioned/immutable offsite transport and key-rotation/HSM policy before
+  relying on a backup for disaster recovery; `backup_cadence.sh`/`pitr_cadence.sh`
+  reports/history are local files unless shipped to central alerting/logging.
+  Scheduled cadence timers remain unchanged.
 - **PITR/WAL-archive cadence limits (`pitr_cadence.sh`).** Native PostgreSQL 18
   only; pgrust self-PITR remains gated/experimental (`--mode pgrust` rejected;
   see §5.3). It validates the archive directory contents and manifest as found
