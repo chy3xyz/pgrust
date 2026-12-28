@@ -331,6 +331,12 @@ order, EXPLAIN plan shape, and explicit `aggregates`/`sysviews` deltas); owner
 ratifications for plan-shape acceptance, parallel/Gather semantics, and the
 `sysviews` carve remain pending (`docs/production/regression-divergence-policy.md`).
 
+W176 adds local Linux x86_64 isolation validation plus digest-pinned CI wiring
+for the full-feature Linux SQL/isolation lane; hosted Actions remain disabled
+(HTTP 422), and macOS long-schedule reruns remain blocked by host wake guard
+(battery/clamshell preflight). See
+`docs/production/isolation-linux-results.md`.
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),

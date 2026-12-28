@@ -2328,6 +2328,23 @@ host `~/.cargo` not mounted writable):
   FAIL, offline test output) is under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w169-soak-guard/`.
 
+### Item 5 follow-up W176 (2026-12-23)
+
+- **W176 cross-platform isolation closure + CI wiring hardening:** added
+  digest-pinned image defaults and `--platform` to
+  `scripts/ci/linux-full-regress.sh`, pinned `libpq5`/`libpq-dev` to
+  `18.7-1.pgdg13+5` in the isolation container, fixed rustup toolchain install
+  for registry-only isolated `--cargo-home` caches, preserved raw
+  SQL/isolation dirs in `--save-artifacts`, added the 38-check offline
+  `scripts/ci/test_linux_full_regress.sh` (wired into `script-dry-runs`), and
+  pinned `.github/workflows/linux-regress.yml` image env/`--platform`.
+  `nightly.yml`/`verify-all.sh`/`verification-gaps.md` no longer call the live
+  isolation runner absent; hosted Actions remain disabled (`HTTP 422`) so this
+  is local evidence only. Results (local Linux x86_64, bounded macOS arm64
+  host-guard blocker, isolated cache paths) are in
+  `docs/production/isolation-linux-results.md` and evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/`.
+
 ### Item 6 follow-up W168 (2026-12-23)
 
 - **W168 production container image packaging + local SBOM/digest/smoke

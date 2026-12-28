@@ -37,8 +37,9 @@ SAVE_ARTIFACTS_DIR=""
 DRY_RUN=0
 KEEP_BUILD_TARGET=0
 FORCE_BUILD=0
-BUILD_IMAGE="${PGRUST_LINUX_BUILD_IMAGE:-rust:1.96-bookworm}"
-POSTGRES_IMAGE="${PGRUST_LINUX_POSTGRES_IMAGE:-postgres:18}"
+BUILD_IMAGE="${PGRUST_LINUX_BUILD_IMAGE:-rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663}"
+POSTGRES_IMAGE="${PGRUST_LINUX_POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+PLATFORM="${PGRUST_LINUX_PLATFORM:-}"
 BUILD_JOBS="${PGRUST_BUILD_JOBS:-}"
 CARGO_HOME_HOST="${PGRUST_LINUX_CARGO_HOME:-}"
 PHASE_TIMEOUT=3600
@@ -76,9 +77,9 @@ usage() {
 Usage: linux-full-regress.sh [options]
 
 Run the validated Linux full-feature regression lanes in disposable Docker
-containers (rust:1.96-bookworm for builds, postgres:18 for smoke/SQL/isolation).
-No host packages are installed; only containers created by this script are
-removed on exit.
+containers (digest-pinned rust:1.96-bookworm for builds, digest-pinned
+postgres:18 for smoke/SQL/isolation). No host packages are installed; only
+containers created by this script are removed on exit.
 
 Options:
   --modes LIST            Comma-separated phases to run:
@@ -105,9 +106,13 @@ Options:
                           3600). On expiry only this script's container is
                           killed and the phase fails.
   --jobs N                Cargo -j for the build container (default: nproc).
-  --build-image IMAGE     Rust build container image (default:
-                          rust:1.96-bookworm).
-  --postgres-image IMAGE  PostgreSQL/SQL/isolation image (default: postgres:18).
+  --build-image IMAGE     Rust build container image (default digest-pinned
+                          rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663).
+  --postgres-image IMAGE  PostgreSQL/SQL/isolation image (default
+                          digest-pinned postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579).
+  --platform PLATFORM     Docker --platform value passed to every container
+                          run (default: unset = Docker host default; e.g.
+                          linux/amd64 for x86_64 builds on an arm64 host).
   --cargo-home DIR        Host cargo home mounted at /cargo with
                           CARGO_HOME=/cargo (default: $HOME/.cargo if present).
   --pgdg-libpq-pin VER    Exact libpq5/libpq-dev Debian version installed in
@@ -147,7 +152,7 @@ Modes:
               DIR/reports/isolation-summary.md.
 
 Environment:
-  DOCKER, PGRUST_BUILD_JOBS, PGRUST_LINUX_CARGO_HOME,
+  DOCKER, PGRUST_BUILD_JOBS, PGRUST_LINUX_CARGO_HOME, PGRUST_LINUX_PLATFORM,
   PGRUST_LINUX_BUILD_IMAGE, PGRUST_LINUX_POSTGRES_IMAGE, PGRUST_PGDG_LIBPQ_PIN.
 
 Policy/evidence:
@@ -297,6 +302,11 @@ while [ "$#" -gt 0 ]; do
             POSTGRES_IMAGE="$2"
             shift 2
             ;;
+        --platform)
+            need_value "$1" "$#"
+            PLATFORM="$2"
+            shift 2
+            ;;
         --cargo-home)
             need_value "$1" "$#"
             CARGO_HOME_HOST="$2"
@@ -323,6 +333,14 @@ case "$ISOLATION_SCHEDULE" in
     full|overlay|vendor) ;;
     *) usage_error "--isolation-schedule must be full, overlay, or vendor (got '$ISOLATION_SCHEDULE')" ;;
 esac
+
+if [ -n "$PLATFORM" ]; then
+    case "$PLATFORM" in
+        *[!A-Za-z0-9._/-]*)
+            usage_error "--platform must be a Docker platform such as linux/amd64 (got '$PLATFORM')"
+            ;;
+    esac
+fi
 
 if [ -z "$MODES_RAW" ]; then
     usage_error "--modes must not be empty"
@@ -537,7 +555,11 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates
-rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+# rustup's post-install proxy step expects its own CARGO_HOME (/usr/local/cargo
+# in rust:1.96-bookworm); a registry-only cache mounted at /cargo has no
+# rustup proxy, so install the toolchain with the image's CARGO_HOME and only
+# then build with CARGO_HOME=/cargo.
+CARGO_HOME=/usr/local/cargo rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
 export RUSTUP_TOOLCHAIN=1.96.0
 rustc --version
 cargo --version
@@ -686,6 +708,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   postgresql-server-dev-18 build-essential bison flex python3
+# W49 pin: postgresql-server-dev-18 pulls libpq-dev/libpq5 19.x from
+# trixie-pgdg; pin both to the PG18.7 package matching the image's PG18 tools.
+DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --no-install-recommends \
+  "libpq5=${PG_LIBPQ_PIN}" "libpq-dev=${PG_LIBPQ_PIN}"
 if ! id -u pgrust >/dev/null 2>&1; then
   useradd -m -s /bin/bash pgrust
 fi
@@ -753,6 +779,9 @@ run_build_phase() {
         -e "BUILD_TESTMOD=$BUILD_TESTMOD"
         -e "BUILD_JOBS=$BUILD_JOBS"
     )
+    if [ -n "$PLATFORM" ]; then
+        args=(--platform "$PLATFORM" "${args[@]}")
+    fi
     if [ -n "$CARGO_HOME_HOST" ] && [ -d "$CARGO_HOME_HOST" ]; then
         args+=(-v "$CARGO_HOME_HOST:/cargo:rw" -e "CARGO_HOME=/cargo")
     fi
@@ -804,6 +833,9 @@ run_smoke_phase() {
         -e "HOST_UID=$HOST_UID"
         -e "HOST_GID=$HOST_GID"
     )
+    if [ -n "$PLATFORM" ]; then
+        args=(--platform "$PLATFORM" "${args[@]}")
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         print_docker_prefix "${CONTAINER_PREFIX}-smoke" "${args[@]}"
         printf ' %s bash -c %q\n' "$POSTGRES_IMAGE" "<inline script below>"
@@ -1106,6 +1138,9 @@ run_sql_phase() {
         -e "PG_LIBPQ_PIN=$PG_LIBPQ_PIN"
         -e "SQL_BATCH_SPEC=$(sql_batches_spec)"
     )
+    if [ -n "$PLATFORM" ]; then
+        args=(--platform "$PLATFORM" "${args[@]}")
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         print_docker_prefix "${CONTAINER_PREFIX}-sql" "${args[@]}"
         printf ' %s bash -c %q\n' "$POSTGRES_IMAGE" "<inline script below>"
@@ -1233,9 +1268,13 @@ run_isolation_phase() {
         -v "$ARTIFACTS_DIR/isolation:/out:rw"
         -e "HOST_UID=$HOST_UID"
         -e "HOST_GID=$HOST_GID"
+        -e "PG_LIBPQ_PIN=$PG_LIBPQ_PIN"
         -e "ISOLATION_SCHEDULE=$ISOLATION_SCHEDULE"
         -e "ISOLATION_TIMEOUT=$ISOLATION_TIMEOUT"
     )
+    if [ -n "$PLATFORM" ]; then
+        args=(--platform "$PLATFORM" "${args[@]}")
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         if [ "$ISOLATION_SCHEDULE" = "full" ]; then
             printf '  # isolation report: %s/isolation/isolation-full-510.md\n' "$ARTIFACTS_DIR"
@@ -1288,6 +1327,18 @@ save_artifacts() {
         rm -rf "$dest/reports"
         mkdir -p "$dest/reports"
         cp -R "$ARTIFACTS_DIR/reports/." "$dest/reports/"
+        copied=1
+    fi
+    if [ -d "$ARTIFACTS_DIR/sql" ]; then
+        rm -rf "$dest/sql"
+        mkdir -p "$dest/sql"
+        cp -R "$ARTIFACTS_DIR/sql/." "$dest/sql/"
+        copied=1
+    fi
+    if [ -d "$ARTIFACTS_DIR/isolation" ]; then
+        rm -rf "$dest/isolation"
+        mkdir -p "$dest/isolation"
+        cp -R "$ARTIFACTS_DIR/isolation/." "$dest/isolation/"
         copied=1
     fi
     if [ "$copied" -eq 0 ]; then

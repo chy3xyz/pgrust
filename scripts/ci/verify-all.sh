@@ -37,7 +37,7 @@ Lanes:
   fuzzgen             fuzzgen tests + offline sitediff smoke --dry-run
   workspace-hygiene   cargo xtask check workspace-deps + test-registry
   workspace-tests     ci.yml's 8-crate core lib test subset
-  isolation-overlay   data-only asset; exits 78 (EX_GAP), no runner in checkout
+  isolation-overlay   data-only offline lane; exits 78 (EX_GAP); live runner is scripts/regress/run-isolation-overlay.sh wired in linux-regress.yml
   gaps                checks the gap inventory doc and prints tracked gaps
   script-lint         bash -n all *.sh; shellcheck on operational scripts and
                       deploy/**; workflow YAML parse + actionlint; py_compile
@@ -86,7 +86,8 @@ plus the local-only concurrency-models lane):
                                       cargo xtask check test-registry
   workspace-tests    [gate]           cargo test for the 8-crate ci.yml subset, --lib
   isolation-overlay  [GAP, exits 78]  444 specs / 407 expected / schedule.extra are
-                                      present; no executable runner exists here
+                                      present; offline lane is data-only; live runner
+                                      is scripts/regress/run-isolation-overlay.sh
   gaps               [report only]    validates docs/production/verification-gaps.md
                                       and prints known gaps (NOT a verification pass)
   script-lint        [gate]           bash -n on all tracked *.sh; shellcheck on
@@ -703,6 +704,18 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/soak/test_host_wake_guard.sh offline tests OK"
 
+    if ! out="$(bash scripts/ci/test_linux_full_regress.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_linux_full_regress.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_linux_full_regress\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ci/test_linux_full_regress.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ci/test_linux_full_regress.sh offline tests OK"
+
     out="$(bash scripts/bench/reproducible_bench.sh --plan --database bench_test --schema w11_bench)"
     if ! grep -q 'no server contacted and no files written' <<< "$out"; then
         echo "FAIL: reproducible_bench.sh --plan did not report offline plan mode" >&2
@@ -859,9 +872,9 @@ lane_isolation_overlay() {
     [ -f regress/isolation-overlay/schedule.extra ] || gap "regress/isolation-overlay/schedule.extra is missing"
     specs="$(find regress/isolation-overlay/specs -maxdepth 1 -type f -name '*.spec' | wc -l | tr -d '[:space:]')"
     outs="$(find regress/isolation-overlay/expected -maxdepth 1 -type f -name '*.out' | wc -l | tr -d '[:space:]')"
-    echo "GAP: regress/isolation-overlay is data-only in this checkout (${specs} specs, ${outs} expected outputs, schedule.extra present)." >&2
-    echo "GAP: no executable driver exists here; scripts/pg-regress-fast.sh referenced by scripts/pg-reference/README.md is absent." >&2
-    echo "GAP: see docs/production/verification-gaps.md; this asset is NOT verified." >&2
+    echo "GAP: regress/isolation-overlay offline lane is data-only (${specs} specs, ${outs} expected outputs, schedule.extra present)." >&2
+    echo "GAP: live runner scripts/regress/run-isolation-overlay.sh exists and is wired into .github/workflows/linux-regress.yml, but it needs PG18 headers/tools and a built pgrust artifact." >&2
+    echo "GAP: scripts/pg-regress-fast.sh referenced by scripts/pg-reference/README.md is absent; this offline lane is NOT verified." >&2
     exit "$EX_GAP"
 }
 
@@ -891,7 +904,7 @@ lane_gaps() {
     [ "$missing" -eq 0 ] || exit 1
     cat <<'EOF'
 NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
-  - regress/isolation-overlay: data-only (444 specs / 407 expected); no runner -> --lane isolation-overlay exits 78
+  - regress/isolation-overlay: offline lane data-only (444 specs / 407 expected); live runner wired in linux-regress.yml -> --lane isolation-overlay exits 78
   - proofs ledger completeness: repaired (0 duplicates / 0 unexplained extras); gate via --lane proofs-ledger
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)

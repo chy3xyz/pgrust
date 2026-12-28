@@ -458,3 +458,16 @@ PG18.7-vs-18.6 corpus artifact changed any test outcome.
    selection, and schedule `scripts/regress/run-sql-regression.sh` in CI with
    `caffeinate`-equivalent runner sleep prevention (CI runners do not sleep)
    and explicit PG18 `postgresql-server-dev`/`libpq-dev` pins.
+
+> **Update (W176 cross-platform follow-up, 2026-12-23):** the 112-test SQL
+> regression baseline and policy are unchanged (no SQL/expected-output edits).
+> `scripts/ci/linux-full-regress.sh` now defaults to digest-pinned
+> `rust@sha256:a339861...`/`postgres@sha256:5bf055c7...` images, accepts
+> `--platform` for every container run, pins `libpq5`/`libpq-dev` to
+> `18.7-1.pgdg13+5` in the isolation container as well as SQL, and fixes rustup
+> installation when a registry-only `--cargo-home` cache is mounted at
+> `/cargo`. The scheduled `linux-regress.yml` lane is digest/`--platform`
+> pinned, but hosted Actions remain disabled (HTTP 422); W176's local x86_64
+> run covers build+isolation, not a new SQL run. See
+> [`isolation-linux-results.md`](isolation-linux-results.md) and
+> `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/`.
