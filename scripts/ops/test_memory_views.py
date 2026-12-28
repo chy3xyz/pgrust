@@ -179,7 +179,42 @@ def main() -> int:
     assert "9070-9082" in queries_sql
     assert "idle_tail" in pool_rs and "allocator_env_unknown" in pool_rs
     assert "pub mod pool;" in read(ROOT / "crates" / "gravity" / "hosts" / "src" / "membroker" / "mod.rs")
-    checks += 7
+    # W237: stack accounting and allocator-retained definition wired in Rust, memctx, SQL comment and contract.
+    for needle in (
+        '"stack"',
+        '"retained"',
+        '"mapped_bytes"',
+        '"resident_bytes"',
+        '"pool_present_free"',
+        '"resident_source"',
+        '"live_source"',
+        '"resident_minus_live_plus_not_resident"',
+        "pagegive::thread_stacks()",
+        "memruntime::allocator_accounting()",
+    ):
+        assert needle in pool_rs, "pool.rs missing W237 %s" % needle
+    for needle in (
+        '("thread_stacks", stack_resident',
+        '"measured: resident Rss of main + pthread stack mappings',
+        '"pool_present_free"',
+        '"mimalloc_resident"',
+    ):
+        assert needle in view_rs, "view.rs missing W237 %s" % needle
+    for needle in (
+        "format_stack_census",
+        "format_thread_stacks",
+        "pagegive::thread_stacks()",
+        "memruntime::allocator_accounting()",
+        "write_memctx_allocator_retained",
+        "pin_excluded_kb",
+    ):
+        assert needle in simple_query_rs or needle in read(
+            ROOT / "crates" / "backend" / "tcop" / "postgres" / "src" / "stack_mem.rs"
+        ), "memctx/stack_mem missing W237 %s" % needle
+    assert "kind 'stack'" in sql
+    assert "allocator-retained decomposition" in sql
+    assert "resident_source" in sql
+    checks += 21
 
     print(
         "memory-views contract: OK (%d checks; %d functions, %d views, %d settings switches)"

@@ -86,8 +86,13 @@ pub struct StackCensus {
     /// there — stack pages are anonymous-private, resident ≡ dirtied).
     pub dirty_bytes: usize,
     /// High-water: region_high - lowest charged page address, i.e. the
-    /// deepest excursion still visible in memory accounting.
+    /// deepest excursion still visible in memory accounting. On Linux an
+    /// isolated lowest page pinned by `pagegive::pin_thread_stack` is not a
+    /// stack excursion and is excluded (see [`pin_excluded_bytes`]).
     pub high_water: usize,
+    /// Bytes of the pinned lowest stack page excluded from [`high_water`]
+    /// (0 when no isolated pinned page was present).
+    pub pin_excluded_bytes: usize,
 }
 
 /// Usable stack bounds of the calling thread, `(low, high)`, guard pages
@@ -198,9 +203,11 @@ fn stack_census_impl() -> Option<StackCensus> {
     if npages == 0 || npages > 1 << 22 {
         return None;
     }
-    let mut vec = Vec::new();
+    // One mincore tag byte per page: the element type must be u8 (an inferred i32 would read four pages per
+    // iteration and corrupt the census high-water).
+    let mut vec: Vec<u8> = Vec::new();
     vec.try_reserve_exact(npages).ok()?;
-    vec.resize(npages, 0);
+    vec.resize(npages, 0u8);
     // SAFETY: [start, start+npages*page) lies within this thread's mapped
     // stack region; vec is npages bytes as mincore requires.
     let rc = unsafe {
@@ -215,7 +222,8 @@ fn stack_census_impl() -> Option<StackCensus> {
     }
     let mut resident = 0usize;
     let mut dirty = 0usize;
-    let mut lowest_charged = hi;
+    let mut lowest: Option<usize> = None;
+    let mut second: Option<usize> = None;
     for (i, &b) in vec.iter().enumerate() {
         #[cfg(target_os = "macos")]
         let (is_res, is_dirty) = (
@@ -228,22 +236,90 @@ fn stack_census_impl() -> Option<StackCensus> {
             resident += page;
         }
         if is_dirty || is_res {
-            let addr = start + i * page;
-            if addr < lowest_charged {
-                lowest_charged = addr;
+            if lowest.is_none() {
+                lowest = Some(i);
+            } else if second.is_none() {
+                second = Some(i);
             }
         }
         if is_dirty {
             dirty += page;
         }
     }
+    // Linux: pagegive::pin_thread_stack mlock's the lowest stack page so glibc's exit
+    // MADV_DONTNEED stops there (CVE-2026-74674). mincore then reports that one page as
+    // resident even when the stack never dipped near it. Ignore it when it is isolated
+    // from the next charged page; a genuinely deep contiguous stack keeps it counted.
+    #[cfg(target_os = "linux")]
+    let pin_idx = {
+        let pin = lo.next_multiple_of(page);
+        (pin >= start)
+            .then(|| (pin - start) / page)
+            .filter(|&i| i < npages)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pin_idx: Option<usize> = None;
+    let (high_water, pin_excluded_bytes) =
+        high_water_from_pages(hi, start, page, lowest, second, pin_idx);
     Some(StackCensus {
         region_bytes: hi - lo,
         depth_now: hi.saturating_sub(frame_addr(&marker)),
         resident_bytes: resident,
         dirty_bytes: dirty,
-        high_water: hi.saturating_sub(lowest_charged),
+        high_water,
+        pin_excluded_bytes,
     })
+}
+
+/// Compute `(high_water_bytes, pin_excluded_bytes)` from the lowest and next-lowest charged page indexes. An isolated
+/// `pin_idx` page at the bottom is excluded; when the page above it is also charged the stack genuinely reached the
+/// bottom and the pin page stays counted. Pure helper for the census and its tests.
+fn high_water_from_pages(
+    hi: usize,
+    start: usize,
+    page: usize,
+    lowest: Option<usize>,
+    second: Option<usize>,
+    pin_idx: Option<usize>,
+) -> (usize, usize) {
+    match (lowest, pin_idx) {
+        (Some(lo), Some(pin)) if lo == pin && second != Some(pin + 1) => {
+            let hw = second.map_or(0, |i| hi.saturating_sub(start + i * page));
+            (hw, page)
+        }
+        (Some(lo), _) => (hi.saturating_sub(start + lo * page), 0),
+        (None, _) => (0, 0),
+    }
+}
+
+/// Render the `pgrust: memctx` stack line body (no `memctx: ` prefix). `region_kb` is the virtual reservation (pthread
+/// stack region, guard excluded); `depth_now_kb` the current frame depth; `resident_kb`/`dirty_kb` actual resident pages
+/// from mincore; `high_water_kb` the deepest touch excluding an isolated pinned low page, reported as `pin_excluded_kb`.
+pub fn format_stack_census(s: &StackCensus) -> String {
+    format!(
+        "stack region_kb={} depth_now_kb={} resident_kb={} dirty_kb={} high_water_kb={} pin_excluded_kb={}",
+        s.region_bytes / 1024,
+        s.depth_now / 1024,
+        s.resident_bytes / 1024,
+        s.dirty_bytes / 1024,
+        s.high_water / 1024,
+        s.pin_excluded_bytes / 1024
+    )
+}
+
+/// Render the process-wide `pgrust: memctx` stacks line body from `pagegive::thread_stacks()`.
+pub fn format_thread_stacks(t: &pagegive::ThreadStacks) -> String {
+    format!(
+        "stacks regions={} mapped_kb={} resident_kb={} main_mapped_kb={} main_resident_kb={} largest_mapped_kb={} largest_resident_kb={} locked_kb={} source=proc_smaps",
+        t.regions,
+        t.mapped_bytes / 1024,
+        t.resident_bytes / 1024,
+        t.main_mapped_bytes / 1024,
+        t.main_resident_bytes / 1024,
+        t.largest_mapped_bytes / 1024,
+        t.largest_resident_bytes / 1024,
+        t.locked_bytes / 1024
+    )
 }
 
 /// Env/GUC gate: PGRUST_PASSIVATE_STACK (0=off) wins; else the
@@ -381,6 +457,85 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("join");
+    }
+
+    #[test]
+    fn shallow_stack_is_not_distorted_by_the_pinned_low_page_or_tag_width() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _ = pagegive::pin_thread_stack();
+                let mut buf = [0u8; 64 * 1024];
+                buf[0] = 3;
+                buf[63 * 1024] = 9;
+                std::hint::black_box(&buf);
+                let c = stack_census().expect("stack census");
+                assert!(c.region_bytes > 8 * 1024 * 1024 - 64 * 1024);
+                assert!(c.resident_bytes >= 4096 && c.resident_bytes % 4096 == 0);
+                assert!(c.resident_bytes < 2 * 1024 * 1024, "{c:?}");
+                assert!(c.high_water < 2 * 1024 * 1024, "{c:?}");
+                assert!(c.pin_excluded_bytes <= 4096, "{c:?}");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    #[test]
+    fn high_water_excludes_an_isolated_pinned_low_page() {
+        let page = 4096;
+        let (hi, start) = (0x4000_0000usize, 0x1000usize);
+        // pages 0 (pinned) and 40..42 are charged: an isolated pin leaves the stack high-water at page 40.
+        let (hw, pin) = high_water_from_pages(hi, start, page, Some(0), Some(40), Some(0));
+        assert_eq!(pin, page);
+        assert_eq!(hw, hi - (start + 40 * page));
+        // if page 1 is also charged the stack truly reached the bottom: keep page 0 in the high-water.
+        let (hw, pin) = high_water_from_pages(hi, start, page, Some(0), Some(1), Some(0));
+        assert_eq!((hw, pin), (hi - start, 0));
+        // no pinned page or no charged pages.
+        let (hw, pin) = high_water_from_pages(hi, start, page, Some(10), Some(11), Some(0));
+        assert_eq!((hw, pin), (hi - (start + 10 * page), 0));
+        assert_eq!(
+            high_water_from_pages(hi, start, page, None, None, Some(0)),
+            (0, 0)
+        );
+        // a pinned page that is the only charged page is excluded.
+        assert_eq!(
+            high_water_from_pages(hi, start, page, Some(0), None, Some(0)),
+            (0, page)
+        );
+    }
+
+    #[test]
+    fn stack_census_and_thread_stacks_formatting() {
+        let s = StackCensus {
+            region_bytes: 368 * 1024 * 1024,
+            depth_now: 148 * 1024,
+            resident_bytes: 52 * 1024,
+            dirty_bytes: 52 * 1024,
+            high_water: 180 * 1024,
+            pin_excluded_bytes: 4 * 1024,
+        };
+        let line = format_stack_census(&s);
+        assert_eq!(
+            line,
+            "stack region_kb=376832 depth_now_kb=148 resident_kb=52 dirty_kb=52 high_water_kb=180 pin_excluded_kb=4"
+        );
+        let t = pagegive::ThreadStacks {
+            regions: 47,
+            mapped_bytes: 17200 * 1024,
+            resident_bytes: 3600 * 1024,
+            main_mapped_bytes: 132 * 1024,
+            main_resident_bytes: 76 * 1024,
+            largest_mapped_bytes: 368 * 1024 * 1024,
+            largest_resident_bytes: 192 * 1024,
+            locked_bytes: 46 * 4 * 1024,
+        };
+        let line = format_thread_stacks(&t);
+        assert_eq!(
+            line,
+            "stacks regions=47 mapped_kb=17200 resident_kb=3600 main_mapped_kb=132 main_resident_kb=76 largest_mapped_kb=376832 largest_resident_kb=192 locked_kb=184 source=proc_smaps"
+        );
     }
 
     #[test]

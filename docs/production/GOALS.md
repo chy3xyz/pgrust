@@ -4616,3 +4616,45 @@ MB/conn), no per-connection live/stack reduction.
 
 - **W235 real systemd PID1 encrypted PITR timer live-fire:** fixed a noexec-`/tmp` `restore_command` bug (`pitr_encrypted_cadence.sh` now invokes `restore_wal.sh` via `/bin/sh`; `test_pitr_encrypted_cadence.sh` 325/325) and fired the installed repo service/timer under real systemd 257 PID1 in a disposable privileged arm64 `postgres:18` container (native PG18.7 fixture with encrypted WAL/basebackup + local immutable 0444 offsites, ephemeral passphrase never logged; container-only rapid-fire timer drop-in, static `OnCalendar=*-*-* 04:10:00`/`Persistent=true` unchanged): timer-triggered PASS #1 (report/history 0600, full drill, timeline 2, RTO 1s/recovery 1s, age 11s/RPO 3s) + auto rerun PASS #2 + manual start PASS #3; wrong-passphrase and corrupt-basebackup timer runs failed closed exit 1 with FAIL report/history, timer stayed active/rescheduled (auto retry #5), no fixture mutation/secret leak; gated pgrust-source env (`--mode pgrust --experimental-pgrust-pitr --pgrust-bin ...`, W199 pgrust 0.4, 22 `.pgrc` parts, events=4000) also fired PASS #1/#2 (`experimental=true`, `production_supported=false`, RTO 4s/recovery 2s); evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w235-systemd-pitr-timer/`; limits: disposable privileged container/systemd not real host/VM, rapid-fire drop-in only in container, single-host arm64, no x86_64/hosted CI; passphrase-only AES-CBC/PBKDF2+W226 MAC no AEAD/KMS/cloud WORM; pgrust beta/gated experimental `production_supported=false`, native PG18 remains production.
   Details `docs/production/pitr-pgrust-live-results.md` W235; runbook §5.1.3.
+
+## W237 memory accounting gaps: stacks + allocator retained (2026-12-28)
+
+- **Closed (code + live small-container evidence):** `memctx` stack census
+  fixed (typed `Vec<u8>` mincore tag vector — pre-existing `i32` inference bug
+  — and isolated pinned low page excluded from `high_water_kb`, reporting
+  `pin_excluded_kb`; live `region_kb=368188 resident_kb=192 high_water_kb=192
+  pin_excluded_kb=4`, was `high_water_kb=368188`); process-wide
+  `thread_stacks` measured from Linux `/proc/self/smaps`
+  (`pagegive::thread_stacks()`: main+pthread mapped/resident/main/largest/
+  locked) in `memctx: stacks`, `pgrust_memory_pool` kind `stack` (8 rows) and
+  `pgrust_memory_reconcile` term `thread_stacks` (now resident Rss, was NULL;
+  + mapped/info rows); `allocator_retained` defined as
+  `max(0, allocator_resident - live + not_resident_heap)` with
+  `live_source=allocator_count|accounts_door1`, Hearth
+  `pool_present_free` lower bound, mimalloc `allocarena` committed-slice
+  fallback when VMA naming unavailable, and full inputs/source in
+  `memctx: allocator_retained` and `pgrust_memory_pool` kind `retained`
+  (14 rows; `pgrust_memory_pool` 50→72 rows/6→8 kinds; no OUT-column change,
+  no exporter/dashboard change; W229 SQL queries unchanged). Rust tests
+  updated/added; memory-views contract 103 checks; security-ratchet clean.
+- **Live:** fresh Linux aarch64 fast-profile artifact `postgres` SHA-256
+  `a7010bd7...` (isolated caches, W231 method) in disposable `postgres:18
+  --network none --user postgres`, three legs (default Hearth,
+  `PGRUST_ALLOCATOR=mimalloc`, `PGRUST_ALLOC_COUNT=1`): views applied, both
+  memctx captures, grants/non-superuser rejection, 72-row view invariants,
+  snapshots coherent under workload/concurrent sessions/idle (3 stacks added
+  during sessions), reconcile/accounts fields, all five W229 SQL queries and
+  full `metrics_queries.sql` rc 0/no ERROR, no panic/assert/crash; validation
+  **723/723 PASS**. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w237-memory-accounting-gaps/`;
+  docs `connection-memory-analysis.md` W237, `observability-live-results.md`
+  W237, `observability.md`, `queries.sql` §11.
+- **Honest limits:** accounting only — **≤1 MB/conn target still unmet**
+  (~1.08–1.26 MB/conn W123/W128), no per-connection live/stack reduction;
+  single local arm64 Docker/fast-profile host (three separate disposable
+  servers), no x86_64/clean-host/multi-host/hosted CI; optional views require
+  superuser apply; `thread_stacks` Linux smaps estimate only (not macOS);
+  `allocator_retained` remains an accounting composition (Hearth has no
+  allocator-internal retained stat; mimalloc committed-slice fallback excludes
+  `allocarena::own` and `PGRUST_ALLOC_ARENAS=0` OS arenas and reports
+  unavailable); no live Prometheus/Grafana/exporter scrape in W237.

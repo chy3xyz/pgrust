@@ -358,19 +358,25 @@ fn memctx_dump() -> PgResult<()> {
         ::mcx::global_footprint::bytes()
     ))?;
 
-    // Wave-4 floor census: this backend thread's stack — region size, the
-    // dirtied high-water (the footprint the bootstrap dip left behind), and
-    // current residency (mincore scan; stack_mem module doc).
+    // Wave-4 floor census: this backend thread's stack — region size (virtual
+    // reservation), the dirtied high-water (the footprint the bootstrap dip
+    // left behind, excluding an isolated pinned low page), and current
+    // residency (mincore scan; stack_mem module doc).
     match crate::stack_mem::stack_census() {
         Some(s) => say(format!(
-            "memctx: stack region_kb={} depth_now_kb={} resident_kb={} dirty_kb={} high_water_kb={}",
-            s.region_bytes / 1024,
-            s.depth_now / 1024,
-            s.resident_bytes / 1024,
-            s.dirty_bytes / 1024,
-            s.high_water / 1024
+            "memctx: {}",
+            crate::stack_mem::format_stack_census(&s)
         ))?,
         None => say("memctx: stack census unavailable on this platform".to_string())?,
+    }
+    // W237: process-wide thread stacks (main + pthread stacks, mapped vs
+    // resident Rss from /proc/self/smaps; see pagegive::thread_stacks).
+    match pagegive::thread_stacks() {
+        Some(t) => say(format!(
+            "memctx: {}",
+            crate::stack_mem::format_thread_stacks(&t)
+        ))?,
+        None => say("memctx: stacks census unavailable on this platform".to_string())?,
     }
 
     // Wave-4 floor census: allocator-committed bytes (process-wide) beside
@@ -380,6 +386,16 @@ fn memctx_dump() -> PgResult<()> {
             "memctx: allocator current_rss={} current_commit={} (process-wide)",
             a.current_rss, a.current_commit
         ))?;
+    }
+    // W237: explicit allocator-retained definition (resident allocator mappings
+    // less live bytes) with the Hearth free-present lower bound; see
+    // memruntime::allocator_accounting.
+    let retained = memruntime::allocator_accounting();
+    let mut retained_line = String::new();
+    if memruntime::write_memctx_allocator_retained(&mut retained_line, &retained).is_ok() {
+        for line in retained_line.lines() {
+            say(format!("memctx: {line}"))?;
+        }
     }
 
     // W223: process-wide Hearth page-pool accounting (allocator choice, claimed/warm/resident bytes,

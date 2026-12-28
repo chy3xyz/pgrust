@@ -192,19 +192,48 @@ logical, syncrep); end-to-end failover validation remains G3 work.
   `pool_allocates`/`pool_on`, `claimed`, `warm_free` with its `warm_*` split,
   `lazy_committed`, `in_use_total` plus per-tag rows, last-sweep `resident`
   bytes/age (NULL before the first sweep), and idle-tail
-  default/switch/active/counters; the pool off reports zeros/off. W229 exposes
-  these rows as 26 diagnostic gauges through `postgres_exporter.yml`/
-  `metrics_queries.sql` (`pgrust_memory_pool_*`, requiring the view to be
-  applied first) and ships a Hearth memory-pool row in the Grafana dashboard;
-  there is still no dedicated alert rule or threshold for these gauges, and
-  `pgrust_memory_budget`/`..._broker`/`..._accounts`/`..._ladder` remain
-  psql/evidence views from `queries.sql` §11.
+  default/switch/active/counters; the pool off reports zeros/off. W237 adds
+  two more kinds: `stack` (8 process-wide thread-stack rows from Linux
+  `/proc/self/smaps`: `regions`, `mapped_bytes`, `resident_bytes`,
+  `main_mapped_bytes`, `main_resident_bytes`, `largest_mapped_bytes`,
+  `largest_resident_bytes`, `locked_bytes`; NULL/source `unavailable` off
+  Linux) and `retained` (14 allocator-retained decomposition rows:
+  `allocator`, `allocator_resident`, `mimalloc_resident`, `pool_present`,
+  `pool_present_free` Hearth free-present lower bound, `resident_source`,
+  `allocator_live`, `live`, `live_source`, `accounts_heap`,
+  `not_resident_heap`, `given_back`, `retained`,
+  `method=resident_minus_live_plus_not_resident`). `thread_stacks` in
+  `pgrust_memory_reconcile` is now measured resident stack Rss (was NULL) and
+  `allocator_retained` is defined as `max(0, allocator_resident - live +
+  not_resident_heap)` with its inputs/source exposed (`allocator_count` under
+  `PGRUST_ALLOC_COUNT=1`, else `accounts_door1`; mimalloc falls back to
+  `allocarena` committed-slice mincore when kernel VMA naming is unavailable,
+  otherwise unavailable — never faked). W229 exposes the original pool rows as
+  26 diagnostic gauges through `postgres_exporter.yml`/`metrics_queries.sql`
+  (`pgrust_memory_pool_*`, requiring the view to be applied first) and ships a
+  Hearth memory-pool row in the Grafana dashboard (W237 added no exporter
+  metric/dashboard panel; the new `stack`/`retained` kinds are psql/evidence
+  surfaces); there is still no dedicated alert rule or threshold for these
+  gauges, and `pgrust_memory_budget`/`..._broker`/`..._accounts`/`..._ladder`
+  remain psql/evidence views from `queries.sql` §11.
 - `pgrust: memctx` is a superuser simple-query debug command that dumps the
   current backend's memory context forest and cache-entry counts as NOTICEs
   (`psql -c 'pgrust: memctx'`). W223 appends bounded `memctx: pool ...` lines
   with the same process-wide pool fields (allocator/env, claimed/warm/resident,
   in-use totals/per-tag, idle-tail default/switch/counters/times); pool off
-  reports zeros/off, and existing memctx lines are unchanged.
+  reports zeros/off, and existing memctx lines are unchanged. W237 clarifies
+  the stack line (`region_kb` = virtual pthread reservation, `depth_now_kb` =
+  current frame depth, `resident_kb`/`dirty_kb` actual residency, and
+  `high_water_kb` the deepest touch excluding an isolated pinned low page,
+  with `pin_excluded_kb` reporting the excluded page) and adds two bounded
+  lines: `memctx: stacks regions=... mapped_kb=... resident_kb=...
+  main_mapped_kb=... main_resident_kb=... largest_mapped_kb=...
+  largest_resident_kb=... locked_kb=... source=proc_smaps` and
+  `memctx: allocator_retained allocator=... resident=...
+  mimalloc_resident=... pool_present=... pool_present_free=...
+  resident_source=... allocator_live=... live=... live_source=...
+  accounts_heap=... not_resident_heap=... given_back=... retained=...
+  method=resident_minus_live_plus_not_resident` (unavailable fields `na`).
 
 ### 1.3 Admission gate and connection queue signals
 
@@ -611,7 +640,7 @@ with `queries.sql` §10 (`pg_settings`).
 | Liveness / health | `SELECT 1` over socket, `pg_stat_activity` (or instaux `/v1/probe/ready`), process/systemd state | watcher runs `healthcheck.sh --json` → `pgrust_healthcheck_exit_code`; `up{job="pgrust"}` via postgres_exporter job; instaux readiness via shipped `pgrust_aux_bridge` (`pgrust_instance_aux_*`). |
 | Crash / restart | Log patterns (§4.2), supervisor crash JSON/JSONL, instaux `crash_restart` | watcher `pgrust_crash_log_events_total{source}` from `crashes.jsonl` and supervisor/server/journal logs; instaux `crash_restart` via shipped mTLS aux bridge (`pgrust_instance_aux_crash_restart`). |
 | Disk / inodes | `df` via healthcheck; instaux `disk.data/wal`; node_exporter filesystem metrics | `node_exporter --collector.filesystem` for `node_filesystem_*` alerts; watcher also emits `pgrust_disk_*{path}` diagnostically; aux bridge emits `pgrust_instance_aux_disk_*` gauges. |
-| Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views and `pgrust_memory_pool` Hearth pool accounting after applying `scripts/memory-broker-views.sql`; `pgrust: memctx` pool lines; instaux? (no memory fields) | watcher log counters (`pgrust_memory_watchdog_tier_events_total`, `pgrust_memory_governor_refused_total`, `pgrust_memory_cancel_events_total`); `node_exporter` for host memory; W229 `postgres_exporter` diagnostic `pgrust_memory_pool_*` gauges (claimed/warm_free split/in_use/resident/lazy_committed/idle-tail/allocator, optional view required) and the dashboard Hearth memory-pool row. |
+| Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views and `pgrust_memory_pool` Hearth pool accounting after applying `scripts/memory-broker-views.sql` (W237 `stack`/`retained` rows; `pgrust_memory_reconcile` measured `thread_stacks`/defined `allocator_retained`); `pgrust: memctx` pool lines plus stack semantics/stacks/allocator_retained lines; instaux? (no memory fields) | watcher log counters (`pgrust_memory_watchdog_tier_events_total`, `pgrust_memory_governor_refused_total`, `pgrust_memory_cancel_events_total`); `node_exporter` for host memory; W229 `postgres_exporter` diagnostic `pgrust_memory_pool_*` gauges (claimed/warm_free split/in_use/resident/lazy_committed/idle-tail/allocator, optional view required) and the dashboard Hearth memory-pool row. |
 | Connections / admission | `pg_stat_activity` states/waits; `pgrust: admission stats`; connection queue logs; instaux `connections` | postgres_exporter for `pgrust_connections_*`, `pgrust_admission_gate_waiters`; watcher counts queue timeouts from logs and parses scheduled admission-stats NOTICE lines into `pgrust_connection_queue_depth`/`pgrust_admission_active_queries`; aux bridge emits connection gauges. |
 | Replication | `pg_stat_replication`, `pg_stat_wal_receiver`, `pg_replication_slots`, instaux `lag`/`lsn` | postgres_exporter custom queries for lag/streaming/wal receiver; only populated when replication configured; aux bridge emits lag/term/timeline gauges. |
 | WAL archive | `pg_stat_archiver`; logs `archive command ...` | postgres_exporter `pgrust_wal_archiver_failing`; archiver failure logs available via log pipeline/watcher patterns (not a separate alert contract). |

@@ -267,9 +267,11 @@ Interpretation:
   but standby RSS is only **~52 KiB** (`memctx` mincore) to **~192 KiB**
   (smaps mapping delta per new thread, including stack-page accounting).
   Stacks are a real but secondary **~0.19 MB/conn (9%)**, not the ~2 MB cause.
-  The `memctx` `high_water_kb=368188` is misleading on Linux because
+  The `memctx` `high_water_kb=368188` was misleading on Linux because
   `pagegive::pin_thread_stack` pins the lowest stack page, making mincore
   report the full region as touched; resident/dirty bytes remain 52 KiB.
+  (W237 fixed both that pin distortion and a pre-existing mincore tag-width
+  bug in `stack_mem`; see the W237 section below.)
 - Shared L2 cache is 595 KB process-wide (~1.2 KB/conn at 500), plancache is
   zero on this workload, and snapshots/plan caches are not the problem.
 
@@ -466,6 +468,89 @@ Details are in
 [`observability-live-results.md`](observability-live-results.md) W231 and
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w231-live-memory-observability/`.
 
+## W237 follow-up: stack / thread-stack / allocator-retained accounting (2026-12-28)
+
+W237 closes the remaining code-completable accounting gaps from W223/W231,
+without changing per-connection memory behavior or claiming any reduction.
+Source changes: `pagegive` (safe process-wide stack census), `postgres`
+`stack_mem`/`memctx`, `memruntime`, `allocarena`, `gravity_hosts` membroker
+pool/view rows and `scripts/memory-broker-views.sql` comments; no OUT-column
+change and no monitoring exporter/dashboard change.
+
+- **`memctx` stack census fixed.** `stack_mem::stack_census` had a
+  pre-existing `Vec<i32>` type-inference bug: `mincore` wrote one `u8` tag per
+  page but the loop read `i32` values (four page tags each), and the pinned
+  lowest page (`pagegive::pin_thread_stack` mlock) was counted as charged
+  stack. Live before: `region_kb=368188 resident_kb=52 high_water_kb=368188`
+  (latent tag-width bug masked by the pin page at index 0). W237 types the
+  tag vector as `Vec<u8>` and excludes an isolated pinned low page from
+  `high_water` (a genuinely contiguous deep stack still counts it), adding
+  `pin_excluded_kb`. Live after: `stack region_kb=368188 depth_now_kb=148
+  resident_kb=192 dirty_kb=192 high_water_kb=192 pin_excluded_kb=4` across all
+  three legs. Semantics are now explicit: `region_kb` is the virtual pthread
+  reservation (guard excluded), `depth_now_kb` the current frame depth,
+  `resident_kb`/`dirty_kb` actual resident pages (mincore), and
+  `high_water_kb` the deepest touched page excluding an isolated pinned page.
+- **Process-wide `thread_stacks` measured** (`pagegive::thread_stacks()`,
+  Linux `/proc/self/smaps`): counts main `[stack]` plus pthread stacks
+  (anonymous `ac`/no-huge `rw-p` runs after anonymous guard VMAs, excluding
+  <64 KiB signal-altstack-sized guarded chunks); reports mapped virtual bytes,
+  resident Rss, main/largest/locked bytes. `pgrust: memctx` adds
+  `stacks regions=... mapped_kb=... resident_kb=... main_mapped_kb=...
+  main_resident_kb=... largest_mapped_kb=... largest_resident_kb=...
+  locked_kb=... source=proc_smaps` (live default/Hearth: 47–49 regions,
+  ~14.5 GB mapped virtual, ~8.3–8.8 MB resident Rss, ~188–200 KiB largest
+  resident, ~192 KiB locked). `pgrust_memory_pool` gains kind `stack`
+  (8 rows: `regions`, `mapped_bytes`, `resident_bytes`,
+  `main_mapped_bytes`, `main_resident_bytes`, `largest_mapped_bytes`,
+  `largest_resident_bytes`, `locked_bytes`; NULL/source `unavailable` off
+  Linux). The broker `pgrust_memory_reconcile` term `thread_stacks` is now
+  measured resident Rss instead of NULL, plus info rows
+  `thread_stacks_mapped`, `allocator_resident`, `mimalloc_resident`,
+  `pool_present`, `pool_present_free`; `threads` notes the correspondence.
+- **`allocator_retained` defined and improved.** The process-wide retained
+  accounting is explicitly `max(0, allocator_resident - live_used +
+  not_resident_heap)` with `live_source=allocator_count` only when
+  `PGRUST_ALLOC_COUNT=1` armed the allocator wrapper, else `accounts_door1`
+  (door-1 account heap); `pgrust: memctx` and `pgrust_memory_pool` kind
+  `retained` (14 rows) expose every input, `method=resident_minus_live_plus_not_resident`,
+  and `resident_source`. Under Hearth, `allocator_resident` is the Hearth pool
+  present bytes (`resident_source=hearth_pool_present`), and
+  `pool_present_free` is the present sweep's directly measured free-run lower
+  bound (excludes thread shelves, central lists and small-tier free slots);
+  under mimalloc, named `[anon:mimalloc]` mappings are used when the kernel
+  supports `PR_SET_VMA_ANON_NAME`, else W237 falls back to mincore over the
+  pgrust arenas' committed 64 KiB slices (`allocarena::for_each_committed_range`;
+  `resident_source=allocarena_committed_slices`, as on this OrbStack kernel
+  where no `[anon:mimalloc]` VMA names appear). Live mimalloc leg now reports
+  real nonzero `allocator_resident` (~160–192 MB), `retained` (~117–134 MB)
+  and `allocator_retained` (~130–132 MB) instead of the earlier 0 fallback;
+  default Hearth reports ~137–219 MB resident and ~108–121 MB retained.
+  **Honest limits:** this remains a composition, not an allocator-internal
+  Hearth retention statistic; the mimalloc committed-slice fallback excludes
+  the `allocarena::own` cache-image range and mimalloc OS arenas when
+  `PGRUST_ALLOC_ARENAS=0` (then resident is unavailable rather than faked).
+- **SQL/live validation.** Fresh Linux aarch64 fast-profile artifact
+  (`postgres` SHA-256 `a7010bd7...`) built with W231's isolated-cache method
+  and validated in disposable `postgres:18 --network none --user postgres` on
+  three legs (default Hearth, `PGRUST_ALLOCATOR=mimalloc`,
+  `PGRUST_ALLOC_COUNT=1`): superuser-applied views, both `memctx` captures,
+  grants/non-superuser rejection, 72-row `pgrust_memory_pool` across 8 kinds
+  (was 50/6), coherent snapshots across workload/concurrent sessions/idle,
+  `pgrust_memory_reconcile`/`pgrust_memory_accounts` new fields, all five W229
+  SQL queries and full `metrics_queries.sql` (`rc=0`, no ERROR), no
+  panic/assert/crash; validation **723/723 checks PASS**. Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w237-memory-accounting-gaps/`.
+- **Honest limits:** accounting only — **≤1 MB/conn target still unmet**
+  (~1.08–1.26 MB/conn in W123/W128; no live/stack reduction in W237); single
+  local arm64 Docker/fast-profile host, no x86_64/clean-host/multi-host/hosted
+  CI; optional views still require superuser apply; `thread_stacks` is a
+  Linux smaps estimate (not macOS), and `allocator_retained` remains an
+  accounting composition (mimalloc fallback coverage above; Hearth has no
+  allocator-internal retained stat); no exporter metric/dashboard change or
+  live Prometheus/Grafana scrape in W237 (W229/W231 surfaces unchanged; view
+  filters keep the 26 pool metrics / 48 series intact).
+
 ## Conclusions
 
 1. **The per-connection floor is dominated by Hearth retained pool pages, not
@@ -562,6 +647,14 @@ Details are in
    `postgres_exporter` scrape on a fresh main artifact, no new alert rule).
    mimalloc fields remain mimalloc-specific. The ≤1 MB/conn target is still
    unmet and no per-connection live/stack reduction is claimed here.
+   **W237 update (2026-12-28):** the remaining accounting gaps above are
+   addressed — `memctx` stack `high_water_kb` pin distortion (and a mincore
+   tag-width bug) fixed, process-wide `thread_stacks` measured and exposed in
+   `memctx`/`pgrust_memory_pool`/`pgrust_memory_reconcile`, and
+   `allocator_retained` defined with explicit sources plus a real Hearth
+   free-present lower bound and mimalloc committed-slice fallback; see the
+   W237 section. Still accounting-only, no per-connection live/stack
+   reduction, mimalloc-specific gaps and the ≤1 MB/conn target remain.
 5. **Retain the W45/D4 gates:** fixed 34.5 KiB/max_connections cost, startup
    cleanup ~32–35 MB, and 5 fd + 1 thread per connection should be documented
    in deployment sizing; run the 24–72h uninterrupted Linux soak after mitigation

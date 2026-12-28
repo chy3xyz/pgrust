@@ -171,8 +171,13 @@ CREATE OR REPLACE VIEW pgrust_memory_settings AS
 -- claimed, warm_free, lazy_committed, in_use_total, moved_vmas, warm_target; kind 'warm': zero, dirty, central, shelved, dead,
 -- stranded, parked, waste; kind 'resident': bytes (present less metadata, NULL before the first sweep), age_ms; kind 'in_use':
 -- one row per pool tag (other, mcx, region, program, op, claim, build, part, dict, cond, l2, small, frame, buffer, heap,
--- cache); kind 'idle_tail': default, switch, active, cuts, runs, bytes, defers, splits, stops, ns, max_ns. Values are text so
--- one row shape covers bytes, booleans, names and counters; source says runtime, build, environment, counter or present sweep.
+-- cache); kind 'idle_tail': default, switch, active, cuts, runs, bytes, defers, splits, stops, ns, max_ns. W237 adds
+-- kind 'stack' (process-wide thread stacks from /proc/self/smaps: regions, mapped_bytes, resident_bytes, main_mapped_bytes,
+-- main_resident_bytes, largest_mapped_bytes, largest_resident_bytes, locked_bytes; NULL/unavailable off Linux) and kind
+-- 'retained' (allocator-retained decomposition: allocator, allocator_resident, mimalloc_resident, pool_present,
+-- pool_present_free lower bound, resident_source, allocator_live, live, live_source, accounts_heap, not_resident_heap,
+-- given_back, retained, method). Values are text so one row shape covers bytes, booleans, names and counters; source says runtime, build,
+-- environment, counter, proc smaps, present sweep, measured or unavailable.
 CREATE OR REPLACE FUNCTION pgrust_memory_pool(
     OUT kind text, OUT name text, OUT value text, OUT source text, OUT note text)
 RETURNS SETOF record LANGUAGE internal VOLATILE AS 'pgrust_memory_pool';
