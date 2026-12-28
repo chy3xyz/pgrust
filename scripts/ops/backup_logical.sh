@@ -28,12 +28,27 @@ OFFSITE_DIR=${BACKUP_OFFSITE_DIR:-}
 OFFSITE_KEEP=${BACKUP_OFFSITE_KEEP:-}
 OFFSITE_PRUNE=0
 OFFSITE_OUT_DIR=""
+OFFSITE_IMMUTABLE=${BACKUP_OFFSITE_IMMUTABLE:-0}
+OFFSITE_CHATTR=${BACKUP_OFFSITE_CHATTR:-0}
+VERIFY_IMMUTABLE=0
 RESOLVED_ENCRYPT=none
 OPENSSL_BIN=${OPENSSL_BIN:-}
 ENC_KDF_ITER=200000
 ENC_KDF_DIGEST=sha256
 ENCRYPT_ARG_SET=0
 PASSPHRASE_ARG_SET=0
+KMS_WRAP_COMMAND=${BACKUP_KMS_WRAP_COMMAND:-}
+KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-default}
+KMS_WRAP_ARG_SET=0
+KMS_KEY_ARG_SET=0
+KMS_WRAP_SCHEME=operator-command-v1
+KMS_TMP_DIR=""
+IMMUTABLE_FORMAT=pgrust-immutable-offsite-manifest-v1
+IMMUTABLE_MANIFEST_NAME=immutable-manifest.tsv
+IMMUTABLE_RECORD_EXISTS=0
+IMMUTABLE_ENTRY_COUNT=0
+IMMUTABLE_SEEN_BASES=""
+KEY_ID_IMMUTABLE=none
 
 PARTIAL_FILE=""
 OFFSITE_PARTIAL_FILE=""
@@ -82,21 +97,42 @@ Backup options:
   -h, --help              Show this help.
 
 Encryption (optional; plain backups remain the default):
-  --encrypt MODE          none (default), openssl-aes-256-cbc, or auto.
-                          auto resolves to openssl-aes-256-cbc when a
-                          passphrase file is configured and fails if none is.
-                          openssl-aes-256-cbc streams pg_dump -Fc through
-                          OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256
-                          (200000 iterations) into <base>.dump.enc; no
-                          unencrypted dump is written to disk. The .sha256 and
-                          .meta sidecars cover the ciphertext.
+  --encrypt MODE          none (default), openssl-aes-256-cbc,
+                          kms-envelope, or auto. auto resolves to kms-envelope
+                          when --kms-wrap-command (or BACKUP_KMS_WRAP_COMMAND)
+                          is configured (KMS takes precedence), otherwise to
+                          openssl-aes-256-cbc when --passphrase-file (or
+                          BACKUP_ENCRYPT_PASSPHRASE_FILE) is configured, and
+                          fails if neither is configured. openssl-aes-256-cbc
+                          streams pg_dump -Fc through OpenSSL AES-256-CBC with
+                          salted PBKDF2-HMAC-SHA256 (200000 iterations) into
+                          <base>.dump.enc; no unencrypted dump is written to
+                          disk. The .sha256 and .meta sidecars cover the
+                          ciphertext. kms-envelope generates a random 32-byte
+                          DEK from /dev/urandom, wraps it with an operator KMS
+                          command, encrypts the dump with OpenSSL AES-256-CBC
+                          (PBKDF2-HMAC-SHA256, 200000 iterations; DEK passed
+                          only via a private pipe, never argv/logs/meta), and
+                          stores wrapped_dek (base64) plus kms_key_id in .meta.
   --passphrase-file FILE  Read the encryption passphrase (first line) from
                           FILE (or BACKUP_ENCRYPT_PASSPHRASE_FILE). Required
-                          when encryption is enabled. The passphrase is never
+                          for openssl-aes-256-cbc. The passphrase is never
                           placed in argv, logs, or .meta; keep the file mode
                           0600 and store it separately from backups. OpenSSL
                           reads it via -pass file:<path> (only the path is in
                           argv). OPENSSL_BIN selects the openssl binary.
+  --kms-wrap-command CMD  Operator KMS/HSM wrap command for kms-envelope (or
+                          BACKUP_KMS_WRAP_COMMAND). Executed intentionally via
+                          /bin/sh -c CMD. Contract: receives the raw 32-byte
+                          DEK on stdin, writes wrapped key bytes (1..16384) to
+                          stdout, exits 0; environment KMS_KEY_ID is set to
+                          --kms-key-id. stdin/stderr are never logged; stderr
+                          is captured and suppressed. Do not put secrets in
+                          CMD; the DEK is never in argv or env.
+  --kms-key-id ID         Key identifier exported as KMS_KEY_ID to the KMS
+                          wrap command and recorded in .meta (or
+                          BACKUP_KMS_KEY_ID; default: default). Must be a safe
+                          identifier [A-Za-z0-9._:@-]+.
 
 Offsite copy (optional):
   --offsite-dir DIR       Copy the published dump and its .sha256/.meta
@@ -110,12 +146,37 @@ Offsite copy (optional):
                           --offsite-dir and prune older ones after a
                           successful verified replication (or
                           BACKUP_OFFSITE_KEEP). Requires --offsite-dir.
+  --offsite-prune         Explicitly enable offsite pruning (requires
+                          --offsite-keep N). Incompatible with
+                          --offsite-immutable (fails closed).
+  --offsite-immutable     WORM/immutable-style offsite mode (or
+                          BACKUP_OFFSITE_IMMUTABLE=1). Requires --offsite-dir;
+                          incompatible with --offsite-prune/--offsite-keep.
+                          After verified publication of backup + .sha256 +
+                          .meta, chmods all three 0444, fsyncs the directory,
+                          and appends a record to immutable-manifest.tsv
+                          (format pgrust-immutable-offsite-manifest-v1;
+                          verified_at_utc, backup_file, sha256, bytes,
+                          encryption, key_id, mode). Existing lines are
+                          validated and conflicting hashes are refused; files
+                          are never deleted.
+  --offsite-chattr        With --offsite-immutable, also attempt chattr +i on
+                          the published backup and sidecars. Warns honestly if
+                          chattr is unavailable/unsupported (files still 0444);
+                          never applied to the append-only manifest.
+  --offsite-verify-immutable
+                          Standalone verification of DIR/immutable-manifest.tsv:
+                          requires --offsite-dir; checks manifest format/entries,
+                          file existence, no write bits, SHA-256/sidecar/meta
+                          consistency, and that all backup sets and sidecars are
+                          accounted for. Fails closed; no database connection.
 
 Environment:
   PG_BIN, PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD, PGPASSFILE,
   BACKUP_DIR, BACKUP_COMPRESS, BACKUP_KEEP, BACKUP_ENCRYPT,
-  BACKUP_ENCRYPT_PASSPHRASE_FILE, BACKUP_OFFSITE_DIR, BACKUP_OFFSITE_KEEP,
-  OPENSSL_BIN are honored.
+  BACKUP_ENCRYPT_PASSPHRASE_FILE, BACKUP_KMS_WRAP_COMMAND,
+  BACKUP_KMS_KEY_ID, BACKUP_OFFSITE_DIR, BACKUP_OFFSITE_KEEP,
+  BACKUP_OFFSITE_IMMUTABLE, BACKUP_OFFSITE_CHATTR, OPENSSL_BIN are honored.
   The connection password and encryption passphrase are never printed. Set
   PGPASSFILE (mode 0600) or PGPASSWORD, or use --password-file.
 
@@ -124,8 +185,11 @@ Notes:
   - Dumps one database; cluster roles/globals are not included. Use official
     PostgreSQL 18 pg_dumpall --globals-only separately if needed.
   - Dump files contain sensitive data; umask 077 makes new files 0600.
-  - Encryption is passphrase-based (OpenSSL pbkdf2); it is not a substitute
-    for key management, separate key storage, or offsite transport tooling.
+  - Passphrase encryption uses OpenSSL pbkdf2 with a key file; kms-envelope
+    delegates wrapping to an operator-supplied KMS/HSM command (no built-in
+    KMS/HSM/cloud client). Neither is a substitute for external key management,
+    separate key storage, or cloud/object-lock offsite transport. Local
+    0444/chattr immutability is not a remote WORM guarantee.
 EOF
 }
 
@@ -155,6 +219,9 @@ cleanup() {
     if [ -n "${OFFSITE_PARTIAL_FILE:-}" ] && [ -e "$OFFSITE_PARTIAL_FILE" ]; then
         rm -f -- "$OFFSITE_PARTIAL_FILE"
     fi
+    if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
+        rm -rf -- "$KMS_TMP_DIR"
+    fi
     exit "$status"
 }
 
@@ -163,6 +230,375 @@ need_value() {
     if [ "$2" -lt 2 ]; then
         usage_error "option $1 requires a value"
     fi
+}
+
+warn() {
+    printf '%s: warning: %s\n' "$SCRIPT_NAME" "$*" >&2
+}
+
+normalize_bool() {
+    # $1 = value, $2 = option/env name. Prints 0 or 1; returns 1 on invalid.
+    case "$1" in
+        1|true|TRUE|yes|YES|on|ON) printf '1\n' ;;
+        0|false|FALSE|no|NO|off|OFF|'') printf '0\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+file_mode() {
+    local path=$1
+    if stat -c '%a' "$path" >/dev/null 2>&1; then
+        stat -c '%a' "$path"
+    else
+        stat -f '%Lp' "$path"
+    fi
+}
+
+mode_has_write_bits() {
+    local mode=$1 num
+    case "$mode" in
+        ''|*[!0-7]*) return 0 ;;
+    esac
+    num=$((8#$mode))
+    [ $((num & 8#222)) -ne 0 ]
+}
+
+sha256_file() {
+    local file=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        die "neither sha256sum nor shasum is available"
+    fi
+}
+
+fsync_path() {
+    local path=$1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$path" <<'PY' || return 1
+import os
+import sys
+
+path = sys.argv[1]
+flags = os.O_RDONLY
+if hasattr(os, "O_DIRECTORY") and os.path.isdir(path):
+    flags |= os.O_DIRECTORY
+fd = os.open(path, flags)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+    elif command -v sync >/dev/null 2>&1; then
+        sync >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+ensure_readonly_file() {
+    local path=$1 mode
+    if [ -L "$path" ]; then
+        die "refusing to mark symlink read-only: $path"
+    fi
+    [ -f "$path" ] || die "cannot mark missing/non-regular file read-only: $path"
+    mode=$(file_mode "$path") || die "cannot stat file: $path"
+    case "$mode" in
+        444|0444) ;;
+        *)
+            if mode_has_write_bits "$mode"; then
+                chmod 0444 "$path" || die "cannot chmod 0444 immutable offsite file: $path"
+            else
+                # Already read-only (for example 0400) but normalize immutable
+                # offsite artifacts to exactly 0444 when permitted.
+                chmod 0444 "$path" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    mode=$(file_mode "$path") || die "cannot stat file: $path"
+    if mode_has_write_bits "$mode"; then
+        die "immutable offsite file still has write bits (mode $mode): $path"
+    fi
+}
+
+immutable_manifest_validate_entries() {
+    local dir=$1
+    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
+    local first_line line line_no=0 tab=$'\t' re
+    local f_base f_sha f_bytes f_enc f_key f_mode
+    local f_sha_lc f_mode_num path actual_mode actual_sha actual_bytes
+    local sha_side meta_side sf sf_mode count side_line m_fmt m_file m_sha m_bytes m_enc m_cipher m_kdf m_iter m_digest m_key m_scheme m_wrapped m_sha_lc
+    IMMUTABLE_ENTRY_COUNT=0
+    IMMUTABLE_SEEN_BASES=""
+    if [ -L "$manifest" ]; then
+        die "immutable manifest is a symlink: $manifest"
+    fi
+    if [ ! -e "$manifest" ]; then
+        die "immutable manifest does not exist: $manifest"
+    fi
+    if [ ! -f "$manifest" ] || [ ! -r "$manifest" ]; then
+        die "immutable manifest is not a regular readable file: $manifest"
+    fi
+    IFS= read -r first_line < "$manifest" || true
+    if [ "$first_line" != "# format=$IMMUTABLE_FORMAT" ]; then
+        die "invalid immutable manifest header (expected '# format=$IMMUTABLE_FORMAT'): $manifest"
+    fi
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})$"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line_no=$((line_no + 1))
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        if [[ ! "$line" =~ $re ]]; then
+            die "invalid immutable manifest record at line $line_no: $manifest"
+        fi
+        f_base=${BASH_REMATCH[2]}
+        f_sha=${BASH_REMATCH[3]}
+        f_bytes=${BASH_REMATCH[4]}
+        f_enc=${BASH_REMATCH[5]}
+        f_key=${BASH_REMATCH[6]}
+        f_mode=${BASH_REMATCH[7]}
+        case "$f_base" in
+            /*|*/*|.|..|.*)
+                die "invalid backup_file '$f_base' in immutable manifest line $line_no: $manifest"
+                ;;
+            *.dump|*.dump.enc) ;;
+            *)
+                die "unsupported backup_file '$f_base' in immutable manifest line $line_no: $manifest"
+                ;;
+        esac
+        case "$f_key" in
+            ''|*[!A-Za-z0-9._:@-]*)
+                die "invalid key_id '$f_key' in immutable manifest line $line_no: $manifest"
+                ;;
+        esac
+        if [ "$f_enc" = kms-envelope ]; then
+            if [ "$f_key" = none ]; then
+                die "kms-envelope immutable record must have a non-'none' key_id: $f_base"
+            fi
+        elif [ "$f_key" != none ]; then
+            die "non-KMS immutable record must use key_id=none: $f_base"
+        fi
+        if grep -Fqx -- "$f_base" <<< "$IMMUTABLE_SEEN_BASES"; then
+            die "duplicate immutable manifest record for '$f_base': $manifest"
+        fi
+        IMMUTABLE_SEEN_BASES="${IMMUTABLE_SEEN_BASES}${f_base}"$'\n'
+        f_sha_lc=$(printf '%s' "$f_sha" | tr 'A-F' 'a-f')
+        f_mode_num=$((8#$f_mode))
+        if [ $((f_mode_num & 8#222)) -ne 0 ]; then
+            die "immutable manifest record has write bits (mode $f_mode) for '$f_base': $manifest"
+        fi
+        path="$dir/$f_base"
+        if [ -L "$path" ]; then
+            die "immutable manifest entry is a symlink: $path"
+        fi
+        if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+            die "immutable manifest entry file is missing or not readable: $path"
+        fi
+        actual_mode=$(file_mode "$path") || die "cannot stat immutable file: $path"
+        if mode_has_write_bits "$actual_mode"; then
+            die "immutable file has write bits (mode $actual_mode): $path"
+        fi
+        actual_sha=$(sha256_file "$path") || die "failed to hash immutable file: $path"
+        actual_sha=$(printf '%s' "$actual_sha" | tr 'A-F' 'a-f')
+        if [ "$actual_sha" != "$f_sha_lc" ]; then
+            die "immutable manifest sha256 mismatch for '$f_base': manifest=$f_sha_lc actual=$actual_sha"
+        fi
+        actual_bytes=$(wc -c < "$path" | tr -d ' ')
+        if [ "$actual_bytes" != "$f_bytes" ]; then
+            die "immutable manifest bytes mismatch for '$f_base': manifest=$f_bytes actual=$actual_bytes"
+        fi
+        sha_side="$path.sha256"
+        meta_side="$path.meta"
+        for sf in "$sha_side" "$meta_side"; do
+            if [ -L "$sf" ]; then
+                die "immutable sidecar is a symlink: $sf"
+            fi
+            if [ ! -f "$sf" ] || [ ! -r "$sf" ]; then
+                die "immutable sidecar is missing or not readable: $sf"
+            fi
+            sf_mode=$(file_mode "$sf") || die "cannot stat immutable sidecar: $sf"
+            if mode_has_write_bits "$sf_mode"; then
+                die "immutable sidecar has write bits (mode $sf_mode): $sf"
+            fi
+        done
+        count=$(awk 'NF { n++ } END { print n + 0 }' "$sha_side")
+        if [ "$count" -ne 1 ]; then
+            die "immutable checksum sidecar must contain exactly one non-empty line: $sha_side"
+        fi
+        side_line=$(awk 'NR == 1 { print; exit }' "$sha_side")
+        if [[ ! "$side_line" =~ ^([0-9a-fA-F]{64})\ \ (.+)$ ]]; then
+            die "invalid immutable checksum sidecar format: $sha_side"
+        fi
+        m_sha_lc=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')
+        if [ "${BASH_REMATCH[2]}" != "$f_base" ] || [ "$m_sha_lc" != "$f_sha_lc" ]; then
+            die "immutable checksum sidecar does not match manifest entry for '$f_base': $sha_side"
+        fi
+        m_fmt=$(sed -n 's/^format=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_file=$(sed -n 's/^backup_file=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_sha=$(sed -n 's/^sha256=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_bytes=$(sed -n 's/^dump_bytes=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_enc=$(sed -n 's/^encryption=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_cipher=$(sed -n 's/^cipher=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_kdf=$(sed -n 's/^kdf=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_iter=$(sed -n 's/^kdf_iter=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_digest=$(sed -n 's/^kdf_digest=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_key=$(sed -n 's/^kms_key_id=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_scheme=$(sed -n 's/^kms_wrap_scheme=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_wrapped=$(sed -n 's/^wrapped_dek=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        if [ "$m_fmt" != pgrust-backup-metadata-v1 ] || [ "$m_file" != "$f_base" ]; then
+            die "immutable metadata sidecar format/backup_file mismatch: $meta_side"
+        fi
+        m_sha_lc=$(printf '%s' "$m_sha" | tr 'A-F' 'a-f')
+        if [ "$m_sha_lc" != "$f_sha_lc" ] || [ "$m_bytes" != "$f_bytes" ]; then
+            die "immutable metadata sidecar sha256/dump_bytes mismatch: $meta_side"
+        fi
+        case "$f_enc" in
+            none)
+                if [ -n "$m_enc" ] && [ "$m_enc" != none ]; then
+                    die "immutable metadata declares encryption='$m_enc' but manifest says none: $meta_side"
+                fi
+                ;;
+            openssl-aes-256-cbc)
+                if [ "$m_enc" != "$f_enc" ] || [ "$m_cipher" != aes-256-cbc ] || [ "$m_kdf" != pbkdf2 ] || [ "$m_iter" != 200000 ] || [ "$m_digest" != sha256 ]; then
+                    die "immutable metadata encryption fields do not match manifest: $meta_side"
+                fi
+                ;;
+            kms-envelope)
+                if [ "$m_enc" != "$f_enc" ] || [ "$m_cipher" != aes-256-cbc ] || [ "$m_kdf" != pbkdf2 ] || [ "$m_iter" != 200000 ] || [ "$m_digest" != sha256 ]; then
+                    die "immutable metadata kms-envelope fields do not match manifest: $meta_side"
+                fi
+                if [ "$m_key" != "$f_key" ]; then
+                    die "immutable metadata kms_key_id '$m_key' does not match manifest key_id '$f_key': $meta_side"
+                fi
+                if [ "$m_scheme" != "$KMS_WRAP_SCHEME" ] || [ -z "$m_wrapped" ]; then
+                    die "immutable metadata kms_wrap_scheme/wrapped_dek invalid: $meta_side"
+                fi
+                ;;
+        esac
+        IMMUTABLE_ENTRY_COUNT=$((IMMUTABLE_ENTRY_COUNT + 1))
+    done < "$manifest"
+    if [ "$IMMUTABLE_ENTRY_COUNT" -lt 1 ]; then
+        die "immutable manifest has no records: $manifest"
+    fi
+}
+
+immutable_precheck_conflict() {
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6
+    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
+    local existing e_sha e_bytes e_enc e_key e_sha_lc sha_lc
+    IMMUTABLE_RECORD_EXISTS=0
+    if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
+        return 0
+    fi
+    immutable_manifest_validate_entries "$dir"
+    existing=$(awk -F '\t' -v b="$base" '!/^#/ && $2 == b { print; exit }' "$manifest")
+    if [ -n "$existing" ]; then
+        IFS=$'\t' read -r _ _ e_sha e_bytes e_enc e_key _ <<< "$existing"
+        e_sha_lc=$(printf '%s' "$e_sha" | tr 'A-F' 'a-f')
+        sha_lc=$(printf '%s' "$sha" | tr 'A-F' 'a-f')
+        if [ "$e_sha_lc" != "$sha_lc" ] || [ "$e_bytes" != "$bytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key_id" ]; then
+            die "conflicting immutable manifest entry for '$base' (manifest sha256=$e_sha_lc bytes=$e_bytes encryption=$e_enc key_id=$e_key; new sha256=$sha_lc bytes=$bytes encryption=$enc key_id=$key_id); refusing to overwrite immutable record"
+        fi
+        IMMUTABLE_RECORD_EXISTS=1
+    fi
+}
+
+immutable_append_record() {
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mode=$7
+    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at
+    if [ -L "$manifest" ]; then
+        die "immutable manifest is a symlink: $manifest"
+    fi
+    if [ ! -e "$manifest" ]; then
+        printf '# format=%s\n' "$IMMUTABLE_FORMAT" > "$manifest" || die "cannot create immutable manifest: $manifest"
+        chmod 600 "$manifest" 2>/dev/null || true
+    fi
+    verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" >> "$manifest" \
+        || die "cannot append immutable manifest record: $manifest"
+    fsync_path "$manifest" || die "failed to fsync immutable manifest: $manifest"
+    fsync_path "$dir" || die "failed to fsync offsite directory after immutable manifest append: $dir"
+}
+
+immutable_apply_chattr() {
+    local f
+    if ! command -v chattr >/dev/null 2>&1; then
+        warn "--offsite-chattr requested but chattr is unavailable; filesystem immutable (+i) flag not set (files remain mode 0444)"
+        return 0
+    fi
+    for f in "$@"; do
+        if chattr +i "$f" 2>/dev/null; then
+            info "chattr +i applied: $f"
+        else
+            warn "chattr +i failed or is unsupported for $f; filesystem immutable (+i) flag not set (file remains mode 0444)"
+        fi
+    done
+}
+
+run_kms_command() {
+    # $1=label $2=command string $3=key_id $4=stdin file $5=stdout file
+    # Returns 0 on exit 0; output size is checked by callers. stderr is
+    # captured to a private temp file and never printed (may be sensitive).
+    local label=$1 cmd=$2 key_id=$3 infile=$4 outfile=$5 stderr_file rc
+    stderr_file="$KMS_TMP_DIR/${label}.stderr"
+    : > "$outfile" || return 1
+    chmod 600 "$outfile" 2>/dev/null || true
+    set +e
+    ( ulimit -f 128 2>/dev/null || true; KMS_KEY_ID="$key_id" /bin/sh -c "$cmd" ) \
+        < "$infile" > "$outfile" 2> "$stderr_file"
+    rc=$?
+    set -e
+    rm -f -- "$stderr_file"
+    return "$rc"
+}
+
+verify_immutable_directory() {
+    local dir=$1 manifest="$1/$IMMUTABLE_MANIFEST_NAME"
+    local list path base
+    if [ -L "$dir" ]; then
+        die "immutable offsite directory is a symlink: $dir"
+    fi
+    if [ ! -d "$dir" ]; then
+        die "immutable offsite directory does not exist or is not a directory: $dir"
+    fi
+    if [ -L "$manifest" ]; then
+        die "immutable manifest is a symlink: $manifest"
+    fi
+    if [ ! -e "$manifest" ]; then
+        die "immutable manifest not found: $manifest"
+    fi
+    immutable_manifest_validate_entries "$dir"
+    list=$(find "$dir" -maxdepth 1 \( -name '*.dump' -o -name '*.dump.enc' \) -print 2>/dev/null | LC_ALL=C sort) || die "failed to enumerate immutable backups in $dir"
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        base=$(basename "$path")
+        case "$base" in
+            .*) continue ;;
+        esac
+        if ! grep -Fqx -- "$base" <<< "$IMMUTABLE_SEEN_BASES"; then
+            die "unaccounted backup file in immutable directory (not in immutable-manifest.tsv): $path"
+        fi
+    done <<EOF
+$list
+EOF
+    list=$(find "$dir" -maxdepth 1 \( -name '*.dump.sha256' -o -name '*.dump.meta' -o -name '*.dump.enc.sha256' -o -name '*.dump.enc.meta' \) -print 2>/dev/null | LC_ALL=C sort) || die "failed to enumerate immutable sidecars in $dir"
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        base=$(basename "$path")
+        case "$base" in
+            *.sha256) base=${base%.sha256} ;;
+            *.meta) base=${base%.meta} ;;
+        esac
+        if ! grep -Fqx -- "$base" <<< "$IMMUTABLE_SEEN_BASES"; then
+            die "unaccounted sidecar in immutable directory (not in immutable-manifest.tsv): $path"
+        fi
+    done <<EOF
+$list
+EOF
+    info "immutable verify OK: entries=$IMMUTABLE_ENTRY_COUNT dir=$dir"
 }
 
 while [ $# -gt 0 ]; do
@@ -287,6 +723,44 @@ while [ $# -gt 0 ]; do
             OFFSITE_PRUNE=1
             shift
             ;;
+        --offsite-prune)
+            OFFSITE_PRUNE=1
+            shift
+            ;;
+        --offsite-immutable)
+            OFFSITE_IMMUTABLE=1
+            shift
+            ;;
+        --offsite-chattr)
+            OFFSITE_CHATTR=1
+            shift
+            ;;
+        --offsite-verify-immutable)
+            VERIFY_IMMUTABLE=1
+            shift
+            ;;
+        --kms-wrap-command)
+            need_value "$1" "$#"
+            KMS_WRAP_COMMAND=$2
+            KMS_WRAP_ARG_SET=1
+            shift 2
+            ;;
+        --kms-wrap-command=*)
+            KMS_WRAP_COMMAND=${1#*=}
+            KMS_WRAP_ARG_SET=1
+            shift
+            ;;
+        --kms-key-id)
+            need_value "$1" "$#"
+            KMS_KEY_ID=$2
+            KMS_KEY_ARG_SET=1
+            shift 2
+            ;;
+        --kms-key-id=*)
+            KMS_KEY_ID=${1#*=}
+            KMS_KEY_ARG_SET=1
+            shift
+            ;;
         --dry-run|--check)
             DRY_RUN=1
             shift
@@ -322,6 +796,26 @@ done
 trap cleanup EXIT INT TERM
 
 # --- Validate arguments -----------------------------------------------------
+
+if ! OFFSITE_IMMUTABLE=$(normalize_bool "$OFFSITE_IMMUTABLE" BACKUP_OFFSITE_IMMUTABLE 2>/dev/null) || [ -z "$OFFSITE_IMMUTABLE" ]; then
+    usage_error "BACKUP_OFFSITE_IMMUTABLE must be boolean (0/1)"
+fi
+if ! OFFSITE_CHATTR=$(normalize_bool "$OFFSITE_CHATTR" BACKUP_OFFSITE_CHATTR 2>/dev/null) || [ -z "$OFFSITE_CHATTR" ]; then
+    usage_error "BACKUP_OFFSITE_CHATTR must be boolean (0/1)"
+fi
+
+if [ "$VERIFY_IMMUTABLE" -eq 1 ]; then
+    [ -n "$OFFSITE_DIR" ] || usage_error "--offsite-verify-immutable requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
+    if [ "$PRUNE" -eq 1 ] || [ "$OFFSITE_PRUNE" -eq 1 ]; then
+        usage_error "--offsite-verify-immutable cannot be combined with prune options"
+    fi
+    if [ ! -e "$OFFSITE_DIR" ] || [ ! -d "$OFFSITE_DIR" ]; then
+        die "offsite directory does not exist or is not a directory: $OFFSITE_DIR"
+    fi
+    VERIFY_DIR=$(cd "$OFFSITE_DIR" && pwd -P) || die "cannot resolve offsite directory: $OFFSITE_DIR"
+    verify_immutable_directory "$VERIFY_DIR"
+    exit 0
+fi
 
 [ -n "$DB" ] || usage_error "missing --db DB (or PGDATABASE)"
 [ -n "$OUTPUT_DIR" ] || usage_error "missing --output-dir DIR (or BACKUP_DIR)"
@@ -359,7 +853,20 @@ if [ -n "$OFFSITE_KEEP" ]; then
 fi
 
 if [ "$OFFSITE_PRUNE" -eq 1 ] && [ -z "$OFFSITE_DIR" ]; then
-    usage_error "--offsite-keep requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
+    usage_error "--offsite-prune/--offsite-keep requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
+fi
+
+if [ "$OFFSITE_IMMUTABLE" -eq 1 ] && [ -z "$OFFSITE_DIR" ]; then
+    usage_error "--offsite-immutable requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
+fi
+if [ "$OFFSITE_IMMUTABLE" -eq 1 ] && [ "$OFFSITE_PRUNE" -eq 1 ]; then
+    usage_error "--offsite-immutable is incompatible with --offsite-prune/--offsite-keep (immutable offsite objects are never deleted)"
+fi
+if [ "$OFFSITE_CHATTR" -eq 1 ] && [ "$OFFSITE_IMMUTABLE" -eq 0 ]; then
+    usage_error "--offsite-chattr requires --offsite-immutable"
+fi
+if [ "$OFFSITE_PRUNE" -eq 1 ] && [ -z "$OFFSITE_KEEP" ] && [ "$OFFSITE_IMMUTABLE" -eq 0 ]; then
+    usage_error "--offsite-prune requires --offsite-keep N (or BACKUP_OFFSITE_KEEP)"
 fi
 
 case "$ENCRYPT_MODE" in
@@ -367,16 +874,28 @@ case "$ENCRYPT_MODE" in
         if [ "$PASSPHRASE_ARG_SET" -eq 1 ]; then
             usage_error "--passphrase-file is only valid with --encrypt openssl-aes-256-cbc or auto"
         fi
+        if [ "$KMS_WRAP_ARG_SET" -eq 1 ]; then
+            usage_error "--kms-wrap-command is only valid with --encrypt kms-envelope or auto"
+        fi
+        if [ "$KMS_KEY_ARG_SET" -eq 1 ]; then
+            usage_error "--kms-key-id is only valid with --encrypt kms-envelope or auto"
+        fi
         if [ -n "$PASSPHRASE_FILE" ] && [ "$ENCRYPT_ARG_SET" -eq 0 ]; then
             usage_error "BACKUP_ENCRYPT_PASSPHRASE_FILE is set but encryption is disabled; set --encrypt openssl-aes-256-cbc or auto (or BACKUP_ENCRYPT)"
+        fi
+        if [ -n "$KMS_WRAP_COMMAND" ] && [ "$ENCRYPT_ARG_SET" -eq 0 ]; then
+            usage_error "BACKUP_KMS_WRAP_COMMAND is set but encryption is disabled; set --encrypt kms-envelope or auto (or BACKUP_ENCRYPT)"
         fi
         RESOLVED_ENCRYPT=none
         ;;
     auto)
-        if [ -z "$PASSPHRASE_FILE" ]; then
-            die "--encrypt auto requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE"
+        if [ -n "$KMS_WRAP_COMMAND" ]; then
+            RESOLVED_ENCRYPT=kms-envelope
+        elif [ -n "$PASSPHRASE_FILE" ]; then
+            RESOLVED_ENCRYPT=openssl-aes-256-cbc
+        else
+            die "--encrypt auto requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE (or --kms-wrap-command CMD / BACKUP_KMS_WRAP_COMMAND for kms-envelope)"
         fi
-        RESOLVED_ENCRYPT=openssl-aes-256-cbc
         ;;
     openssl-aes-256-cbc)
         if [ -z "$PASSPHRASE_FILE" ]; then
@@ -384,12 +903,31 @@ case "$ENCRYPT_MODE" in
         fi
         RESOLVED_ENCRYPT=openssl-aes-256-cbc
         ;;
+    kms-envelope)
+        if [ -z "$KMS_WRAP_COMMAND" ]; then
+            die "--encrypt kms-envelope requires --kms-wrap-command CMD or BACKUP_KMS_WRAP_COMMAND"
+        fi
+        RESOLVED_ENCRYPT=kms-envelope
+        ;;
     *)
-        usage_error "--encrypt must be one of: none, auto, openssl-aes-256-cbc"
+        usage_error "--encrypt must be one of: none, auto, openssl-aes-256-cbc, kms-envelope"
         ;;
 esac
 
-if [ "$RESOLVED_ENCRYPT" != none ]; then
+if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+    if [ "$PASSPHRASE_ARG_SET" -eq 1 ]; then
+        usage_error "--passphrase-file is not valid with --encrypt kms-envelope (use --kms-wrap-command)"
+    fi
+    case "$KMS_KEY_ID" in
+        ''|*[!A-Za-z0-9._:@-]*)
+            usage_error "--kms-key-id/BACKUP_KMS_KEY_ID must be a non-empty identifier [A-Za-z0-9._:@-]+"
+            ;;
+    esac
+    if [ "${#KMS_KEY_ID}" -gt 256 ]; then
+        usage_error "--kms-key-id/BACKUP_KMS_KEY_ID is too long (max 256 characters)"
+    fi
+    KEY_ID_IMMUTABLE=$KMS_KEY_ID
+elif [ "$RESOLVED_ENCRYPT" = openssl-aes-256-cbc ]; then
     [ -e "$PASSPHRASE_FILE" ] || die "passphrase file does not exist: $PASSPHRASE_FILE"
     [ -f "$PASSPHRASE_FILE" ] || die "passphrase file is not a regular file: $PASSPHRASE_FILE"
     [ -r "$PASSPHRASE_FILE" ] || die "passphrase file is not readable: $PASSPHRASE_FILE"
@@ -398,12 +936,7 @@ if [ "$RESOLVED_ENCRYPT" != none ]; then
         die "passphrase file first line is empty: $PASSPHRASE_FILE"
     fi
     unset PASSPHRASE_FIRST_LINE
-    KEY_MODE=""
-    if stat -c '%a' "$PASSPHRASE_FILE" >/dev/null 2>&1; then
-        KEY_MODE=$(stat -c '%a' "$PASSPHRASE_FILE" 2>/dev/null || true)
-    elif stat -f '%Lp' "$PASSPHRASE_FILE" >/dev/null 2>&1; then
-        KEY_MODE=$(stat -f '%Lp' "$PASSPHRASE_FILE" 2>/dev/null || true)
-    fi
+    KEY_MODE=$(file_mode "$PASSPHRASE_FILE" 2>/dev/null || true)
     if [ -n "$KEY_MODE" ]; then
         case "$KEY_MODE" in
             *00) ;;
@@ -413,6 +946,9 @@ if [ "$RESOLVED_ENCRYPT" != none ]; then
                 ;;
         esac
     fi
+    KEY_ID_IMMUTABLE=none
+else
+    KEY_ID_IMMUTABLE=none
 fi
 
 if [ -n "$COMPRESS" ]; then
@@ -544,6 +1080,14 @@ if [ -n "$OFFSITE_DIR" ]; then
     fi
 fi
 
+if [ "$OFFSITE_IMMUTABLE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+    if [ -e "$OFFSITE_OUT_DIR/$IMMUTABLE_MANIFEST_NAME" ] || [ -L "$OFFSITE_OUT_DIR/$IMMUTABLE_MANIFEST_NAME" ]; then
+        # Validate existing append-only manifest and fail on conflicting record
+        # before any offsite file is modified.
+        immutable_manifest_validate_entries "$OFFSITE_OUT_DIR"
+    fi
+fi
+
 # --- Build connection arguments --------------------------------------------
 
 CONN_ARGS=()
@@ -603,13 +1147,21 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ -n "$COMPRESS" ]; then
         info "dry-run: compression=$COMPRESS"
     fi
-    if [ "$RESOLVED_ENCRYPT" != none ]; then
+    if [ "$RESOLVED_ENCRYPT" = openssl-aes-256-cbc ]; then
         info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (streamed to ciphertext; passphrase file configured, value not printed)"
+    elif [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME (random 32-byte DEK wrapped by configured operator command; command not printed)"
     fi
     if [ -n "$OFFSITE_DIR" ]; then
         info "dry-run: would replicate verified backup ($BASE + .sha256, .meta) to offsite directory: $OFFSITE_OUT_DIR"
         if [ "$RESOLVED_ENCRYPT" = none ]; then
-            info "dry-run: warning: offsite copy would be unencrypted (use --encrypt openssl-aes-256-cbc)"
+            info "dry-run: warning: offsite copy would be unencrypted (use --encrypt openssl-aes-256-cbc or kms-envelope)"
+        fi
+        if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
+            info "dry-run: offsite immutable mode: verified backup, .sha256 and .meta will be chmod 0444, directory fsynced, and record appended to $IMMUTABLE_MANIFEST_NAME (format=$IMMUTABLE_FORMAT)"
+            if [ "$OFFSITE_CHATTR" -eq 1 ]; then
+                info "dry-run: --offsite-chattr requested: chattr +i will be attempted on immutable files (warns honestly if unsupported)"
+            fi
         fi
     fi
     if [ "$PRUNE" -eq 1 ]; then
@@ -622,17 +1174,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # --- Take the backup --------------------------------------------------------
-
-sha256_file() {
-    local file=$1
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$file" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$file" | awk '{print $1}'
-    else
-        die "neither sha256sum nor shasum is available"
-    fi
-}
 
 START_EPOCH=$(date +%s)
 STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -656,21 +1197,73 @@ else
     if [ -n "$COMPRESS" ]; then
         DUMP_ARGS=(--compress="$COMPRESS" "${DUMP_ARGS[@]}")
     fi
-    info "dumping database '$DB' to $DUMP_PATH (encrypted: $RESOLVED_ENCRYPT)"
-    set +e
-    "$PG_DUMP" "${DUMP_ARGS[@]}" | "$OPENSSL_BIN" enc -aes-256-cbc -salt \
-        -pbkdf2 -iter "$ENC_KDF_ITER" -md "$ENC_KDF_DIGEST" \
-        -pass "file:$PASSPHRASE_FILE" -out "$PARTIAL_FILE"
-    pipe_status=("${PIPESTATUS[@]}")
-    set -e
-    if [ "${pipe_status[0]}" -ne 0 ]; then
-        die "pg_dump failed; partial encrypted dump removed"
-    fi
-    if [ "${pipe_status[1]}" -ne 0 ]; then
-        die "encryption failed; partial encrypted dump removed"
-    fi
-    if [ ! -s "$PARTIAL_FILE" ]; then
-        die "encryption produced an empty encrypted dump; aborting"
+    if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+        KMS_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-backup-kms.XXXXXX") \
+            || die "cannot create private KMS temporary directory"
+        chmod 700 "$KMS_TMP_DIR" || die "cannot secure private KMS temporary directory"
+        KMS_DEK_FILE="$KMS_TMP_DIR/dek.bin"
+        dd if=/dev/urandom of="$KMS_DEK_FILE" bs=32 count=1 2>/dev/null \
+            || die "failed to generate random 32-byte DEK from /dev/urandom"
+        chmod 600 "$KMS_DEK_FILE" || die "cannot secure KMS DEK temporary file"
+        KMS_DEK_BYTES=$(wc -c < "$KMS_DEK_FILE" | tr -d ' ')
+        if [ "$KMS_DEK_BYTES" != 32 ]; then
+            die "random DEK generation failed (expected 32 bytes, got $KMS_DEK_BYTES)"
+        fi
+        DEK_HEX=$(od -An -tx1 -v "$KMS_DEK_FILE" | tr -d ' \n')
+        case "$DEK_HEX" in
+            ''|*[!0-9a-f]*) die "failed to encode DEK as hex" ;;
+        esac
+        if [ "${#DEK_HEX}" -ne 64 ]; then
+            die "DEK hex encoding has unexpected length ${#DEK_HEX}"
+        fi
+        KMS_WRAPPED_FILE="$KMS_TMP_DIR/wrapped.bin"
+        if ! run_kms_command wrap "$KMS_WRAP_COMMAND" "$KMS_KEY_ID" "$KMS_DEK_FILE" "$KMS_WRAPPED_FILE"; then
+            die "kms wrap command failed (key_id=$KMS_KEY_ID); no backup published"
+        fi
+        WRAPPED_BYTES=$(wc -c < "$KMS_WRAPPED_FILE" | tr -d ' ')
+        if [ -z "$WRAPPED_BYTES" ] || [ "$WRAPPED_BYTES" -lt 1 ] || [ "$WRAPPED_BYTES" -gt 16384 ]; then
+            die "kms wrap command returned invalid wrapped-key size '$WRAPPED_BYTES' bytes (expected 1..16384); no backup published"
+        fi
+        WRAPPED_DEK_B64=$("$OPENSSL_BIN" base64 -A -in "$KMS_WRAPPED_FILE" 2>/dev/null) \
+            || die "failed to base64-encode wrapped DEK"
+        case "$WRAPPED_DEK_B64" in
+            ''|*[!A-Za-z0-9+/=]*) die "wrapped DEK base64 encoding failed" ;;
+        esac
+        info "dumping database '$DB' to $DUMP_PATH (encrypted: $RESOLVED_ENCRYPT key_id=$KMS_KEY_ID)"
+        set +e
+        "$PG_DUMP" "${DUMP_ARGS[@]}" | "$OPENSSL_BIN" enc -aes-256-cbc -salt \
+            -pbkdf2 -iter "$ENC_KDF_ITER" -md "$ENC_KDF_DIGEST" \
+            -pass fd:3 -out "$PARTIAL_FILE" \
+            3< <(printf '%s\n' "$DEK_HEX")
+        pipe_status=("${PIPESTATUS[@]}")
+        set -e
+        unset DEK_HEX
+        if [ "${pipe_status[0]}" -ne 0 ]; then
+            die "pg_dump failed; partial encrypted dump removed"
+        fi
+        if [ "${pipe_status[1]}" -ne 0 ]; then
+            die "encryption failed; partial encrypted dump removed"
+        fi
+        if [ ! -s "$PARTIAL_FILE" ]; then
+            die "encryption produced an empty encrypted dump; aborting"
+        fi
+    else
+        info "dumping database '$DB' to $DUMP_PATH (encrypted: $RESOLVED_ENCRYPT)"
+        set +e
+        "$PG_DUMP" "${DUMP_ARGS[@]}" | "$OPENSSL_BIN" enc -aes-256-cbc -salt \
+            -pbkdf2 -iter "$ENC_KDF_ITER" -md "$ENC_KDF_DIGEST" \
+            -pass "file:$PASSPHRASE_FILE" -out "$PARTIAL_FILE"
+        pipe_status=("${PIPESTATUS[@]}")
+        set -e
+        if [ "${pipe_status[0]}" -ne 0 ]; then
+            die "pg_dump failed; partial encrypted dump removed"
+        fi
+        if [ "${pipe_status[1]}" -ne 0 ]; then
+            die "encryption failed; partial encrypted dump removed"
+        fi
+        if [ ! -s "$PARTIAL_FILE" ]; then
+            die "encryption produced an empty encrypted dump; aborting"
+        fi
     fi
 fi
 
@@ -721,39 +1314,31 @@ DURATION=$((END_EPOCH - START_EPOCH))
         printf 'kdf_digest=%s\n' "$ENC_KDF_DIGEST"
         printf 'salted=yes\n'
         printf 'plaintext_format=pg_dump-custom\n'
+        if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+            printf 'kms_wrap_scheme=%s\n' "$KMS_WRAP_SCHEME"
+            printf 'kms_key_id=%s\n' "$KMS_KEY_ID"
+            printf 'wrapped_dek=%s\n' "$WRAPPED_DEK_B64"
+        fi
     fi
 } > "$DUMP_PATH.meta" || die "cannot write metadata file"
 
+if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+    unset WRAPPED_DEK_B64
+    if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
+        rm -rf -- "$KMS_TMP_DIR"
+    fi
+    KMS_TMP_DIR=""
+fi
+
 info "backup complete: $DUMP_PATH"
-if [ "$RESOLVED_ENCRYPT" != none ]; then
+if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME (sha256 over ciphertext; DEK not logged)"
+elif [ "$RESOLVED_ENCRYPT" != none ]; then
     info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (sha256 over ciphertext)"
 fi
 info "sha256=$SHA256 bytes=$DUMP_BYTES duration=${DURATION}s"
 
 # --- Optional verified offsite replication ---------------------------------
-
-fsync_path() {
-    local path=$1
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$path" <<'PY' || return 1
-import os
-import sys
-
-path = sys.argv[1]
-flags = os.O_RDONLY
-if hasattr(os, "O_DIRECTORY") and os.path.isdir(path):
-    flags |= os.O_DIRECTORY
-fd = os.open(path, flags)
-try:
-    os.fsync(fd)
-finally:
-    os.close(fd)
-PY
-    elif command -v sync >/dev/null 2>&1; then
-        sync >/dev/null 2>&1 || return 1
-    fi
-    return 0
-}
 
 offsite_copy_verified() {
     local src=$1 dest=$2 expected_sha=$3 label=$4 tmp actual
@@ -808,7 +1393,10 @@ offsite_copy_verified() {
 
 if [ -n "$OFFSITE_DIR" ]; then
     if [ "$RESOLVED_ENCRYPT" = none ]; then
-        printf '%s: warning: offsite copy is unencrypted; consider --encrypt openssl-aes-256-cbc\n' "$SCRIPT_NAME" >&2
+        printf '%s: warning: offsite copy is unencrypted; consider --encrypt openssl-aes-256-cbc or kms-envelope\n' "$SCRIPT_NAME" >&2
+    fi
+    if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
+        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE"
     fi
     info "replicating backup to offsite directory: $OFFSITE_OUT_DIR"
     SHA_SIDECAR_SHA=$(sha256_file "$DUMP_PATH.sha256") || die "failed to compute sha256 of checksum sidecar"
@@ -831,6 +1419,21 @@ if [ -n "$OFFSITE_DIR" ]; then
         "$VERIFIED_AT" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$OUT_DIR" >> "$MANIFEST" \
         || die "cannot record offsite replication status in manifest: $MANIFEST"
     fsync_path "$MANIFEST" || die "failed to fsync offsite manifest: $MANIFEST"
+    if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
+        ensure_readonly_file "$OFFSITE_OUT_DIR/$BASE"
+        ensure_readonly_file "$OFFSITE_OUT_DIR/$BASE.sha256"
+        ensure_readonly_file "$OFFSITE_OUT_DIR/$BASE.meta"
+        fsync_path "$OFFSITE_OUT_DIR" || die "failed to fsync offsite directory after chmod 0444"
+        if [ "$IMMUTABLE_RECORD_EXISTS" -eq 0 ]; then
+            immutable_append_record "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "0444"
+        else
+            info "immutable manifest record already present for $BASE; not appending duplicate"
+        fi
+        if [ "$OFFSITE_CHATTR" -eq 1 ]; then
+            immutable_apply_chattr "$OFFSITE_OUT_DIR/$BASE" "$OFFSITE_OUT_DIR/$BASE.sha256" "$OFFSITE_OUT_DIR/$BASE.meta"
+        fi
+        info "offsite immutable copy recorded: $OFFSITE_OUT_DIR/$BASE (mode=0444 sha256=$SHA256 bytes=$DUMP_BYTES encryption=$RESOLVED_ENCRYPT key_id=$KEY_ID_IMMUTABLE manifest=$IMMUTABLE_MANIFEST_NAME)"
+    fi
     info "offsite copy verified: $OFFSITE_OUT_DIR/$BASE (sha256=$SHA256 bytes=$DUMP_BYTES encryption=$RESOLVED_ENCRYPT status=verified)"
 fi
 
@@ -838,7 +1441,7 @@ fi
 
 prune_backups() {
     local dir=$1 keep=$2 label=$3
-    local list candidate base candidate_dir count=0
+    local list candidate base candidate_dir count=0 readonly_set=0 pf pmode
     list=$(find "$dir" -maxdepth 1 -type f \
         \( -name "${SAFE_DB}_*.dump" -o -name "${SAFE_DB}_*.dump.enc" \) \
         -print | LC_ALL=C sort -r) || die "failed to enumerate backups for pruning in $dir"
@@ -868,6 +1471,27 @@ prune_backups() {
             candidate_dir=$(cd "$(dirname "$candidate")" && pwd -P) || die "cannot resolve candidate directory for $candidate"
             if [ "$candidate_dir" != "$dir" ]; then
                 die "refusing to prune file outside backup directory: $candidate"
+            fi
+            readonly_set=0
+            for pf in "$candidate" "${candidate}.sha256" "${candidate}.meta"; do
+                if [ -L "$pf" ]; then
+                    readonly_set=1
+                    continue
+                fi
+                if [ -e "$pf" ]; then
+                    pmode=$(file_mode "$pf") || die "cannot stat candidate for pruning: $pf"
+                    if ! mode_has_write_bits "$pmode"; then
+                        readonly_set=1
+                    fi
+                fi
+            done
+            if [ "$readonly_set" -eq 1 ]; then
+                if [ "$label" = local ]; then
+                    info "skipping read-only backup during prune: $base"
+                else
+                    info "skipping read-only $label backup during prune: $base"
+                fi
+                continue
             fi
             rm -f -- "$candidate" "${candidate}.sha256" "${candidate}.meta" || die "failed to prune $candidate"
             if [ "$label" = local ]; then

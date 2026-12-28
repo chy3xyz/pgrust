@@ -26,6 +26,8 @@ HISTORY_SCHEMA="pgrust-backup-cadence-history-v1"
 LOCAL_DIR=${BACKUP_DIR:-}
 OFFSITE_DIR=${BACKUP_OFFSITE_DIR:-}
 PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
+KMS_UNWRAP_COMMAND=${BACKUP_KMS_UNWRAP_COMMAND:-}
+KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-}
 PG_BIN=${PG_BIN:-}
 MODE=${RESTORE_DRILL_MODE:-local}
 DOCKER_IMAGE=${RESTORE_DRILL_IMAGE:-postgres:18}
@@ -159,6 +161,14 @@ Backup inputs:
                           backups (or BACKUP_ENCRYPT_PASSPHRASE_FILE). Only the
                           path is passed to OpenSSL/restore_drill.sh; the value
                           is never printed, logged, or put in reports/argv.
+  --kms-unwrap-command CMD
+                          KMS/HSM unwrap command for kms-envelope backups (or
+                          BACKUP_KMS_UNWRAP_COMMAND); passed to
+                          restore_drill.sh (operator-provided /bin/sh -c CMD;
+                          wrapped key on stdin, raw 32-byte DEK on stdout).
+  --kms-key-id ID         Expected KMS key id for kms-envelope backups (or
+                          BACKUP_KMS_KEY_ID); passed to restore_drill.sh and
+                          must match metadata kms_key_id.
   --max-age-seconds N     Fail if the newest backup is older than N seconds.
                           Default 86400 (or BACKUP_CADENCE_MAX_AGE_SECONDS /
                           BACKUP_CADENCE_MAX_RPO_SECONDS).
@@ -354,6 +364,24 @@ while [ $# -gt 0 ]; do
             ;;
         --passphrase-file=*)
             PASSPHRASE_FILE=${1#*=}
+            shift
+            ;;
+        --kms-unwrap-command)
+            need_value "$1" "$#"
+            KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --kms-unwrap-command=*)
+            KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --kms-key-id)
+            need_value "$1" "$#"
+            KMS_KEY_ID=$2
+            shift 2
+            ;;
+        --kms-key-id=*)
+            KMS_KEY_ID=${1#*=}
             shift
             ;;
         --require-encryption)
@@ -1013,8 +1041,8 @@ check_file_security() {
     esac
     mode_num=$((8#$mode))
     if [ "$strict_mode" -eq 1 ]; then
-        if [ $((mode_num & 8#077)) -ne 0 ]; then
-            fail_check "$check_name" "insecure permissions $mode for $path (expected no group/other access; mode 0600/0400)"
+        if [ $((mode_num & 8#077)) -ne 0 ] && [ "$mode" != "444" ] && [ "$mode" != "0444" ]; then
+            fail_check "$check_name" "insecure permissions $mode for $path (expected no group/other access; mode 0600/0400/0444)"
             PERMISSIONS_OK=0
             return 1
         fi
@@ -1096,6 +1124,7 @@ verify_meta() {
     local dir=$1 base=$2 label=$3 expected_sha=$4 expected_bytes=$5
     local path="$dir/$base.meta"
     local fmt file bytes sha enc cipher kdf kdf_iter kdf_digest created db meta_set_ok sha_lc
+    local kms_scheme kms_key kms_wrapped
     meta_set_ok=1
     META_SET_OK=1
     META_ENCRYPTION=""
@@ -1138,6 +1167,9 @@ verify_meta() {
     kdf_digest=$(sed -n 's/^kdf_digest=//p' "$path" | head -n 1 | tr -d '\r')
     created=$(sed -n 's/^created_at_utc=//p' "$path" | head -n 1 | tr -d '\r')
     db=$(sed -n 's/^database=//p' "$path" | head -n 1 | tr -d '\r')
+    kms_scheme=$(sed -n 's/^kms_wrap_scheme=//p' "$path" | head -n 1 | tr -d '\r')
+    kms_key=$(sed -n 's/^kms_key_id=//p' "$path" | head -n 1 | tr -d '\r')
+    kms_wrapped=$(sed -n 's/^wrapped_dek=//p' "$path" | head -n 1 | tr -d '\r')
     META_ENCRYPTION=$enc
     META_CREATED_AT=$created
     META_DATABASE=$db
@@ -1181,10 +1213,32 @@ verify_meta() {
     fi
     case "$base" in
         *.dump.enc)
-            if [ "$enc" != "openssl-aes-256-cbc" ]; then
-                fail_check "$label-meta-encryption" "encrypted dump metadata has encryption='$enc' (expected openssl-aes-256-cbc): $path"
-                meta_set_ok=0
-            fi
+            case "$enc" in
+                openssl-aes-256-cbc)
+                    ;;
+                kms-envelope)
+                    if [ "$kms_scheme" != "operator-command-v1" ]; then
+                        fail_check "$label-meta-kms-scheme" "kms-envelope metadata has kms_wrap_scheme='$kms_scheme' (expected operator-command-v1): $path"
+                        meta_set_ok=0
+                    fi
+                    case "$kms_key" in
+                        ''|*[!A-Za-z0-9._:@-]*)
+                            fail_check "$label-meta-kms-key" "kms-envelope metadata has missing/invalid kms_key_id: $path"
+                            meta_set_ok=0
+                            ;;
+                    esac
+                    case "$kms_wrapped" in
+                        ''|*[!A-Za-z0-9+/=]*)
+                            fail_check "$label-meta-kms-wrapped" "kms-envelope metadata has missing/invalid wrapped_dek: $path"
+                            meta_set_ok=0
+                            ;;
+                    esac
+                    ;;
+                *)
+                    fail_check "$label-meta-encryption" "encrypted dump metadata has encryption='$enc' (expected openssl-aes-256-cbc or kms-envelope): $path"
+                    meta_set_ok=0
+                    ;;
+            esac
             if [ "$cipher" != "aes-256-cbc" ]; then
                 fail_check "$label-meta-cipher" "encrypted dump metadata has cipher='$cipher' (expected aes-256-cbc): $path"
                 meta_set_ok=0
@@ -1293,7 +1347,7 @@ verify_backup_set() {
         SET_CREATED_AT=$META_CREATED_AT
         SET_DATABASE=$META_DATABASE
     fi
-    if [ -n "$META_ENCRYPTION" ] && [ "$META_ENCRYPTION" != "none" ] && [ "$SET_ENCRYPTED" -eq 0 ]; then
+    if [ -n "$META_ENCRYPTION" ] && [ "$META_ENCRYPTION" != "none" ]; then
         SET_ENCRYPTED=1
         SET_ENCRYPTION=$META_ENCRYPTION
     fi
@@ -1612,13 +1666,24 @@ if [ -n "$PRIMARY_BASE" ]; then
     fi
 fi
 
-# Encrypted backup requires a passphrase for full restore (and dry-run check);
-# verify-only can validate ciphertext integrity without the key.
-if [ -n "$PRIMARY_BASE" ] && [ "$PRIMARY_ENCRYPTED" -eq 1 ] && [ -z "$PASSPHRASE_FILE" ]; then
-    if [ "$VERIFY_ONLY" -eq 1 ]; then
-        warn_check "passphrase-not-required" "encrypted backup selected; --verify-only validates ciphertext metadata/checksum without decrypting"
-    else
-        fail_check "passphrase-required" "encrypted backup requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE"
+# Encrypted backup requires passphrase (OpenSSL) or KMS unwrap command
+# (kms-envelope) for full restore and dry-run checks; verify-only can validate
+# ciphertext integrity without the key.
+if [ -n "$PRIMARY_BASE" ] && [ "$PRIMARY_ENCRYPTED" -eq 1 ]; then
+    if [ "$PRIMARY_ENCRYPTION" = "kms-envelope" ]; then
+        if [ -z "$KMS_UNWRAP_COMMAND" ]; then
+            if [ "$VERIFY_ONLY" -eq 1 ]; then
+                warn_check "kms-unwrap-not-required" "kms-envelope backup selected; --verify-only validates ciphertext metadata/checksum without unwrapping"
+            else
+                fail_check "kms-unwrap-required" "kms-envelope backup requires --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND"
+            fi
+        fi
+    elif [ -z "$PASSPHRASE_FILE" ]; then
+        if [ "$VERIFY_ONLY" -eq 1 ]; then
+            warn_check "passphrase-not-required" "encrypted backup selected; --verify-only validates ciphertext metadata/checksum without decrypting"
+        else
+            fail_check "passphrase-required" "encrypted backup requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE"
+        fi
     fi
 fi
 
@@ -1638,7 +1703,14 @@ build_restore_args() {
         fi
     fi
     RESTORE_ARGS+=(--require-checksum)
-    if [ -n "$PASSPHRASE_FILE" ]; then
+    if [ "$PRIMARY_ENCRYPTION" = "kms-envelope" ]; then
+        if [ -n "$KMS_UNWRAP_COMMAND" ]; then
+            RESTORE_ARGS+=(--kms-unwrap-command "$KMS_UNWRAP_COMMAND")
+        fi
+        if [ -n "$KMS_KEY_ID" ]; then
+            RESTORE_ARGS+=(--kms-key-id "$KMS_KEY_ID")
+        fi
+    elif [ -n "$PASSPHRASE_FILE" ]; then
         RESTORE_ARGS+=(--passphrase-file "$PASSPHRASE_FILE")
     fi
     RESTORE_ARGS+=(--mode "$MODE")
