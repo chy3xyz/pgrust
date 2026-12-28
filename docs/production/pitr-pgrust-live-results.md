@@ -2968,3 +2968,63 @@ PostgreSQL 18 remains the production PITR path.
   scheduled cadence/timer firing, or promoted-target `--wal-dir` checksum
   binding; encrypted helpers are not wired into `pitr_drill.sh`/
   `pitr_cadence.sh`/`backup_cadence.sh`.
+
+## W222 encrypted PITR cadence verification (2026-12-28)
+
+Scope: automated verification and recorded native-PostgreSQL-18 encrypted PITR
+cadence using `scripts/ops/pitr_encrypted_cadence.sh` (wrapping W210
+`wal_archive_crypt.sh` + W214 `basebackup_crypt.sh`, with W219 `.pgrc`
+verify-only compatibility), offline `scripts/ops/test_pitr_encrypted_cadence.sh`,
+and `deploy/backup/pgrust-pitr-encrypted-verify.service` and `deploy/backup/pgrust-pitr-encrypted-verify.timer`. This is the
+native PostgreSQL 18 encrypted path; pgrust-source full encrypted PITR cadence
+remains gated/experimental (`production_supported=false` for pgrust-source
+modes) and pgrust remains `v0.4-beta`; existing `pitr_drill.sh`/
+`pitr_cadence.sh` are unchanged.
+
+- **Offline:** `scripts/ops/test_pitr_encrypted_cadence.sh` **209 passed,
+  0 failed** (bash 3.2/bash -n + shellcheck 0.12.0 clean): help/usage rc2
+  refusals, passphrase mode/symlink/empty checks, missing tool/script checks,
+  check/dry-run no-write/no-restore assertions, verify-only report/history
+  schema/0600/preexisting-line preservation, secret sweep, age/RPO stale and
+  future plus malformed/missing manifests, `.pgrc` verify-only
+  (`pgrc_part_count`), full stub PITR orchestration/restore config/
+  restore_command script/offsite args/targets/cleanup, restore/rows/checksum/
+  SQL/timeline/history negatives, timeout/RTO budget, non-empty work-dir
+  refusal, and static deploy unit/env markers. `systemd-analyze verify
+  --man=false` reported no warnings in a disposable `postgres:18` container;
+  units were not installed/enabled/fired.
+- **Live:** disposable `postgres:18 --network none --user postgres` arm64
+  (PostgreSQL 18.7, OpenSSL 3.5.10) native PG18 source with W210 encrypted
+  `archive_command` + immutable WAL offsite and W214 encrypted basebackup
+  (24,657,952 B local/offsite, offsite mode 0444, immutable offsite manifest)
+  + immutable basebackup offsite; 5 encrypted WAL entries (4 segments +
+  `.backup` history). `verify-only` PASS (age 8s, RPO 3s); full encrypted PITR
+  T1/T2 PASS with marker assertions (`before_backup`/`before_target` only at
+  T1; `after_target` added at T2; `post_target`/`post_switch` excluded),
+  `public.items` 20 rows, promoted timeline 2, RTO 2s each (recovery 1s each);
+  reports atomic mode-0600 and history 6 lines (3 PASS/3 FAIL, mode 0600).
+  10 fail-closed negative invocations exited 1 with cleanup: wrong passphrase
+  (no target started), corrupt/missing/tampered encrypted basebackup
+  object/manifest, corrupt/missing/tampered WAL object/manifest, missing marker
+  assertion, stale age/RPO (`max=0`), and timeout recovery (fetch-hang shim).
+  Secret sweep PASS; no disposable work dirs/processes remained. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w222-encrypted-pitr-cadence/`.
+- **Report/scope semantics:** report schema
+  `pgrust-encrypted-pitr-cadence-report-v1`, history schema
+  `pgrust-encrypted-pitr-cadence-history-v1`; reports carry
+  `experimental=false`, `production_supported=true` scoped to
+  `native-pg18-encrypted-pitr-cadence`, `encryption` (`aead=false`, `kms=false`,
+  `key_id=none`), separate offsite `basebackup_dir`/`wal_dir` +
+  `immutable`/`local_only=true`/`worm=false`, and an explicit `limitations`
+  list. Passphrase values never appear in argv/logs/reports/history.
+- **Limits/gaps:** passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256
+  (no AEAD/MAC authentication, no KMS/HSM hook, no automatic key rotation;
+  shared passphrase file for basebackup + WAL); separate local mode-0444/
+  append-only immutable offsites are not cloud object-lock/WORM or remote
+  transport; reports/history are local files unless shipped to central
+  alerting; timer was statically validated only, not installed or fired on a
+  systemd host; small single-host arm64 fixture RTO/RPO (1s) is not a
+  production SLA; no x86_64/hosted CI/large-scale validation; `.pgrc`
+  verify-only compatibility only, full pgrust-source encrypted cadence remains
+  gated/experimental; existing `pitr_drill.sh`/`pitr_cadence.sh`/
+  `backup_cadence.sh` unchanged and no pgrust Rust change.
