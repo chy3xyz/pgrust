@@ -5,7 +5,11 @@
 # PITR cadence timers). Persistent=true runs a missed drill once after
 # boot/maintenance. Operators may relax to weekly or add a second --verify-only
 # unit; this timer performs the full encrypted disposable restore and records
-# RTO/RPO in pitr-encrypted-cadence-history.jsonl.
+# RTO/RPO in pitr-encrypted-cadence-history.jsonl. The default unit runs the
+# native PostgreSQL 18 encrypted path; the optional gated pgrust-source mode
+# (--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR) is experimental
+# (production_supported=false) and requires an explicit PITR_ENCRYPTED_ARGS
+# opt-in.
 [Unit]
 Description=Daily pgrust encrypted PITR/WAL-archive cadence verification and recorded encrypted PITR drill
 Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md

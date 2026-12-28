@@ -112,7 +112,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
 | `pitr_cadence.sh` | Scheduled/recorded PITR cadence: discovers newest plain/tar basebackup set, verifies `backup_manifest` (official `pg_verifybackup` or built-in JSON/checksum helper), checks backup age/RPO and manifest WAL-Ranges, validates WAL archive names/continuity/timeline history/unique segments/freshness with `pg_waldump`, then optionally runs `pitr_drill.sh --offline` to restore into a disposable PG18 target, verify assertions, measure wall-clock RTO, check temp cleanup, and emit JSON/Markdown reports plus append-only JSONL history. Gated experimental `--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR` (W190, §5.5) validates a pgrust artifact, WALGEN stamps and `.pgrc` parts, then runs the offline pgrust->pgrust self-restore; never production evidence | `--check` / `--dry-run`: validates artifacts/archive/RPO and prints the plan; no server, reports, history, or work dir; `--verify-only` skips the drill | `0` PASS, `1` verification/drill failure, `2` usage error, `3` gated (`--mode pgrust` without `--experimental-pgrust-pitr`) |
-| `pitr_encrypted_cadence.sh` | Encrypted PITR cadence (W222): verifies encrypted basebackup (`basebackup_crypt.sh verify`) and encrypted WAL archive (`wal_archive_crypt.sh verify`), optional separate local immutable-style basebackup/WAL offsite dirs, manifest age/RPO limits, then optionally restores the encrypted basebackup via `basebackup_crypt.sh restore` and recovers through a disposable native PostgreSQL 18 target whose `restore_command` calls `wal_archive_crypt.sh fetch`; verifies table/row/checksum/SQL assertions and promoted timeline, measures wall-clock RTO, checks disposable cleanup, and writes mode-0600 JSON/Markdown reports plus append-only JSONL history (`pgrust-encrypted-pitr-cadence-report-v1` / `pgrust-encrypted-pitr-cadence-history-v1`); `--verify-only` accepts W219 pgrust `.pgrc` archive-part records as opaque entries (`wal_archive.pgrc_part_count`), while full drill is native PG18 encrypted path only | `--check` / `--dry-run`: validates arguments, encrypted artifacts/manifests/offsite, age/RPO, passphrase file metadata, tools and prints plan; no restore, server, work dir, reports, or history written; `--verify-only` skips restore but records reports/history | `0` PASS, `1` verification/drill failure, `2` usage error |
+| `pitr_encrypted_cadence.sh` | Encrypted PITR cadence (W222, native default): verifies encrypted basebackup (`basebackup_crypt.sh verify`) and encrypted WAL archive (`wal_archive_crypt.sh verify`), optional separate local immutable-style basebackup/WAL offsite dirs, manifest age/RPO limits, then optionally restores the encrypted basebackup via `basebackup_crypt.sh restore` and recovers through a disposable native PostgreSQL 18 target whose `restore_command` calls `wal_archive_crypt.sh fetch`; verifies table/row/checksum/SQL assertions and promoted timeline, measures wall-clock RTO, checks disposable cleanup, and writes mode-0600 JSON/Markdown reports plus append-only JSONL history (`pgrust-encrypted-pitr-cadence-report-v1` / `pgrust-encrypted-pitr-cadence-history-v1`). W227 adds explicitly gated experimental `--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR`: validates pgrust artifact binaries/share + `pg_checksums`, structurally validates/counts W219 pgrust `.pgrc` archive parts (`--expect-pgrc-archive-parts N`), recovers through a disposable pgrust target with `pgrust-target`/`pg-checksums` checks, and marks reports/history `experimental=true`, `production_supported=false`, `source_flavor=pgrust`, gate fields (never production evidence); native mode stays the supported PG18 encrypted path and native report/history values are preserved | `--check` / `--dry-run`: validates arguments, encrypted artifacts/manifests/offsite, pgrust artifact when selected, age/RPO, passphrase file metadata, tools and prints plan; no restore, server, work dir, reports, or history written; `--verify-only` skips restore but records reports/history (works for native and gated pgrust inputs) | `0` PASS, `1` verification/drill failure, `2` usage error, `3` gated (`--mode pgrust` without `--experimental-pgrust-pitr`) |
 | `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection (skipped with `--offline --basebackup`), WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
 | `walgen_lifecycle_drill.sh` | Disposable pgrcolumnar WALGEN lifecycle, hot-standby streaming, pause/SIGKILL failover and recovery-negative drill (official PG18 `pg_basebackup`/`pg_verifybackup` + pgrust standby); gated promotion via `--experimental-pgrust-promote` | `--check`/`--dry-run`: validates artifact/PG18 tools/versions/ports/work dir and prints plan; no server, writes nothing | `0` success (or `--check`/`--no-promote`), `1` runtime/validation error, `2` usage error, `3` promotion gated |
 | `walgen_fault_repair_drill.sh` | Disposable pgrust WALGEN publish fault-injection + offline `--repair-walgen` drill (fault shim one-shot errors; old stamp preserved pre-rename, tmp cleanup/stale-tmp refusal, post-rename dir-fsync rerun idempotent; JSON report validated fail-closed) | `--check`/`--dry-run`: validates options/artifact/pg_checksums `--repair-walgen`/shim/ports/work dir/JSON report path and prints plan; no server, writes nothing | `0` success (or `--check`), `1` runtime/validation failure, `2` usage error |
@@ -1291,11 +1291,13 @@ with local 0444 offsite directories and passphrase AES-CBC/PBKDF2 (no
 AEAD/KMS/HSM/automatic key rotation); pgrust self-PITR cadence/drill gating
 (`production_supported=false`) and native-PG18 production PITR scope are
 unchanged; W222's separate `pitr_encrypted_cadence.sh` accepts `.pgrc`
-archive-part records in verify-only mode (`wal_archive.pgrc_part_count`) but
-does not claim a full pgrust-source encrypted cadence; x86_64/hosted CI, cloud
-WORM/remote transport, key rotation, large-scale RTO/RPO, and
-`pg_checksums --check --wal-dir` against a promoted PITR target (source
-archive contains later columnar generations) remain open/out of scope.
+archive-part records in verify-only mode (`wal_archive.pgrc_part_count`) and
+W227 adds an explicitly gated experimental `--mode pgrust
+--experimental-pgrust-pitr` full pgrust-source encrypted cadence/drill
+(§5.1.3, still `production_supported=false` and never production evidence);
+x86_64/hosted CI, cloud WORM/remote transport, key rotation, large-scale
+RTO/RPO, and `pg_checksums --check --wal-dir` against a promoted PITR target
+(source archive contains later columnar generations) remain open/out of scope.
 
 TLS/SCRAM source compatibility (W228 live validation): in a disposable
 `postgres:18 --network none` non-root arm64 container with a native PG18.7
@@ -1400,6 +1402,43 @@ existing lines preserved) with schema
 fields. Reports/history include an explicit `limitations` list and are local
 files unless shipped to central alerting.
 
+**Gated experimental pgrust-source mode (W227).** `--mode native` is the
+default and explicit `--mode native` is accepted; the gate flag, `--pgrust-bin`,
+`--pgrust-sharedir` and `--expect-pgrc-archive-parts` are rejected with native
+mode (usage error). `--mode pgrust` is **gated**: without
+`--experimental-pgrust-pitr` it exits **3** with an explicit gated/not
+production message; with the gate flag it requires `--pgrust-bin DIR` (pgrust
+postgres/psql reporting pgrust + PostgreSQL 18-compatible, share tree with
+`postgres.bki`/`timezone` or `--pgrust-sharedir`/`PGRUST_PGSHAREDIR`, and
+pgrust `pg_checksums` or official PG18 fallback), while official PG18
+`pg_verifybackup` remains required for the encrypted basebackup helpers.
+W219/W210 pgrust by-reference `.pgrc` archive part records
+(`<24hex>.<8hex>.pgrc`) are always structurally validated and reported
+(`wal_archive.pgrc_part_count`/`pgrc_part_bytes`/`pgrc_part_files`,
+`pgrust.pgrc_archive_parts`/`pgrc_archive_bytes`); malformed `.pgrc` names fail
+closed, and `--expect-pgrc-archive-parts N` asserts exact count. Full drill
+restores via `basebackup_crypt.sh restore`, recovers with the pgrust target
+(`PGRUST_PGSHAREDIR`/`PGRUST_TZDIR`, `restore_command` fetching encrypted WAL
+via `wal_archive_crypt.sh`), asserts pgrust identity + `pgrcolumnar` access
+method + table/row/checksum/SQL/timeline markers (time or LSN targets), then
+stops the server and runs `pg_checksums -D <pgdata> --check` before cleanup.
+Reports and history carry `experimental=true`, `production_supported=false`,
+`scope=experimental-pgrust-source-encrypted-pitr-cadence`,
+`source_flavor=pgrust`, `target_flavor=pgrust`, a `gate` object
+(`required_flag=--experimental-pgrust-pitr`, `acknowledged=true`), and a
+`pgrust` details object (`artifact_bin`, `sharedir`, `checksums_kind`,
+`checksum_verified`, `.pgrc` counts/bytes); `--verify-only`/`--check` work for
+gated pgrust basebackup/WAL inputs (check writes no files). Native mode keeps
+`experimental=false`, `production_supported=true` and adds only additive
+fields (`source_flavor=native`, `gate.required_flag=null`, `pgrust.enabled=false`,
+`wal_archive.pgrc_part_bytes/files`, `drill.target_flavor=native`). The
+deploy units take pgrust mode only through an explicit
+`PITR_ENCRYPTED_ARGS` opt-in (`--mode pgrust --experimental-pgrust-pitr
+--pgrust-bin DIR`) plus optional `PITR_ENCRYPTED_PGRUST_BIN`/
+`PITR_ENCRYPTED_PGRUST_SHAREDIR`; pgrust mode is experimental/small-scale
+arm64 evidence only and `production_supported=false` (native PG18 remains the
+production PITR path), and the timer is not fired by tests.
+
 Example:
 
 ```bash
@@ -1427,6 +1466,30 @@ scripts/ops/pitr_encrypted_cadence.sh --offsite-immutable \
   --report-markdown /var/lib/pgrust-backup/pitr-encrypted-latest.md \
   --history-file /var/lib/pgrust-backup/pitr-encrypted-cadence-history.jsonl
 ```
+
+Gated experimental pgrust-source invocation (arm64 artifact + pgrust target):
+
+```bash
+scripts/ops/pitr_encrypted_cadence.sh --mode pgrust --experimental-pgrust-pitr \
+  --pgrust-bin /opt/pgrust/pgrust/bin --pg-bin /usr/lib/postgresql/18/bin \
+  --backup-dir /var/backups/pgrust/basebackup \
+  --label daily-20261228T030000Z \
+  --wal-archive-dir /var/backups/pgrust/wal-archive-crypt \
+  --passphrase-file /etc/pgrust-backup/pitr-encrypted-passphrase \
+  --offsite-dir /var/backups/pgrust/encrypted-offsite-basebackup \
+  --wal-offsite-dir /var/backups/pgrust/encrypted-offsite-wal \
+  --offsite-immutable --expect-pgrc-archive-parts 22 \
+  --target-time "2026-12-28 12:00:00+00" --expect-timeline 2 \
+  --table public.markers --expect-rows public.markers=2 \
+  --table public.events --expect-rows public.events=4000 \
+  --verify-sql "SELECT count(*) = 1 FROM pg_am WHERE amname = 'pgrcolumnar'" \
+  --report-json /var/lib/pgrust-backup/pitr-encrypted-pgrust.json \
+  --history-file /var/lib/pgrust-backup/pitr-encrypted-cadence-history.jsonl
+```
+
+Without `--experimental-pgrust-pitr` the same command exits 3. Reports/history
+mark `experimental=true`/`production_supported=false`; do not treat this as
+production PITR evidence.
 
 **Scheduled operation (systemd).** Hardened examples
 `deploy/backup/pgrust-pitr-encrypted-verify.service` + `.timer` run daily at
@@ -1458,7 +1521,13 @@ systemctl enable --now pgrust-pitr-encrypted-verify.timer
 
 `systemd-analyze verify --man=false` passed with no warnings in a disposable
 `postgres:18` container; units were not installed/enabled and timer firing was
-not waited on. A cron invocation can use the same env variables and report/
+not waited on. The unit/timer/env comments document that `--mode pgrust
+--experimental-pgrust-pitr --pgrust-bin DIR` (plus optional
+`--pgrust-sharedir`/`--expect-pgrc-archive-parts`) is experimental/gated
+(`production_supported=false`, exit 3 without the gate flag) and must be
+explicitly opted into via `PITR_ENCRYPTED_ARGS`/`PITR_ENCRYPTED_PGRUST_BIN`/
+`PITR_ENCRYPTED_PGRUST_SHAREDIR`; the default timer runs the native PG18 path.
+A cron invocation can use the same env variables and report/
 history paths with `umask 077` (never put the passphrase value in argv/cron).
 
 **W222 validation and scope.** `scripts/ops/test_pitr_encrypted_cadence.sh`
@@ -1498,12 +1567,57 @@ KMS/HSM MAC key, KMS/HSM hook, or automatic key rotation) and separate local
 mode-0444/append-only immutable offsite dirs (not cloud object-lock/WORM or
 remote transport) remain. Both basebackup and WAL use the same passphrase file
 (the helpers do not implement separate key rotation); losing it makes backups
-unrecoverable. W219 pgrust-source `.pgrc` archive records are accepted for
-verify-only reporting, but full pgrust-source encrypted PITR cadence remains
-gated/experimental and pgrust remains beta (the restore target must be native
-PG18); existing `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` remain
-unchanged. Reports/history are local files and the systemd unit has only been
+unrecoverable. W219 pgrust-source `.pgrc` archive records are accepted; full pgrust-source
+encrypted PITR cadence is available only through the W227 gated experimental
+`--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR` path (pgrust
+remains beta and native PG18 remains production); existing
+`pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` remain unchanged. Reports/history are local files and the systemd unit has only been
 statically verified, not installed or timer-fired on a host.
+
+**W227 gated pgrust-source validation.** `scripts/ops/test_pitr_encrypted_cadence.sh`
+passes **300/300** offline cases after merging W226/W228 (bash -n + shellcheck
+0.12.0 clean): existing native cases preserved plus gate exit-3/rejection cases, explicit
+`--mode native`, pgrust artifact/share/checksum validation negatives,
+gated dry-run/check no-write plans, pgrust verify-only report/history fields
+(`experimental=true`, `production_supported=false`, `source_flavor=pgrust`,
+gate, `pgrc_archive_parts`/bytes/files, `checksum_verified`), `.pgrc`
+expectation mismatch/malformed-name negatives, full stub pgrust target drill
+with `pgrust-target`/`pg-checksums`/`pg_checksums --check` and cleanup, LSN +
+generic target, checksum/row failures, and deploy unit/env pgrust markers.
+Live validation in disposable `postgres:18 --network none --user postgres`
+arm64 (W199 pgrust 0.4-beta artifact, official PG18.7 `pg_basebackup`/
+`pg_verifybackup`, OpenSSL 3.5.10) on a pgrust source with `archive_mode=on`
++ by-reference columnar (`pgrc_parts_in_wal=reference`,
+`pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`) + shared passphrase file:
+27 encrypted WAL/offsite entries (4 segments + 1 `.backup` + 22 `.pgrc`
+parts, `pgrust-pgrc-parts` PASS), encrypted 24,852,512 B basebackup with
+local/offsite-0444 immutable copies; `verify-only` PASS (age 12s/RPO 4s);
+full T1/T2 PASS (markers `before_backup`/`before_target` only at T1 = 2,
+T2 = 3; pgrcolumnar events 4000 with checksum
+`c4f656c7b44cb47244c316e5a32f3dcd` at T1 and 5000 with
+`06c0f02997ae4f777eed0bb440485268` at T2; items=20; promoted timeline 2;
+stopped pgrust `pg_checksums --check` PASS; RTO 2s/2s, recovery 1s/2s);
+reports/markdown/history mode 0600; history 10 lines (3 PASS/7 FAIL); failures
+clean up (`temp_clean=true`). Negatives: no-gate exit 3; wrong passphrase;
+corrupt/missing/tampered basebackup; tampered WAL manifest; missing marker;
+timeout recovery — all rc1 except gated rc3. Secret sweep clean; no plaintext
+basebackup/workdir. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w227-pgrust-encrypted-cadence/`.
+
+**Honest limits.** Native mode remains the supported PostgreSQL 18 encrypted
+PITR path; gated `--mode pgrust` is small-scale arm64 single-container
+experimental evidence only (`production_supported=false`, pgrust remains beta;
+native PG18 remains production PITR path). Passphrase-only OpenSSL
+AES-256-CBC + PBKDF2-HMAC-SHA256 with W226 encrypt-then-MAC HMAC-SHA256
+authentication (no AEAD/GCM, no separate KMS/HSM MAC key/hook, no automatic
+key rotation) and separate local mode-0444/append-only immutable offsite dirs
+(not cloud object-lock/WORM or remote transport) remain. Both basebackup and
+WAL use the same passphrase file (the helpers do not implement separate key
+rotation); losing it makes backups unrecoverable. Reports/history are local
+files; the systemd timer has only been statically verified, not installed or
+fired on a systemd host; no x86_64/hosted CI/large-scale RTO-RPO SLA;
+existing `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` remain
+unchanged.
 
 
 **W226 authenticated artifacts.** All three encrypting paths now store
@@ -1514,7 +1628,7 @@ verify/restore/fetch path recomputes it: logical `.meta` (`restore_drill.sh`,
 verify/offsite), basebackup manifest/immutable v2 (backup/restore/verify/
 offsite), and this cadence wrapper. Offline suites at W226: 45
 `test_backup_encryption.sh`, 73 `test_backup_immutable_kms.sh`, 146
-`test_wal_archive_crypt.sh`, 267 `test_basebackup_crypt.sh`, 209
+`test_wal_archive_crypt.sh`, 274 merged `test_basebackup_crypt.sh`, 300 merged
 `test_pitr_encrypted_cadence.sh`, 50 `test_backup_cadence.sh`. Live validation
 in disposable `postgres:18 --network none` (PG18.7/OpenSSL 3.5.10/Perl 5.40.1):
 encrypted logical backup + immutable offsite verify + restore PASS; encrypted

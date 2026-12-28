@@ -21,6 +21,15 @@
 #   systemctl daemon-reload
 #   systemctl enable --now pgrust-pitr-encrypted-verify.timer
 #
+# Experimental gated pgrust-source mode (W227): append --mode pgrust
+# --experimental-pgrust-pitr --pgrust-bin DIR (and optional --pgrust-sharedir
+# DIR / --expect-pgrc-archive-parts N) to PITR_ENCRYPTED_ARGS and set
+# PITR_ENCRYPTED_PGRUST_BIN (PITR_ENCRYPTED_PGRUST_SHAREDIR optional); pgrust
+# recovery targets remain experimental/small-scale evidence only
+# (production_supported=false) and native PostgreSQL 18 remains the supported
+# production PITR path. Without --experimental-pgrust-pitr, --mode pgrust fails
+# closed with exit 3.
+#
 # Configure PITR_ENCRYPTED_BACKUP_DIR / PITR_ENCRYPTED_BACKUP_LABEL /
 # PITR_ENCRYPTED_WAL_ARCHIVE_DIR / PITR_ENCRYPTED_PASSPHRASE_FILE and optional
 # PITR_ENCRYPTED_OFFSITE_DIR / PITR_ENCRYPTED_WAL_OFFSITE_DIR / PITR_ENCRYPTED_ARGS in /etc/pgrust/backup.env.

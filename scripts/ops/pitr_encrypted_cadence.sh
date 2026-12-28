@@ -11,13 +11,17 @@
 # recorded, disposable state is cleaned up, and atomic mode-0600 JSON/Markdown
 # reports plus an append-only JSONL history record are written.
 #
-# Scope: native PostgreSQL 18 encrypted path with passphrase-only
-# AES-256-CBC/PBKDF2 and local mode-0444/append-only offsite directories (not
-# AEAD/KMS/cloud WORM). pgrust-source encrypted PITR cadence remains
-# gated/experimental elsewhere; this script never accepts pgrust server
-# binaries as the target.
+# Scope: native PostgreSQL 18 encrypted path is the default/supported path
+# with passphrase-only AES-256-CBC/PBKDF2 and local mode-0444/append-only
+# offsite directories (not AEAD/KMS/cloud WORM). An explicitly gated
+# experimental pgrust-source path (--mode pgrust --experimental-pgrust-pitr
+# --pgrust-bin DIR) validates a pgrust artifact/share tree and W219/W210
+# pgrust by-reference .pgrc archive parts, then restores/recovers into a
+# disposable pgrust target with checksum verification; it remains
+# production_supported=false and native PostgreSQL 18 stays the production
+# path.
 #
-# Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error.
+# Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error, 3 gated.
 set -euo pipefail
 umask 077
 
@@ -27,6 +31,11 @@ REPORT_SCHEMA="pgrust-encrypted-pitr-cadence-report-v1"
 HISTORY_SCHEMA="pgrust-encrypted-pitr-cadence-history-v1"
 REQUIRED_PG_MAJOR=18
 
+MODE="native"
+EXPERIMENTAL_PGRUST_PITR=0
+PGRUST_BIN=${PITR_ENCRYPTED_PGRUST_BIN:-}
+PGRUST_SHAREDIR=${PITR_ENCRYPTED_PGRUST_SHAREDIR:-}
+EXPECT_PGRC_PARTS=""
 BACKUP_DIR=${PITR_ENCRYPTED_BACKUP_DIR:-}
 LABEL=${PITR_ENCRYPTED_BACKUP_LABEL:-}
 WAL_ARCHIVE_DIR=${PITR_ENCRYPTED_WAL_ARCHIVE_DIR:-}
@@ -69,6 +78,7 @@ EXPECT_CHECKSUM_COUNT=0
 VERIFY_SQLS=()
 VERIFY_SQL_COUNT=0
 GENERIC_SQL="SELECT current_setting('server_version_num')::int / 10000 = 18 AND (SELECT count(*) FROM pg_catalog.pg_class) > 0"
+PGRUST_GENERIC_SQL="SELECT current_setting('server_version_num')::int / 10000 = 18 AND (SELECT count(*) FROM pg_catalog.pg_class) > 0 AND (SELECT version() LIKE '%pgrust%') AND (SELECT count(*) FROM pg_am WHERE amname = 'pgrcolumnar') = 1"
 
 NOW_EPOCH=""
 NOW_ISO=""
@@ -106,6 +116,8 @@ WAL_VERIFY_DETAIL=""
 WAL_ENTRY_COUNT=0
 WAL_SEGMENT_COUNT=0
 WAL_PGRC_COUNT=0
+WAL_PGRC_BYTES=0
+WAL_PGRC_NAMES=()
 WAL_NEWEST_ENTRY=""
 WAL_NEWEST_RECEIVED_AT=""
 WAL_NEWEST_EPOCH=""
@@ -117,6 +129,19 @@ WAL_RPO_OK=0
 PG_VERIFYBACKUP_BIN=""
 PG_PSQL_BIN=""
 PG_POSTGRES_BIN=""
+TARGET_POSTGRES_BIN=""
+TARGET_PSQL_BIN=""
+PG_CHECKSUMS_BIN=""
+PG_CHECKSUMS_KIND=""
+PGRUST_BIN_RESOLVED=""
+PGRUST_SHAREDIR_RESOLVED=""
+PGRUST_SHAREDIR_SOURCE=""
+PGRUST_ARTIFACT_OK=0
+PGRUST_ARTIFACT_VERSION=""
+PGRUST_POSTGRES_BIN=""
+PGRUST_PSQL_BIN=""
+PGRUST_TZDIR_RESOLVED=""
+DRILL_CHECKSUM_VERIFIED=0
 
 DRILL_REQUESTED=0
 DRILL_PERFORMED=0
@@ -157,10 +182,11 @@ Usage: pitr_encrypted_cadence.sh --backup-dir DIR --label LABEL \
 
 Verify encrypted basebackup + encrypted WAL archive artifacts (W214
 basebackup_crypt.sh + W210 wal_archive_crypt.sh), check age/RPO, optionally
-run a recorded PITR drill into a disposable native PostgreSQL 18 target using
-basebackup_crypt.sh restore and a restore_command backed by
-wal_archive_crypt.sh fetch, verify assertions, measure RTO, write atomic
-mode-0600 JSON/Markdown reports, and append an fsynced JSONL history record.
+run a recorded PITR drill into a disposable native PostgreSQL 18 target (or an
+experimental gated pgrust target with --mode pgrust) using basebackup_crypt.sh
+restore and a restore_command backed by wal_archive_crypt.sh fetch, verify
+assertions, measure RTO, write atomic mode-0600 JSON/Markdown reports, and
+append an fsynced JSONL history record.
 
 Required inputs:
   --backup-dir DIR        Encrypted basebackup root containing <label>/ with
@@ -201,12 +227,43 @@ Required inputs:
 Tools:
   --pg-bin DIR            Directory with official PostgreSQL 18 binaries:
                           pg_verifybackup, postgres, psql (or PG_BIN / PATH;
-                          major 18 enforced). pgrust release tarballs do not
-                          ship these tools.
+                          major 18 enforced; native target uses postgres/psql,
+                          pgrust target uses official pg_verifybackup plus
+                          pgrust binaries; pgrust release tarballs do not ship
+                          official pg_verifybackup/pg_basebackup).
   --basebackup-crypt PATH Path to basebackup_crypt.sh (default beside this
                           script; env PITR_ENCRYPTED_BASEBACKUP_CRYPT).
   --wal-archive-crypt PATH Path to wal_archive_crypt.sh (default beside this
                           script; env PITR_ENCRYPTED_WAL_ARCHIVE_CRYPT).
+
+Mode / gated experimental pgrust-source options:
+  --mode native|pgrust    native (default): supported official PostgreSQL 18
+                          encrypted PITR cadence; the restore target is
+                          official PG18. pgrust: explicitly gated experimental
+                          pgrust-source encrypted PITR cadence; requires
+                          --experimental-pgrust-pitr and --pgrust-bin DIR and
+                          recovers into a disposable pgrust target (never
+                          production evidence). --mode pgrust without
+                          --experimental-pgrust-pitr exits 3.
+  --experimental-pgrust-pitr
+                          Explicit gate acknowledgement for --mode pgrust.
+                          Rejected with --mode native (usage error).
+  --pgrust-bin DIR        pgrust artifact bin directory for --mode pgrust:
+                          must contain executable pgrust postgres, psql and
+                          share/postgres.bki + share/timezone (or
+                          --pgrust-sharedir / PGRUST_PGSHAREDIR); pgrust
+                          PG18-compatible version enforced; pg_checksums from
+                          the pgrust bin (or official PG18 fallback) is
+                          required for the recovered target. Env:
+                          PITR_ENCRYPTED_PGRUST_BIN.
+  --pgrust-sharedir DIR   pgrust share tree for --mode pgrust (default:
+                          <pgrust-bin>/share, then PGRUST_PGSHAREDIR). Env:
+                          PITR_ENCRYPTED_PGRUST_SHAREDIR.
+  --expect-pgrc-archive-parts N
+                          --mode pgrust only: assert the WAL archive manifest
+                          contains exactly N pgrust by-reference .pgrc archive
+                          part records (<24hex>.<8hex>.pgrc); count, bytes and
+                          names are always structurally validated/reported.
 
 Cadence thresholds:
   --max-age-seconds N     Fail if basebackup manifest recorded_at_utc age
@@ -288,13 +345,16 @@ Limits (honest scope):
     unauthenticated manifests are refused. Offsite immutable mode is a local
     mode-0444 directory with append-only local manifests (optional chattr +i),
     not cloud object-lock/WORM or remote transport.
-  - This is the native PostgreSQL 18 encrypted PITR path. pgrust-source
-    encrypted PITR cadence remains gated/experimental and pgrust remains
-    beta; pgrust server binaries are not accepted for the restore target.
+  - Native mode (default) is the supported PostgreSQL 18 encrypted PITR path.
+    Gated --mode pgrust is experimental/small-scale pgrust-source evidence
+    only: production_supported=false, pgrust remains beta, and native
+    PostgreSQL 18 remains the production PITR path. Official PG18
+    pg_basebackup/pg_verifybackup are still required for the encrypted
+    basebackup artifacts created from a pgrust source.
   - Reports/history are local files unless shipped to central logging/alerting;
     the systemd timer is a provided unit, not fired by this script.
 
-Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error.
+Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error, 3 gated.
 EOF
 }
 
@@ -306,6 +366,13 @@ usage_error() {
     printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
     printf 'Try %s --help\n' "$SCRIPT_NAME" >&2
     exit 2
+}
+
+gate_error() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    printf '%s:        Experimental pgrust-source encrypted PITR cadence is NOT production PITR evidence; native PostgreSQL 18 (--mode native) remains the supported production path.\n' "$SCRIPT_NAME" >&2
+    printf '%s:        See docs/runbooks/backup-restore-pitr.md section 5.1.3.\n' "$SCRIPT_NAME" >&2
+    exit 3
 }
 
 need_value() {
@@ -418,6 +485,46 @@ set_recovery_target() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --mode)
+            need_value "$1" "$#"
+            MODE=$2
+            shift 2
+            ;;
+        --mode=*)
+            MODE=${1#*=}
+            shift
+            ;;
+        --experimental-pgrust-pitr|--experimental-pgrust)
+            EXPERIMENTAL_PGRUST_PITR=1
+            shift
+            ;;
+        --pgrust-bin)
+            need_value "$1" "$#"
+            PGRUST_BIN=$2
+            shift 2
+            ;;
+        --pgrust-bin=*)
+            PGRUST_BIN=${1#*=}
+            shift
+            ;;
+        --pgrust-sharedir)
+            need_value "$1" "$#"
+            PGRUST_SHAREDIR=$2
+            shift 2
+            ;;
+        --pgrust-sharedir=*)
+            PGRUST_SHAREDIR=${1#*=}
+            shift
+            ;;
+        --expect-pgrc-archive-parts)
+            need_value "$1" "$#"
+            EXPECT_PGRC_PARTS=$2
+            shift 2
+            ;;
+        --expect-pgrc-archive-parts=*)
+            EXPECT_PGRC_PARTS=${1#*=}
+            shift
+            ;;
         --backup-dir)
             need_value "$1" "$#"
             BACKUP_DIR=$2
@@ -717,6 +824,36 @@ while [ $# -gt 0 ]; do
 done
 
 # --- Validate options -------------------------------------------------------
+
+case "$MODE" in
+    native)
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
+            usage_error "--experimental-pgrust-pitr requires --mode pgrust (native PG18 encrypted PITR cadence needs no experimental acknowledgement)"
+        fi
+        if [ -n "$PGRUST_BIN" ]; then
+            usage_error "--pgrust-bin requires --mode pgrust"
+        fi
+        if [ -n "$PGRUST_SHAREDIR" ]; then
+            usage_error "--pgrust-sharedir requires --mode pgrust"
+        fi
+        if [ -n "$EXPECT_PGRC_PARTS" ]; then
+            usage_error "--expect-pgrc-archive-parts requires --mode pgrust"
+        fi
+        ;;
+    pgrust)
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
+            gate_error "--mode pgrust is gated/experimental: pgrust-source encrypted PITR cadence is not production-validated; pass --mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR to run the experimental pgrust-source encrypted PITR cadence"
+        fi
+        if [ -z "$PGRUST_BIN" ]; then
+            usage_error "--mode pgrust requires --pgrust-bin DIR (pgrust artifact bin directory)"
+        fi
+        ;;
+    *) usage_error "--mode must be native or pgrust, got '$MODE'" ;;
+esac
+
+if [ -n "$EXPECT_PGRC_PARTS" ] && ! is_uint "$EXPECT_PGRC_PARTS"; then
+    usage_error "--expect-pgrc-archive-parts must be a non-negative integer, got '$EXPECT_PGRC_PARTS'"
+fi
 
 case "$OFFSITE_IMMUTABLE" in
     1|true|TRUE|yes|YES|on|ON) OFFSITE_IMMUTABLE=1 ;;
@@ -1127,6 +1264,139 @@ ns_dir() {
     return 0
 }
 
+resolve_pgrust_artifact() {
+    [ "$MODE" = pgrust ] || return 0
+    PGRUST_ARTIFACT_OK=0
+    if [ ! -d "$PGRUST_BIN" ]; then
+        fail_check "pgrust-bin" "pgrust artifact directory does not exist: $PGRUST_BIN"
+        TOOL_OK=0
+        return 0
+    fi
+    PGRUST_BIN_RESOLVED=$(cd "$PGRUST_BIN" && pwd -P) || {
+        fail_check "pgrust-bin" "cannot resolve pgrust artifact directory: $PGRUST_BIN"
+        TOOL_OK=0
+        return 0
+    }
+    local ppostgres="$PGRUST_BIN_RESOLVED/postgres" ppsql="$PGRUST_BIN_RESOLVED/psql"
+    local pver="" ppsqlver="" pmajor="" ppsqlmajor="" share=""
+    if [ ! -x "$ppostgres" ]; then
+        fail_check "pgrust-bin" "pgrust artifact is missing executable postgres: $ppostgres"
+        TOOL_OK=0
+        return 0
+    fi
+    if [ ! -x "$ppsql" ]; then
+        fail_check "pgrust-bin" "pgrust artifact is missing executable psql: $ppsql"
+        TOOL_OK=0
+        return 0
+    fi
+    if ! pver=$("$ppostgres" --version 2>/dev/null); then
+        fail_check "pgrust-bin" "failed to run pgrust postgres --version: $ppostgres"
+        TOOL_OK=0
+        return 0
+    fi
+    case "$pver" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            fail_check "pgrust-bin" "artifact mismatch: pgrust postgres must report pgrust, got: $pver"
+            TOOL_OK=0
+            return 0
+            ;;
+    esac
+    pmajor=$(printf '%s\n' "$pver" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ "$pmajor" != "$REQUIRED_PG_MAJOR" ]; then
+        fail_check "pgrust-bin" "artifact mismatch: pgrust postgres must be PostgreSQL 18 compatible (major 18), got: $pver"
+        TOOL_OK=0
+        return 0
+    fi
+    if ! ppsqlver=$("$ppsql" --version 2>/dev/null); then
+        fail_check "pgrust-bin" "failed to run pgrust psql --version: $ppsql"
+        TOOL_OK=0
+        return 0
+    fi
+    case "$ppsqlver" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            fail_check "pgrust-bin" "artifact mismatch: pgrust psql must report pgrust, got: $ppsqlver"
+            TOOL_OK=0
+            return 0
+            ;;
+    esac
+    ppsqlmajor=$(printf '%s\n' "$ppsqlver" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ "$ppsqlmajor" != "$REQUIRED_PG_MAJOR" ]; then
+        fail_check "pgrust-bin" "artifact mismatch: pgrust psql must be PostgreSQL 18 compatible (major 18), got: $ppsqlver"
+        TOOL_OK=0
+        return 0
+    fi
+    PGRUST_SHAREDIR_SOURCE=""
+    if [ -n "$PGRUST_SHAREDIR" ]; then
+        share=$PGRUST_SHAREDIR
+        PGRUST_SHAREDIR_SOURCE="--pgrust-sharedir"
+    elif [ -n "${PGRUST_PGSHAREDIR:-}" ]; then
+        share=$PGRUST_PGSHAREDIR
+        PGRUST_SHAREDIR_SOURCE="PGRUST_PGSHAREDIR"
+    else
+        share="$PGRUST_BIN_RESOLVED/share"
+        PGRUST_SHAREDIR_SOURCE="bin/share"
+    fi
+    if [ ! -d "$share" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree does not exist: $share (set --pgrust-sharedir or place share beside --pgrust-bin)"
+        TOOL_OK=0
+        return 0
+    fi
+    PGRUST_SHAREDIR_RESOLVED=$(cd "$share" && pwd -P) || {
+        fail_check "pgrust-sharedir" "cannot resolve pgrust share tree: $share"
+        TOOL_OK=0
+        return 0
+    }
+    if [ ! -f "$PGRUST_SHAREDIR_RESOLVED/postgres.bki" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree is missing postgres.bki: $PGRUST_SHAREDIR_RESOLVED"
+        TOOL_OK=0
+        return 0
+    fi
+    if [ ! -d "$PGRUST_SHAREDIR_RESOLVED/timezone" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree is missing timezone/: $PGRUST_SHAREDIR_RESOLVED"
+        TOOL_OK=0
+        return 0
+    fi
+    PGRUST_POSTGRES_BIN=$ppostgres
+    PGRUST_PSQL_BIN=$ppsql
+    TARGET_POSTGRES_BIN=$PGRUST_POSTGRES_BIN
+    TARGET_PSQL_BIN=$PGRUST_PSQL_BIN
+    PGRUST_TZDIR_RESOLVED="$PGRUST_SHAREDIR_RESOLVED/timezone"
+    PGRUST_ARTIFACT_VERSION=$pver
+    PGRUST_ARTIFACT_OK=1
+    pass_check "pgrust-bin" "pgrust artifact validated: $pver (psql: $ppsqlver; share: $PGRUST_SHAREDIR_RESOLVED via $PGRUST_SHAREDIR_SOURCE)"
+    PG_CHECKSUMS_BIN=""
+    PG_CHECKSUMS_KIND=""
+    if [ -x "$PGRUST_BIN_RESOLVED/pg_checksums" ]; then
+        PG_CHECKSUMS_BIN="$PGRUST_BIN_RESOLVED/pg_checksums"
+        PG_CHECKSUMS_KIND="pgrust"
+    elif [ -n "$PG_BIN" ] && [ -x "${PG_BIN%/}/pg_checksums" ]; then
+        PG_CHECKSUMS_BIN="${PG_BIN%/}/pg_checksums"
+        PG_CHECKSUMS_KIND="official"
+    elif command -v pg_checksums >/dev/null 2>&1; then
+        PG_CHECKSUMS_BIN=$(command -v pg_checksums)
+        PG_CHECKSUMS_KIND="official"
+    else
+        if [ "$VERIFY_ONLY" -eq 1 ]; then
+            pass_check "pg-checksums" "pg_checksums not resolved for --verify-only (no restore/checksum run); full pgrust drill requires pgrust or official PG18 pg_checksums"
+            return 0
+        fi
+        fail_check "pg-checksums" "required pg_checksums not found in pgrust artifact ($PGRUST_BIN_RESOLVED/pg_checksums) or official PG18 --pg-bin/PATH"
+        TOOL_OK=0
+        return 0
+    fi
+    if ! check_tool_major18 pg_checksums "$PG_CHECKSUMS_BIN"; then
+        local cver=""
+        cver=$("$PG_CHECKSUMS_BIN" --version 2>/dev/null || true)
+        fail_check "pg-checksums" "pg_checksums must be PostgreSQL 18 (kind=$PG_CHECKSUMS_KIND: $cver)"
+        TOOL_OK=0
+        return 0
+    fi
+    pass_check "pg-checksums" "pg_checksums resolved for recovered pgrust target: $PG_CHECKSUMS_BIN (kind=$PG_CHECKSUMS_KIND)"
+    return 0
+}
+
 validate_inputs_and_verify() {
     local out errmsg
     info "verifying encrypted basebackup and WAL archive inputs (read-only)"
@@ -1147,33 +1417,45 @@ validate_inputs_and_verify() {
                 TOOL_OK=0
             fi
         fi
-        if out=$(try_resolve_tool psql); then
-            PG_PSQL_BIN=$out
-        else
-            fail_check "psql" "$out"
-            TOOL_OK=0
-        fi
-        if [ -n "$PG_PSQL_BIN" ] && [ "$TOOL_OK" -eq 1 ]; then
-            if ! errmsg=$(check_tool_major18 psql "$PG_PSQL_BIN"); then
-                fail_check "psql" "$errmsg"
+        if [ "$MODE" = native ]; then
+            if out=$(try_resolve_tool psql); then
+                PG_PSQL_BIN=$out
+            else
+                fail_check "psql" "$out"
                 TOOL_OK=0
             fi
-        fi
-        if out=$(try_resolve_tool postgres); then
-            PG_POSTGRES_BIN=$out
-        else
-            fail_check "postgres" "$out"
-            TOOL_OK=0
-        fi
-        if [ -n "$PG_POSTGRES_BIN" ] && [ "$TOOL_OK" -eq 1 ]; then
-            if ! errmsg=$(check_tool_major18 postgres "$PG_POSTGRES_BIN"); then
-                fail_check "postgres" "$errmsg"
+            if [ -n "$PG_PSQL_BIN" ] && [ "$TOOL_OK" -eq 1 ]; then
+                if ! errmsg=$(check_tool_major18 psql "$PG_PSQL_BIN"); then
+                    fail_check "psql" "$errmsg"
+                    TOOL_OK=0
+                fi
+            fi
+            if out=$(try_resolve_tool postgres); then
+                PG_POSTGRES_BIN=$out
+            else
+                fail_check "postgres" "$out"
                 TOOL_OK=0
+            fi
+            if [ -n "$PG_POSTGRES_BIN" ] && [ "$TOOL_OK" -eq 1 ]; then
+                if ! errmsg=$(check_tool_major18 postgres "$PG_POSTGRES_BIN"); then
+                    fail_check "postgres" "$errmsg"
+                    TOOL_OK=0
+                fi
             fi
         fi
     fi
     if [ "$TOOL_OK" -eq 1 ]; then
-        pass_check "pg-tools" "official PostgreSQL 18 tools resolved: pg_verifybackup=$PG_VERIFYBACKUP_BIN psql=$PG_PSQL_BIN postgres=$PG_POSTGRES_BIN"
+        if [ "$MODE" = pgrust ]; then
+            pass_check "pg-tools" "official PostgreSQL 18 pg_verifybackup resolved: pg_verifybackup=$PG_VERIFYBACKUP_BIN (pgrust target uses pgrust artifact binaries)"
+        else
+            pass_check "pg-tools" "official PostgreSQL 18 tools resolved: pg_verifybackup=$PG_VERIFYBACKUP_BIN psql=$PG_PSQL_BIN postgres=$PG_POSTGRES_BIN"
+        fi
+    fi
+    if [ "$MODE" = native ]; then
+        TARGET_POSTGRES_BIN=$PG_POSTGRES_BIN
+        TARGET_PSQL_BIN=$PG_PSQL_BIN
+    else
+        resolve_pgrust_artifact
     fi
 
     if [ ! -f "$BASEBACKUP_CRYPT" ] || [ ! -r "$BASEBACKUP_CRYPT" ]; then
@@ -1318,6 +1600,16 @@ validate_inputs_and_verify() {
                     pass_check "wal-rpo" "WAL archive RPO ${WAL_RPO_SECONDS}s <= max_rpo_seconds=${MAX_RPO_SECONDS}s (entries=$WAL_ENTRY_COUNT segments=$WAL_SEGMENT_COUNT newest=$WAL_NEWEST_ENTRY received_at_utc=$WAL_NEWEST_RECEIVED_AT)"
                 fi
             fi
+            if [ "$MODE" = pgrust ]; then
+                pass_check "pgrust-pgrc-parts" "pgrust-source WAL archive .pgrc parts structurally validated: count=$WAL_PGRC_COUNT bytes=$WAL_PGRC_BYTES"
+                if [ -n "$EXPECT_PGRC_PARTS" ]; then
+                    if [ "$WAL_PGRC_COUNT" -ne "$EXPECT_PGRC_PARTS" ]; then
+                        fail_check "pgrust-pgrc-parts-expected" "by-reference .pgrc archive part count mismatch: expected=$EXPECT_PGRC_PARTS found=$WAL_PGRC_COUNT"
+                    else
+                        pass_check "pgrust-pgrc-parts-expected" "pgrust-source WAL archive .pgrc part count matches --expect-pgrc-archive-parts=$EXPECT_PGRC_PARTS (bytes=$WAL_PGRC_BYTES)"
+                    fi
+                fi
+            fi
         else
             fail_check "wal-manifest" "$PARSE_ERROR"
         fi
@@ -1402,7 +1694,13 @@ parse_basebackup_manifest() {
 parse_wal_manifest() {
     local manifest=$1 first_line line tab=$'\t' re
     local received name stored enc key state mac_alg cmac count=0 segs=0 pgrc=0
+    local plain_bytes pgrc_bytes=0
     local epoch newest_epoch="" newest_name="" newest_received=""
+    WAL_ENTRY_COUNT=0
+    WAL_SEGMENT_COUNT=0
+    WAL_PGRC_COUNT=0
+    WAL_PGRC_BYTES=0
+    WAL_PGRC_NAMES=()
     if [ -L "$manifest" ]; then
         PARSE_ERROR="WAL archive manifest is a symlink: $manifest"
         return 1
@@ -1428,6 +1726,7 @@ parse_wal_manifest() {
         received=${BASH_REMATCH[1]}
         name=${BASH_REMATCH[2]}
         stored=${BASH_REMATCH[3]}
+        plain_bytes=${BASH_REMATCH[5]}
         enc=${BASH_REMATCH[8]}
         key=${BASH_REMATCH[9]}
         state=${BASH_REMATCH[10]}
@@ -1454,6 +1753,11 @@ parse_wal_manifest() {
             segs=$((segs + 1))
         elif [[ "$name" =~ ^[0-9A-F]{24}\.[0-9A-F]{8}\.pgrc$ ]]; then
             pgrc=$((pgrc + 1))
+            WAL_PGRC_NAMES[pgrc - 1]=$name
+            pgrc_bytes=$((pgrc_bytes + plain_bytes))
+        elif [[ "$name" == *pgrc* ]]; then
+            PARSE_ERROR="malformed pgrust .pgrc archive part name in WAL archive manifest: $name"
+            return 1
         fi
         if [ -z "$newest_epoch" ] || [ "$epoch" -gt "$newest_epoch" ]; then
             newest_epoch=$epoch
@@ -1468,6 +1772,7 @@ parse_wal_manifest() {
     WAL_ENTRY_COUNT=$count
     WAL_SEGMENT_COUNT=$segs
     WAL_PGRC_COUNT=$pgrc
+    WAL_PGRC_BYTES=$pgrc_bytes
     WAL_NEWEST_ENTRY=$newest_name
     WAL_NEWEST_RECEIVED_AT=$newest_received
     WAL_NEWEST_EPOCH=$newest_epoch
@@ -1518,15 +1823,32 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$ERROR_COUNT" -eq 0 ] && [ "$TOOL_OK" -eq 1 ]; then
         if [ "$DRILL_REQUESTED" -eq 1 ]; then
-            pass_check "dry-run-plan" "artifact/archive/RPO verification plus encrypted basebackup restore + encrypted WAL PITR recovery (not started in --dry-run)"
-            info "dry-run: would run basebackup_crypt.sh restore --backup-dir $BACKUP_DIR_RESOLVED --label $LABEL --target <work>/pgdata --passphrase-file <file> and start PostgreSQL 18 with restore_command invoking wal_archive_crypt.sh fetch; target=${DRILL_TARGET_MODE}:${DRILL_TARGET_ARG_VALUE} timeline=${TARGET_TIMELINE:-latest}"
+            if [ "$MODE" = pgrust ]; then
+                pass_check "dry-run-plan" "experimental pgrust-source encrypted artifact/archive/RPO verification plus gated pgrust target restore + encrypted WAL PITR recovery with pg_checksums (not started in --dry-run; NOT production evidence)"
+                info "dry-run: experimental pgrust-source encrypted PITR cadence (gate acknowledged; production_supported=false); target pgrust-bin=$PGRUST_BIN_RESOLVED sharedir=$PGRUST_SHAREDIR_RESOLVED postgres=$PGRUST_POSTGRES_BIN checksums=$PG_CHECKSUMS_BIN"
+                info "dry-run: would run basebackup_crypt.sh restore --backup-dir $BACKUP_DIR_RESOLVED --label $LABEL --target <work>/pgdata --passphrase-file <file> and recover with the pgrust target (restore_command invoking wal_archive_crypt.sh fetch) then pgrust pg_checksums --check; target=${DRILL_TARGET_MODE}:${DRILL_TARGET_ARG_VALUE} timeline=${TARGET_TIMELINE:-latest}"
+            else
+                pass_check "dry-run-plan" "artifact/archive/RPO verification plus encrypted basebackup restore + encrypted WAL PITR recovery (not started in --dry-run)"
+                info "dry-run: would run basebackup_crypt.sh restore --backup-dir $BACKUP_DIR_RESOLVED --label $LABEL --target <work>/pgdata --passphrase-file <file> and start PostgreSQL 18 with restore_command invoking wal_archive_crypt.sh fetch; target=${DRILL_TARGET_MODE}:${DRILL_TARGET_ARG_VALUE} timeline=${TARGET_TIMELINE:-latest}"
+            fi
         else
-            pass_check "dry-run-plan" "encrypted artifact/archive/RPO verification only (--verify-only); no restore, reports, history, or work directory written"
+            if [ "$MODE" = pgrust ]; then
+                pass_check "dry-run-plan" "experimental pgrust-source encrypted artifact/archive/RPO verification only (--verify-only; production_supported=false); no restore, reports, history, or work directory written"
+            else
+                pass_check "dry-run-plan" "encrypted artifact/archive/RPO verification only (--verify-only); no restore, reports, history, or work directory written"
+            fi
         fi
-        printf '%s: PITR_ENCRYPTED_CADENCE_PLAN_OK mode=%s verify_only=%s basebackup=%s label=%s wal_entries=%s wal_segments=%s base_age_seconds=%s rpo_seconds=%s offsite=%s offsite_immutable=%s\n' \
-            "$SCRIPT_NAME" "$MODE_STR" "$(json_b "$VERIFY_ONLY")" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
-            "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" \
-            "${BASE_OFFSITE_DIR_RESOLVED:-none}/${WAL_OFFSITE_DIR_RESOLVED:-none}" "$(json_b "$OFFSITE_IMMUTABLE")"
+        if [ "$MODE" = pgrust ]; then
+            printf '%s: PITR_ENCRYPTED_CADENCE_PLAN_OK mode=%s flavor=pgrust experimental=true production_supported=false verify_only=%s pgrust_bin=%s basebackup=%s label=%s wal_entries=%s wal_segments=%s pgrc_parts=%s pgrc_parts_expected=%s base_age_seconds=%s rpo_seconds=%s offsite=%s offsite_immutable=%s\n' \
+                "$SCRIPT_NAME" "$MODE_STR" "$(json_b "$VERIFY_ONLY")" "${PGRUST_BIN_RESOLVED:-none}" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+                "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" "$WAL_PGRC_COUNT" "${EXPECT_PGRC_PARTS:-none}" "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" \
+                "${BASE_OFFSITE_DIR_RESOLVED:-none}/${WAL_OFFSITE_DIR_RESOLVED:-none}" "$(json_b "$OFFSITE_IMMUTABLE")"
+        else
+            printf '%s: PITR_ENCRYPTED_CADENCE_PLAN_OK mode=%s verify_only=%s basebackup=%s label=%s wal_entries=%s wal_segments=%s base_age_seconds=%s rpo_seconds=%s offsite=%s offsite_immutable=%s\n' \
+                "$SCRIPT_NAME" "$MODE_STR" "$(json_b "$VERIFY_ONLY")" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+                "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" \
+                "${BASE_OFFSITE_DIR_RESOLVED:-none}/${WAL_OFFSITE_DIR_RESOLVED:-none}" "$(json_b "$OFFSITE_IMMUTABLE")"
+        fi
         exit 0
     fi
     i=0
@@ -1561,7 +1883,7 @@ escape_conf_squote() {
 }
 
 psql_recovered() {
-    "$PG_PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PORT" \
+    "$TARGET_PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PORT" \
         -U postgres -d postgres -At "$@"
 }
 
@@ -1745,7 +2067,7 @@ find_expect_checksum() {
 
 run_drill() {
     local out count_out expected_rows checksum_out expected_checksum checksum_sql
-    local sql_out sql_trim table qt count_sql wal_hex timeline_val timeline_hex hist_name prev_hist_name
+    local sql_out sql_trim table qt count_sql wal_hex timeline_val timeline_hex hist_name prev_hist_name generic_sql
     DRILL_TARGET_MODE=${DRILL_TARGET_MODE:-latest}
     DRILL_TARGET_TIMELINE=${TARGET_TIMELINE:-}
     if [ "$VERIFY_SQL_COUNT" -eq 0 ] && [ "$TABLE_COUNT" -eq 0 ]; then
@@ -1763,6 +2085,11 @@ run_drill() {
     DRILL_PERFORMED=1
     DRILL_ERROR_DETAIL=""
     DRILL_RECOVERY_START_EPOCH=""
+    DRILL_CHECKSUM_VERIFIED=0
+    generic_sql=$GENERIC_SQL
+    if [ "$MODE" = pgrust ]; then
+        generic_sql=$PGRUST_GENERIC_SQL
+    fi
 
     info "restoring encrypted basebackup label=$LABEL into disposable target $DATA_DIR"
     local restore_args=(restore --backup-dir "$BACKUP_DIR_RESOLVED" --label "$LABEL" --target "$DATA_DIR" --passphrase-file "$PASSPHRASE_FILE")
@@ -1802,10 +2129,24 @@ run_drill() {
     fi
     pass_check "recovery-config" "restore_command invokes wal_archive_crypt.sh fetch; target=${DRILL_TARGET_MODE}:${DRILL_TARGET_ARG_VALUE} timeline=${TARGET_TIMELINE:-latest}"
 
-    info "starting disposable PostgreSQL 18 target on port $PORT (unix socket only)"
-    DRILL_RECOVERY_START_EPOCH=$(date +%s)
-    env -u PGPASSWORD -u PGPASSFILE "$PG_POSTGRES_BIN" -D "$DATA_DIR" > "$SERVER_LOG" 2>&1 &
-    SERVER_PID=$!
+    if [ "$MODE" = pgrust ]; then
+        info "starting disposable experimental pgrust target on port $PORT (unix socket only; production_supported=false)"
+        DRILL_RECOVERY_START_EPOCH=$(date +%s)
+        (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
+            export PGRUST_PGSHAREDIR="$PGRUST_SHAREDIR_RESOLVED"
+            export PGRUST_TZDIR="$PGRUST_TZDIR_RESOLVED"
+            exec env -u PGPASSWORD -u PGPASSFILE "$TARGET_POSTGRES_BIN" -D "$DATA_DIR" \
+                -c io_method=sync -c max_stack_depth=60000 >> "$SERVER_LOG" 2>&1
+        ) &
+        SERVER_PID=$!
+    else
+        info "starting disposable PostgreSQL 18 target on port $PORT (unix socket only)"
+        DRILL_RECOVERY_START_EPOCH=$(date +%s)
+        env -u PGPASSWORD -u PGPASSFILE "$PG_POSTGRES_BIN" -D "$DATA_DIR" > "$SERVER_LOG" 2>&1 &
+        SERVER_PID=$!
+    fi
     if ! wait_for_promotion; then
         DRILL_ERROR="encrypted PITR recovery failed or did not promote within ${TIMEOUT}s"
         if [ -s "$SERVER_LOG" ]; then
@@ -1822,7 +2163,11 @@ run_drill() {
     if [ "$DRILL_RECOVERY_SECONDS" -lt 0 ]; then
         DRILL_RECOVERY_SECONDS=0
     fi
-    pass_check "recovery-promote" "recovery promoted on native PostgreSQL 18 within ${DRILL_RECOVERY_SECONDS}s (pg_is_in_recovery=false)"
+    if [ "$MODE" = pgrust ]; then
+        pass_check "recovery-promote" "recovery promoted on experimental pgrust target within ${DRILL_RECOVERY_SECONDS}s (pg_is_in_recovery=false; production_supported=false)"
+    else
+        pass_check "recovery-promote" "recovery promoted on native PostgreSQL 18 within ${DRILL_RECOVERY_SECONDS}s (pg_is_in_recovery=false)"
+    fi
 
     if ! out=$(psql_recovered -c "SELECT version()" 2>/dev/null); then
         DRILL_ERROR="promoted target is not accepting connections"
@@ -1831,7 +2176,25 @@ run_drill() {
         return 1
     fi
     out=$(printf '%s' "$out" | tr '\n' ' ')
-    pass_check "recovered-identity" "promoted target reports: $(oneline "$out")"
+    if [ "$MODE" = pgrust ]; then
+        pass_check "recovered-identity" "promoted experimental pgrust target (validated pgrust artifact) reports: $(oneline "$out")"
+        if ! sql_out=$(psql_recovered -c "SELECT count(*) FROM pg_am WHERE amname = 'pgrcolumnar'" 2>/dev/null); then
+            DRILL_ERROR="promoted pgrust target did not report pg_am/pgrcolumnar"
+            DRILL_ERROR_DETAIL=$DRILL_ERROR
+            fail_check "pgrust-target" "$DRILL_ERROR"
+            return 1
+        fi
+        sql_trim=$(printf '%s' "$sql_out" | tr -d '[:space:]')
+        if [ "$sql_trim" != "1" ]; then
+            DRILL_ERROR="promoted pgrust target pgrcolumnar access method count=$sql_trim (expected 1)"
+            DRILL_ERROR_DETAIL=$DRILL_ERROR
+            fail_check "pgrust-target" "$DRILL_ERROR"
+            return 1
+        fi
+        pass_check "pgrust-target" "promoted pgrust target exposes pgrust identity and pgrcolumnar access method (am_count=$sql_trim)"
+    else
+        pass_check "recovered-identity" "promoted target reports: $(oneline "$out")"
+    fi
 
     if ! wal_hex=$(psql_recovered -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>/dev/null); then
         DRILL_ERROR="promoted target did not report pg_walfile_name(pg_current_wal_lsn())"
@@ -1956,7 +2319,7 @@ run_drill() {
     done
 
     if [ "$DRILL_VERIFY_MODE" = "generic" ]; then
-        if ! sql_out=$(psql_recovered -c "$GENERIC_SQL" 2>/dev/null); then
+        if ! sql_out=$(psql_recovered -c "$generic_sql" 2>/dev/null); then
             DRILL_ERROR="generic PG18 catalog reachability SQL failed on recovered target"
             DRILL_ERROR_DETAIL=$DRILL_ERROR
             fail_check "drill-assertions" "$DRILL_ERROR"
@@ -1974,6 +2337,17 @@ run_drill() {
         esac
     fi
     pass_check "drill-assertions" "recovered target assertions passed (verification_mode=$DRILL_VERIFY_MODE tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT)"
+    if [ "$MODE" = pgrust ]; then
+        stop_server
+        if ! sql_out=$("$PG_CHECKSUMS_BIN" -D "$DATA_DIR" --check 2>&1); then
+            DRILL_ERROR="pg_checksums --check failed on stopped recovered pgrust target: $(oneline "$sql_out")"
+            DRILL_ERROR_DETAIL=$DRILL_ERROR
+            fail_check "pg-checksums" "$DRILL_ERROR"
+            return 1
+        fi
+        DRILL_CHECKSUM_VERIFIED=1
+        pass_check "pg-checksums" "stopped recovered pgrust target checksum verification passed (kind=$PG_CHECKSUMS_KIND bin=$PG_CHECKSUMS_BIN): $(oneline "$(printf '%s\n' "$sql_out" | tail -n 1)")"
+    fi
     return 0
 }
 
@@ -2070,12 +2444,34 @@ write_json_report() {
         printf '  "status": %s,\n' "$(json_q "$STATUS")"
         printf '  "exit_code": %s,\n' "$EXIT_CODE"
         printf '  "mode": %s,\n' "$(json_q "$MODE_STR")"
+        printf '  "flavor": %s,\n' "$(json_q "$MODE")"
+        printf '  "source_flavor": %s,\n' "$(json_q "$MODE")"
+        printf '  "target_flavor": %s,\n' "$(json_q "$MODE")"
         printf '  "verify_only": %s,\n' "$(json_b "$VERIFY_ONLY")"
         printf '  "dry_run": false,\n'
-        printf '  "experimental": false,\n'
-        printf '  "production_supported": true,\n'
-        printf '  "scope": %s,\n' "$(json_q "native-pg18-encrypted-pitr-cadence")"
-        printf '  "production_supported_note": %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path with passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 and local immutable-style offsite; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
+        if [ "$MODE" = pgrust ]; then
+            printf '  "experimental": true,\n'
+            printf '  "production_supported": false,\n'
+            printf '  "scope": %s,\n' "$(json_q "experimental-pgrust-source-encrypted-pitr-cadence")"
+            printf '  "production_supported_note": %s,\n' "$(json_q "experimental gated pgrust-source encrypted PITR cadence (small-scale arm64 evidence only, NOT production evidence); passphrase-only AES-256-CBC/PBKDF2 with encrypt-then-MAC HMAC-SHA256 and local immutable-style offsite; native PostgreSQL 18 remains the production PITR path")"
+            printf '  "gate": {\n'
+            printf '    "required_flag": %s,\n' "$(json_q "--experimental-pgrust-pitr")"
+            printf '    "acknowledged": true,\n'
+            printf '    "reason": %s,\n' "$(json_q "pgrust-source encrypted PITR cadence is experimental and not production-validated; native PostgreSQL 18 remains the supported production PITR path")"
+            printf '    "requirements": [%s, %s]\n' "$(json_q "--mode pgrust")" "$(json_q "--pgrust-bin DIR (pgrust artifact bins + share tree; official PG18 pg_verifybackup + pgrust/official pg_checksums)")"
+            printf '  },\n'
+        else
+            printf '  "experimental": false,\n'
+            printf '  "production_supported": true,\n'
+            printf '  "scope": %s,\n' "$(json_q "native-pg18-encrypted-pitr-cadence")"
+            printf '  "production_supported_note": %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path with passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 and local immutable-style offsite; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
+            printf '  "gate": {\n'
+            printf '    "required_flag": null,\n'
+            printf '    "acknowledged": true,\n'
+            printf '    "reason": %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR cadence is the supported production path")"
+            printf '    "requirements": []\n'
+            printf '  },\n'
+        fi
         printf '  "encryption": {\n'
         printf '    "scheme": "openssl-aes-256-cbc",\n'
         printf '    "kdf": "pbkdf2-hmac-sha256",\n'
@@ -2117,6 +2513,8 @@ write_json_report() {
         printf '    "entry_count": %s,\n' "$WAL_ENTRY_COUNT"
         printf '    "segment_count": %s,\n' "$WAL_SEGMENT_COUNT"
         printf '    "pgrc_part_count": %s,\n' "$WAL_PGRC_COUNT"
+        printf '    "pgrc_part_bytes": %s,\n' "$WAL_PGRC_BYTES"
+        printf '    "pgrc_part_files": %s,\n' "$(json_string_array ${WAL_PGRC_NAMES[@]+"${WAL_PGRC_NAMES[@]}"})"
         printf '    "newest_entry": %s,\n' "$(json_nullable_q "$WAL_NEWEST_ENTRY")"
         printf '    "newest_received_at_utc": %s,\n' "$(json_nullable_q "$WAL_NEWEST_RECEIVED_AT")"
         printf '    "newest_received_at_epoch": %s,\n' "$(json_nullable_num "$WAL_NEWEST_EPOCH")"
@@ -2125,6 +2523,47 @@ write_json_report() {
         printf '    "stale": %s,\n' "$(json_b "$WAL_STALE")"
         printf '    "future": %s,\n' "$(json_b "$WAL_FUTURE")"
         printf '    "rpo_ok": %s\n' "$(json_b "$WAL_RPO_OK")"
+        printf '  },\n'
+        printf '  "pgrust": {\n'
+        if [ "$MODE" = pgrust ]; then
+            printf '    "mode": "pgrust",\n'
+            printf '    "enabled": true,\n'
+            printf '    "experimental": true,\n'
+            printf '    "production_supported": false,\n'
+            printf '    "artifact_bin": %s,\n' "$(json_nullable_q "$PGRUST_BIN_RESOLVED")"
+            printf '    "sharedir": %s,\n' "$(json_nullable_q "$PGRUST_SHAREDIR_RESOLVED")"
+            printf '    "sharedir_source": %s,\n' "$(json_nullable_q "$PGRUST_SHAREDIR_SOURCE")"
+            printf '    "artifact_version": %s,\n' "$(json_nullable_q "$PGRUST_ARTIFACT_VERSION")"
+            printf '    "artifact_valid": %s,\n' "$(json_b "$PGRUST_ARTIFACT_OK")"
+            printf '    "target_postgres": %s,\n' "$(json_nullable_q "$PGRUST_POSTGRES_BIN")"
+            printf '    "target_psql": %s,\n' "$(json_nullable_q "$PGRUST_PSQL_BIN")"
+            printf '    "checksums_bin": %s,\n' "$(json_nullable_q "$PG_CHECKSUMS_BIN")"
+            printf '    "checksums_kind": %s,\n' "$(json_nullable_q "$PG_CHECKSUMS_KIND")"
+            printf '    "pgrc_archive_parts": %s,\n' "$WAL_PGRC_COUNT"
+            printf '    "pgrc_archive_bytes": %s,\n' "$WAL_PGRC_BYTES"
+            printf '    "pgrc_archive_parts_expected": %s,\n' "$(json_nullable_num "$EXPECT_PGRC_PARTS")"
+            printf '    "pgrc_archive_parts_ok": %s,\n' "$(json_b "$([ -z "$EXPECT_PGRC_PARTS" ] || [ "$WAL_PGRC_COUNT" -eq "$EXPECT_PGRC_PARTS" ] && printf 1 || printf 0)")"
+            printf '    "checksum_verified": %s\n' "$(json_b "$DRILL_CHECKSUM_VERIFIED")"
+        else
+            printf '    "mode": "native",\n'
+            printf '    "enabled": false,\n'
+            printf '    "experimental": false,\n'
+            printf '    "production_supported": true,\n'
+            printf '    "artifact_bin": null,\n'
+            printf '    "sharedir": null,\n'
+            printf '    "sharedir_source": null,\n'
+            printf '    "artifact_version": null,\n'
+            printf '    "artifact_valid": false,\n'
+            printf '    "target_postgres": null,\n'
+            printf '    "target_psql": null,\n'
+            printf '    "checksums_bin": null,\n'
+            printf '    "checksums_kind": null,\n'
+            printf '    "pgrc_archive_parts": %s,\n' "$WAL_PGRC_COUNT"
+            printf '    "pgrc_archive_bytes": %s,\n' "$WAL_PGRC_BYTES"
+            printf '    "pgrc_archive_parts_expected": null,\n'
+            printf '    "pgrc_archive_parts_ok": true,\n'
+            printf '    "checksum_verified": false\n'
+        fi
         printf '  },\n'
         printf '  "drill": {\n'
         printf '    "requested": %s,\n' "$(json_b "$DRILL_REQUESTED")"
@@ -2138,6 +2577,7 @@ write_json_report() {
         printf '    "verification_mode": %s,\n' "$(json_nullable_q "$DRILL_VERIFY_MODE")"
         printf '    "tables": %s,\n' "$(json_string_array ${TABLES[@]+"${TABLES[@]}"})"
         printf '    "verify_sql_count": %s,\n' "$VERIFY_SQL_COUNT"
+        printf '    "target_flavor": %s,\n' "$(json_q "$MODE")"
         printf '    "verified": %s,\n' "$(json_b "$DRILL_VERIFIED")"
         printf '    "timeline": %s,\n' "$(json_nullable_num "$DRILL_TIMELINE")"
         printf '    "rto_seconds": %s,\n' "$(json_nullable_num "$DRILL_RTO")"
@@ -2151,7 +2591,12 @@ write_json_report() {
         printf '  "limitations": [\n'
         printf '    %s,\n' "$(json_q "passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000 iterations) with encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields; no AEAD/GCM, no separate KMS/HSM MAC key hook, no automatic key rotation")"
         printf '    %s,\n' "$(json_q "offsite immutable mode is a local mode-0444 directory with append-only local manifests (optional chattr +i); not cloud object-lock/WORM or remote transport")"
-        printf '    %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path only; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
+        if [ "$MODE" = pgrust ]; then
+            printf '    %s,\n' "$(json_q "experimental small-scale arm64 pgrust-source encrypted PITR cadence (production_supported=false); native PostgreSQL 18 remains the production PITR path")"
+            printf '    %s,\n' "$(json_q "pgrust target checksum/recovery evidence is disposable-container/local only; no x86_64, hosted CI, scale or RTO/RPO SLA")"
+        else
+            printf '    %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path only; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
+        fi
         printf '    %s\n' "$(json_q "reports/history are local files unless shipped to central logging/alerting; systemd timer firing is not exercised by this script")"
         printf '  ],\n'
         printf '  "checks": ['
@@ -2207,14 +2652,33 @@ write_markdown_report() {
         printf -- '- **Status:** %s\n' "$STATUS"
         printf -- '- **Generated (UTC):** %s\n' "$NOW_ISO"
         printf -- '- **Mode:** %s\n' "$MODE_STR"
-        printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256; local immutable-style offsite; no AEAD/GCM/KMS/cloud WORM)\n'
-        printf -- '- **Experimental / production supported:** false / true (native PG18 path only; pgrust-source encrypted PITR cadence remains gated/experimental)\n'
+        if [ "$MODE" = pgrust ]; then
+            printf -- '- **Flavor / source / target:** pgrust / pgrust / pgrust (experimental gated)\n'
+            printf -- "- **Scope:** experimental pgrust-source encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256; local immutable-style offsite; no AEAD/GCM/KMS/cloud WORM)\n"
+            printf -- '- **Experimental / production supported:** true / false (experimental pgrust-source encrypted PITR cadence; NOT production PITR evidence; native PG18 is the supported path)\n'
+            printf -- "- **Gate:** \`--experimental-pgrust-pitr\` acknowledged=true; --pgrust-bin \`%s\`\n" "${PGRUST_BIN_RESOLVED:-none}"
+        else
+            printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256; local immutable-style offsite; no AEAD/GCM/KMS/cloud WORM)\n'
+            printf -- '- **Experimental / production supported:** false / true (native PG18 path only; pgrust-source encrypted PITR cadence remains gated/experimental)\n'
+        fi
         printf -- '- **Exit code:** %s\n' "$EXIT_CODE"
         printf -- "- **Basebackup:** \`%s\` label \`%s\` verified=%s\n" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" "$BASE_VERIFY_OK"
         printf -- '- **Basebackup age / max age:** %ss / %ss (stale=%s, future=%s, age_ok=%s)\n' "${BASE_AGE_SECONDS:-unknown}" "$MAX_AGE_SECONDS" "$BASE_STALE" "$BASE_FUTURE" "$BASE_AGE_OK"
         printf -- "- **WAL archive:** \`%s\` verified=%s entries=%s segments=%s\n" "${WAL_ARCHIVE_DIR_RESOLVED:-none}" "$WAL_VERIFY_OK" "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT"
         printf -- '- **WAL newest / RPO / max RPO:** %s (%s) / %ss / %ss (stale=%s, future=%s, rpo_ok=%s)\n' "${WAL_NEWEST_ENTRY:-none}" "${WAL_NEWEST_RECEIVED_AT:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$MAX_RPO_SECONDS" "$WAL_STALE" "$WAL_FUTURE" "$WAL_RPO_OK"
         printf -- "- **Offsite:** basebackup=%s wal=%s immutable=%s (local directories only; not cloud WORM)\n\n" "${BASE_OFFSITE_DIR_RESOLVED:-none}" "${WAL_OFFSITE_DIR_RESOLVED:-none}" "$OFFSITE_IMMUTABLE"
+        if [ "$MODE" = pgrust ]; then
+            printf '## Experimental pgrust-source encrypted PITR checks\n\n'
+            printf "Experimental and **not production PITR evidence**. Requires \`--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR\`; native PostgreSQL 18 remains the supported production path.\n\n"
+            printf '| Field | Value |\n| --- | --- |\n'
+            printf '| pgrust artifact | %s |\n' "$(md_escape "${PGRUST_BIN_RESOLVED:-none}")"
+            printf '| pgrust share | %s |\n' "$(md_escape "${PGRUST_SHAREDIR_RESOLVED:-none}")"
+            printf '| pgrust version | %s |\n' "$(md_escape "${PGRUST_ARTIFACT_VERSION:-unknown}")"
+            printf '| pgrust target postgres / psql | %s / %s |\n' "$(md_escape "${PGRUST_POSTGRES_BIN:-none}")" "$(md_escape "${PGRUST_PSQL_BIN:-none}")"
+            printf '| pg_checksums | %s (kind=%s verified=%s) |\n' "$(md_escape "${PG_CHECKSUMS_BIN:-none}")" "${PG_CHECKSUMS_KIND:-none}" "$DRILL_CHECKSUM_VERIFIED"
+            printf '| .pgrc archive parts / bytes | %s / %s |\n' "$WAL_PGRC_COUNT" "$WAL_PGRC_BYTES"
+            printf '| .pgrc parts expected / ok | %s / %s |\n\n' "${EXPECT_PGRC_PARTS:-none}" "$([ -z "$EXPECT_PGRC_PARTS" ] || [ "$WAL_PGRC_COUNT" -eq "$EXPECT_PGRC_PARTS" ] && printf true || printf false)"
+        fi
         printf '## Encrypted PITR drill\n\n'
         printf '| Field | Value |\n| --- | --- |\n'
         printf '| Requested / performed | %s / %s |\n' "$DRILL_REQUESTED" "$DRILL_PERFORMED"
@@ -2258,7 +2722,11 @@ write_markdown_report() {
         printf '\n## Limits\n\n'
         printf -- '- Passphrase-only AES-256-CBC/PBKDF2 with encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM, separate KMS/HSM MAC key, or automatic key rotation).\n'
         printf -- '- Local mode-0444/append-only offsite is not cloud object-lock/WORM or remote transport.\n'
-        printf -- '- Native PostgreSQL 18 encrypted PITR cadence only; pgrust-source encrypted PITR cadence remains gated/experimental.\n'
+        if [ "$MODE" = pgrust ]; then
+            printf -- '- Experimental small-scale arm64 pgrust-source encrypted PITR cadence (production_supported=false); native PostgreSQL 18 remains the production PITR path; no x86_64/hosted CI/scale SLA.\n'
+        else
+            printf -- '- Native PostgreSQL 18 encrypted PITR cadence only; pgrust-source encrypted PITR cadence remains gated/experimental.\n'
+        fi
     } > "$temp" || return 1
     chmod 600 "$temp" 2>/dev/null || true
     mv -- "$temp" "$target" || return 1
@@ -2269,6 +2737,7 @@ write_markdown_report() {
 
 write_history_record() {
     local target=$1 line parent_dir need_newline=0
+    local pgrc_ok_json scope_json experimental_json production_json
     parent_dir=$(dirname -- "$target")
     mkdir -p -- "$parent_dir" || return 1
     if [ -f "$target" ] && [ -s "$target" ]; then
@@ -2276,7 +2745,21 @@ write_history_record() {
             need_newline=1
         fi
     fi
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"mac":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
+    if [ "$MODE" = pgrust ]; then
+        experimental_json="true"
+        production_json="false"
+        scope_json=$(json_q "experimental-pgrust-source-encrypted-pitr-cadence")
+    else
+        experimental_json="false"
+        production_json="true"
+        scope_json=$(json_q "native-pg18-encrypted-pitr-cadence")
+    fi
+    if [ -z "$EXPECT_PGRC_PARTS" ] || [ "$WAL_PGRC_COUNT" -eq "$EXPECT_PGRC_PARTS" ]; then
+        pgrc_ok_json="true"
+    else
+        pgrc_ok_json="false"
+    fi
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"mac":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"source_flavor":%s,"target_flavor":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"pgrust_sharedir":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"pgrc_archive_parts_expected":%s,"pgrc_archive_parts_ok":%s,"pg_checksums_verified":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_nullable_num "$NOW_EPOCH")" \
@@ -2284,9 +2767,9 @@ write_history_record() {
         "$EXIT_CODE" \
         "$(json_q "$MODE_STR")" \
         "$(json_b "$VERIFY_ONLY")" \
-        "false" \
-        "true" \
-        "$(json_q "native-pg18-encrypted-pitr-cadence")" \
+        "$experimental_json" \
+        "$production_json" \
+        "$scope_json" \
         "$(json_q "openssl-aes-256-cbc")" \
         "$(json_q "hmac-sha256")" \
         "$(json_q "none")" \
@@ -2317,6 +2800,16 @@ write_history_record() {
         "$(json_b "$DRILL_MAX_RTO_OK")" \
         "$(json_nullable_num "$MAX_RTO_SECONDS")" \
         "$(json_b "$DRILL_TEMP_CLEAN")" \
+        "$(json_q "$MODE")" \
+        "$(json_q "$MODE")" \
+        "true" \
+        "$(json_nullable_q "$PGRUST_BIN_RESOLVED")" \
+        "$(json_nullable_q "$PGRUST_SHAREDIR_RESOLVED")" \
+        "$WAL_PGRC_COUNT" \
+        "$WAL_PGRC_BYTES" \
+        "$(json_nullable_num "$EXPECT_PGRC_PARTS")" \
+        "$pgrc_ok_json" \
+        "$(json_b "$DRILL_CHECKSUM_VERIFIED")" \
         "$WARNING_COUNT" \
         "$ERROR_COUNT")
     if [ "$need_newline" -eq 1 ]; then
@@ -2356,15 +2849,30 @@ if [ "$EXIT_CODE" -ne 0 ]; then
         printf '%s: error: %s\n' "$SCRIPT_NAME" "${ERRORS[$i]}" >&2
         i=$((i + 1))
     done
-    printf '%s: PITR_ENCRYPTED_CADENCE_FAIL status=%s mode=%s experimental=false production_supported=true basebackup=%s label=%s base_age=%s rpo=%s drill_performed=%s rto=%s errors=%s warnings=%s\n' \
-        "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
-        "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$DRILL_PERFORMED" \
-        "${DRILL_RTO:-n/a}" "$ERROR_COUNT" "$WARNING_COUNT"
+    if [ "$MODE" = pgrust ]; then
+        printf '%s: PITR_ENCRYPTED_CADENCE_FAIL status=%s mode=%s flavor=pgrust experimental=true production_supported=false source_flavor=pgrust pgrust_bin=%s pgrc_parts=%s basebackup=%s label=%s base_age=%s rpo=%s drill_performed=%s rto=%s errors=%s warnings=%s\n' \
+            "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${PGRUST_BIN_RESOLVED:-none}" "$WAL_PGRC_COUNT" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+            "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$DRILL_PERFORMED" \
+            "${DRILL_RTO:-n/a}" "$ERROR_COUNT" "$WARNING_COUNT"
+    else
+        printf '%s: PITR_ENCRYPTED_CADENCE_FAIL status=%s mode=%s experimental=false production_supported=true basebackup=%s label=%s base_age=%s rpo=%s drill_performed=%s rto=%s errors=%s warnings=%s\n' \
+            "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+            "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$DRILL_PERFORMED" \
+            "${DRILL_RTO:-n/a}" "$ERROR_COUNT" "$WARNING_COUNT"
+    fi
     exit 1
 fi
-printf '%s: PITR_ENCRYPTED_CADENCE_OK status=%s mode=%s experimental=false production_supported=true basebackup=%s label=%s base_age_seconds=%s rpo_seconds=%s wal_entries=%s wal_segments=%s drill_performed=%s rto_seconds=%s recovery_seconds=%s offsite=%s offsite_immutable=%s warnings=%s\n' \
-    "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
-    "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" \
-    "$DRILL_PERFORMED" "${DRILL_RTO:-n/a}" "${DRILL_RECOVERY_SECONDS:-n/a}" \
-    "base:${BASE_OFFSITE_DIR_RESOLVED:-none},wal:${WAL_OFFSITE_DIR_RESOLVED:-none}" "$OFFSITE_IMMUTABLE" "$WARNING_COUNT"
+if [ "$MODE" = pgrust ]; then
+    printf '%s: PITR_ENCRYPTED_CADENCE_OK status=%s mode=%s flavor=pgrust experimental=true production_supported=false source_flavor=pgrust target_flavor=pgrust pgrust_bin=%s pgrc_parts=%s basebackup=%s label=%s base_age_seconds=%s rpo_seconds=%s wal_entries=%s wal_segments=%s drill_performed=%s rto_seconds=%s recovery_seconds=%s pg_checksums_verified=%s offsite=%s offsite_immutable=%s warnings=%s\n' \
+        "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${PGRUST_BIN_RESOLVED:-none}" "$WAL_PGRC_COUNT" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+        "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" \
+        "$DRILL_PERFORMED" "${DRILL_RTO:-n/a}" "${DRILL_RECOVERY_SECONDS:-n/a}" "$DRILL_CHECKSUM_VERIFIED" \
+        "base:${BASE_OFFSITE_DIR_RESOLVED:-none},wal:${WAL_OFFSITE_DIR_RESOLVED:-none}" "$OFFSITE_IMMUTABLE" "$WARNING_COUNT"
+else
+    printf '%s: PITR_ENCRYPTED_CADENCE_OK status=%s mode=%s experimental=false production_supported=true basebackup=%s label=%s base_age_seconds=%s rpo_seconds=%s wal_entries=%s wal_segments=%s drill_performed=%s rto_seconds=%s recovery_seconds=%s offsite=%s offsite_immutable=%s warnings=%s\n' \
+        "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" \
+        "${BASE_AGE_SECONDS:-unknown}" "${WAL_RPO_SECONDS:-unknown}" "$WAL_ENTRY_COUNT" "$WAL_SEGMENT_COUNT" \
+        "$DRILL_PERFORMED" "${DRILL_RTO:-n/a}" "${DRILL_RECOVERY_SECONDS:-n/a}" \
+        "base:${BASE_OFFSITE_DIR_RESOLVED:-none},wal:${WAL_OFFSITE_DIR_RESOLVED:-none}" "$OFFSITE_IMMUTABLE" "$WARNING_COUNT"
+fi
 exit 0

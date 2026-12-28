@@ -465,7 +465,7 @@ missing/tampered MAC or legacy v1/unauthenticated artifacts fail-closed;
 `pitr_encrypted_cadence.sh` reports `encryption.mac_alg=hmac-sha256`,
 `authenticated=true` and JSONL `mac`; passphrase/key stays in file/private temp
 only, never argv/logs/meta/report. Offline suites: 45 encryption + 73
-immutable/KMS + 146 WAL + 267 basebackup + 209 PITR cadence + 50 backup cadence
+immutable/KMS + 146 WAL + 274 basebackup + 300 PITR cadence + 50 backup cadence
 all PASS. Disposable `postgres:18 --network none` arm64 live (PG18.7, OpenSSL
 3.5.10, Perl 5.40.1): encrypted logical backup/restore + immutable verify,
 encrypted WAL push/fetch/verify, encrypted basebackup verify/restore, encrypted
