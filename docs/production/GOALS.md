@@ -3642,3 +3642,29 @@ TLS client options.
   **Hosted container push/sign/verify and hosted action-pins job not run**
   (owner registry credentials/secrets/approval + GitHub Actions disabled on
   fork); no hosted run or published image claim.
+
+### Item 6 follow-up W212 (2026-12-28)
+
+- **W212 extended upstream SQL regression coverage (non-gating lane):** added
+  `scripts/regress/run-extended-sql-regression.sh` (`--plan`/`--check`/
+  `--dry-run`/live, disposable digest-pinned `postgres:18`, reuse of existing
+  `run-sql-regression.sh`, fail-closed harness/timeout/report validation,
+  JSON+Markdown reports with hashes) and offline test
+  `scripts/regress/test_extended_sql_regression.sh` (**88 passed, 0 failed**).
+  Curated 5-batch selection of **35 additional upstream 18.6 tests disjoint
+  from the 112-test policy baseline** plus baseline prerequisite
+  `create_index` (36 requested; bounded 15-40; no C `regress.so`/`test_setup`;
+  112 policy baseline and `sql_divergence_register.json` unchanged). Live
+  Linux aarch64 Docker run against W199/W168 full artifact: harness OK,
+  extended **29 PASS / 6 FAIL / 0 SKIP**, prerequisite 0/1 (known tie-order),
+  total **29 PASS / 7 FAIL / 0 SKIP**; six extended failures are plan-shape
+  (`generated_virtual`, `limit`, `incremental_sort` incl. parallel/Gather
+  carve, `groupingsets`) or unspecified-order fixtures (`sqljson` window
+  aggregate, `tsrf` `DISTINCT ON` without `ORDER BY`), with no new value bug,
+  internal error, timeout, or C-extension failure. No fixes applied; expected
+  outputs/SQL unmodified. Raw evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w212-sql-extended/`; results
+  doc `docs/production/sql-regression-extended-results.md`. Remaining gaps:
+  planner parity, 71 unselected upstream tests (heavy/extension/partition/
+  ICU/stats etc.), no CI wiring for extended lane, no x86_64 live run/hosted
+  Actions.

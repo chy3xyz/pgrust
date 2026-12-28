@@ -371,6 +371,14 @@ workflow drift guard (`scripts/ci/test_workflow_matrix.py`). All additions are
 locally dry-run/unit/actionlint-validated only; full-workspace compile and
 sanitizer/live drills were not executed in this batch. See `docs/ci-matrix.md`.
 
+W212 adds a deterministic non-gating extended SQL coverage lane
+(`scripts/regress/run-extended-sql-regression.sh`, offline tests 88 passing)
+covering 35 additional upstream 18.6 tests outside the unchanged 112-test
+policy baseline; live arm64 Docker evidence is **29 PASS / 6 FAIL** extended
+plus the known baseline `create_index` prerequisite, with failures limited to
+output/plan-shape and unspecified-order fixtures and no new value bug (see
+`docs/production/sql-regression-extended-results.md`).
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),
