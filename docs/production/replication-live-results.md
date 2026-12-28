@@ -2203,6 +2203,101 @@ STONITH provider integration or production consensus, no production failure
 detector/autonomous HA manager; external hook is an operator-supplied
 integration seam only; production multi-host RTO/RPO SLA still unverified/open.
 
+## W220 — external fencing hook + failure-detector/RTO/RPO/SLA parity for experimental auto-failover and quorum drills (2026-12-28)
+
+Brought the W206 operator-supplied external fencing hook and
+failure-detector/RTO/RPO/SLA reporting seams to the other two experimental HA
+drills. Still **single-host disposable witness/process-stop simulation**:
+`production_supported=false`, `stonith_proof=false`, `production_fencing=false`,
+`consensus_simulation=true` (auto-failover `automatic_fencing=true` only for
+the exercised local process-stop/external hook path; quorum keeps
+`automatic_failover=false`, `automatic_fencing=false`); not multi-host,
+STONITH/out-of-band/storage fencing, production consensus/HA or production SLA.
+No pgrust Rust change, no workflow/CI/verify-all edit.
+
+- **`scripts/replication/ha_auto_failover_drill.sh`:** optional
+  `--fencing-command CMD` + `--fencing-timeout S` (1..120, default 10) replace
+  the built-in local SIGCONT+SIGKILL process-stop action in the positive fence
+  and negative-C injected fence failure. Command runs via `bash -c` with
+  validated safe env `PGRUST_FENCE_NODE`, `PGRUST_FENCE_EPOCH`,
+  `PGRUST_FENCE_TARGET`, `PGRUST_FENCE_TARGET_IP`, `PGRUST_FENCE_ROLE`,
+  `PGRUST_FENCE_REASON`; exit 0 within timeout = confirmed fence (still
+  followed by bounded post-fence write-probe rejection), nonzero/timeout/
+  missing command => fail-closed `FENCE_UNCONFIRMED` with no promotion. Raw
+  command is never logged/in report; stdout/stderr is captured in its own
+  process group, bounded (<=1024 B + truncation) and redacted. Default with no
+  hook preserves local process-stop behavior
+  (`fencing_kind=fencing_provider=local_process_stop`,
+  `fencing_command_configured=false`). Report adds `fencing_provider`,
+  `fencing_command_configured`, `fencing_scope`, fence
+  `provider/scope/command_configured/timeout_seconds/result/timed_out/
+  evidence_captured/durations_ms/output_excerpt/exit_code` and negative-fence
+  equivalents; failure_detection positive timestamps; `rto_rpo.rto_ms`
+  (failure detected -> first successful client write/read row 904 on promoted
+  primary), full phase timestamps, `rpo` (acked 2/lost 0/local-only 902
+  excluded/unacked 0) alongside legacy `failover_rto_ms`; `sla` block with
+  optional `--sla-rto-ms N` / `--sla-rpo-rows N` (PASS/FAIL/NOT_CONFIGURED,
+  report-only default, `--enforce-sla` requires a threshold and aborts
+  fail-closed exit 1/status FAIL when missed).
+- **`scripts/replication/ha_quorum_drill.sh`:** same `--fencing-command` /
+  `--fencing-timeout` contract replaces manual SIGSTOP in the positive fence
+  and adds a new negative fence-unconfirmed refusal
+  (`negative_fence_failure` / `negative_fence_unconfirmed_refusal` step:
+  witness majority epoch 2 available but injected fence failure =>
+  `FENCE_UNCONFIRMED`, no promote, standby in recovery, timeline unchanged, old
+  primary alive, no dual-written rows). Default preserves manual SIGSTOP
+  (`fencing_kind=fencing_provider=manual_sigstop`,
+  `fencing_command_configured=false`). Report gains `fencing_provider`/
+  `fencing_command_configured`/`fencing_scope`, `config`, `failure_detection`
+  timings, `fence` provider/result/timed-out/evidence/output fields,
+  `negative_fence_failure`, `rto_rpo` (`rto_ms` = failure detected -> row 904 on
+  promoted primary; acked 2/lost 0/local-only 902 excluded/unacked 0; legacy
+  `failover_rto_ms`), and `sla` report-only/enforce-fail block with same
+  options. `automatic_failover=false`, `automatic_fencing=false` unchanged.
+- **Validator/tests/docs:** `scripts/ci/experimental_report.py`
+  (`ha-quorum`, `ha-auto-failover`) validates the W220 optional additions
+  fail-closed (external-provider consistency, redacted bounded evidence,
+  timeout/result/timed-out, negative fence refusal, failure-detector timing,
+  RTO/RPO timestamp/definition/ordering/`rpo` consistency, SLA
+  limits/checks/overall/enforce/report-only, rejects enforced-FAIL PASS) while
+  keeping legacy reports without W220 fields valid. Python report tests:
+  `test_ha_quorum_report.py` **20** (+7), `test_ha_auto_failover_report.py`
+  **23** (+6), `test_ha_multicontainer_report.py` **24** unchanged — all pass;
+  `test_replication_drills.sh` **136 passed/0 failed** (+14); `bash -n`,
+  shellcheck, doc-paths, script-lint and security-ratchet checked. Runbook +
+  GOALS/README/verification-gaps updated with explicit single-host/
+  integration-seam caveats.
+
+**Live validation** (macOS arm64 + OrbStack Docker 29.8.2 linux/arm64,
+official `postgres:18 --network none`, reused W186-fixed arm64 artifact
+`b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`, stub
+`sigstop`s old-primary process by target port and emits fake
+`password=SUPERSECRET...`/`secret=abc123`/`token=SUPERSECRET...` values to
+exercise redaction; each drill ran as `postgres` with repo/artifact read-only;
+no leftover containers/run dirs):
+
+| Drill/run | Key observed result | Exit / validator |
+|---|---|---|
+| Auto-failover external hook exit-1 negative + enforce SLA | provider=`external_command`, command_configured=true, timeout_s=5, result=confirmed, exit=0, evidence_captured=true, excerpt `fenced node=primary epoch=2 target=old_primary:55502 password=[REDACTED] secret=[REDACTED] connection ok`; fake secrets absent from report/logs; negative C target `old_primary:55502-injected-missing` rc=1 timed_out=false `unconfirmed_exit_rc_1` => `FENCE_UNCONFIRMED`, no promote, old primary alive, timeline unchanged 1; fence before `pg_promote=t`, timeline 1->2; `rto_ms=3011`, `failover_rto_ms=4277`, `rpo_rows_lost=0`; SLA rto 60000ms/rpo 0 PASS with `--enforce-sla` | exit 0, validator PASS |
+| Auto-failover external hook timeout negative (`--fencing-timeout 2`, stub sleeps 30s) | positive confirmed (`rto_ms=3005`, `failover_rto_ms=4260`, rpo 0); negative C rc=124 timed_out=true `unconfirmed_timeout` => `FENCE_UNCONFIRMED`, no timeline bump, old primary alive; SLA report-only PASS | exit 0, validator PASS |
+| Auto-failover default local process-stop regression + report-only SLA fail (`--sla-rto-ms 1 --sla-rpo-rows 0`) | provider=kind=`local_process_stop`, command_configured=false, timeout_s=10, result=confirmed, exit=0, process-stop fence confirmed before promote, timeline 1->2; `rto_ms=1851`, `failover_rto_ms=3119`, rpo 0; `sla overall=FAIL rto_check=FAIL report_only=true enforce=false` accepted in PASS report | exit 0, validator PASS |
+| Auto-failover `--enforce-sla` fail-closed (rto limit 1ms) | error `SLA enforcement failed (--enforce-sla): observed_rto_ms=1860 limit_rto_ms=1 (FAIL); observed_rpo_rows=0 limit_rpo_rows=0 (PASS)`, status FAIL exit 1, `rto_ms=1860`, rpo 0 | exit 1 (expected), validator exit 1 refuses FAIL report |
+| Quorum external hook exit-1 negative + enforce SLA | provider=`external_command`, command_configured=true, timeout_s=5, result=confirmed, exit=0, evidence_captured=true, excerpt `fenced node=primary epoch=2 target=old_primary:55452 password=[REDACTED] secret=[REDACTED] connection ok`; negative fence-unconfirmed refusal rc=1 timed_out=false `unconfirmed_exit_rc_1` => `FENCE_UNCONFIRMED` with majority epoch 2 grant 2/3, no promote, standby in recovery, timeline 2 absent, old primary alive, no dual-write; positive fence confirmed before `pg_promote=t`, timeline 1->2; `rto_ms=4281`, `failover_rto_ms=4352`, rpo 0; SLA rto 120000ms/rpo 0 PASS with enforce | exit 0, validator PASS |
+| Quorum external hook timeout negative (`--fencing-timeout 2`) | positive confirmed (`rto_ms=6446`, `failover_rto_ms=6526`, rpo 0); negative refusal rc=124 timed_out=true `unconfirmed_timeout` => `FENCE_UNCONFIRMED`, no timeline bump, old primary alive; SLA report-only PASS | exit 0, validator PASS |
+| Quorum default manual SIGSTOP regression + report-only SLA fail (`--sla-rto-ms 1 --sla-rpo-rows 0`) | provider=kind=`manual_sigstop`, command_configured=false, timeout_s=10, result=confirmed, exit=0, SIGSTOP fence before promote, timeline 1->2; `rto_ms=4423`, `failover_rto_ms=4519`, rpo 0; `sla overall=FAIL rto_check=FAIL report_only=true` accepted in PASS report | exit 0, validator PASS |
+| Quorum `--enforce-sla` fail-closed (rto limit 1ms) | error `SLA enforcement failed (--enforce-sla): observed_rto_ms=4586 limit_rto_ms=1 (FAIL); observed_rpo_rows=0 limit_rpo_rows=0 (PASS)`, status FAIL exit 1 | exit 1 (expected), validator exit 1 refuses FAIL report |
+
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w220-ha-fencing-parity/`
+(`README.md`, `env.txt`, `w220-fence-stub.sh`, `report-*.json`,
+`drill-*-stdout/stderr.log`, `validator-*-summary.txt`/`stderr.txt`,
+`fence-invocations*.log`, `sha256sums.txt`). **Remaining caveats:** still
+single-host experimental witness/process-stop simulation, not multi-host,
+STONITH/out-of-band/storage fencing, production consensus/HA manager or
+production RTO/RPO SLA; the external hook is an operator-supplied integration
+seam only (no built-in IPMI/cloud/power provider); quorum remains manual
+(`automatic_failover=false`, `automatic_fencing=false`); production multi-host
+failure detection/fencing/consensus/SLA and x86_64/hosted CI remain open.
+
 ## W193 — SyncRep timeout/cancel semantics as repeatable multi-container HA drill gate (2026-12-24)
 
 Date: 2026-12-24. Host: macOS arm64 + Docker (linux/arm64, local `postgres:18` image, `psql 18.7`). Worktree branch `swarm/w193-syncrep-timeout-drill` based on main `371177bf51` (includes W186 `b22619a35f`); no pgrust Rust code changed. Fresh W186 Linux arm64 dist artifact tarball SHA-256 `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662` (`postgres` SHA-256 `c574af7fa7787aecd9fd0c0925f58c4c7847d279526d27240fb7148b007d99e7`). Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`.

@@ -105,6 +105,13 @@ settings and report-only/enforce-fail RTO/RPO SLA evaluation to the
 experimental multi-container drill; it remains single-Docker-host
 experimental (no built-in IPMI/cloud STONITH provider, no consensus
 implementation, no multi-host validation, no production SLA).
+W220 brings the same optional external fencing hook
+(`--fencing-command`/`--fencing-timeout`, safe `PGRUST_FENCE_*` env,
+fail-closed `FENCE_UNCONFIRMED`) and failure-detector/RTO/RPO/SLA reporting
+(`--sla-rto-ms`/`--sla-rpo-rows`/`--enforce-sla`) to the experimental
+single-host `ha_auto_failover_drill.sh` and `ha_quorum_drill.sh` as well;
+still single-host witness/process-stop simulation, not multi-host/STONITH/
+consensus/production SLA evidence.
 W167 added the gated
 real-kernel network-partition drill (`network_partition_drill.sh
 --experimental-netns-partition`; Linux network namespaces + veth + `tc netem`
@@ -778,6 +785,66 @@ report) when a threshold is missed. Reports keep `fencing_provider`/
 `ha-multicontainer` validator accepts legacy W193/W181 reports without W206
 fields and fails closed on malformed/missing external-provider or SLA fields
 (including enforced-FAIL PASS reports).
+
+**W220 — external fencing hook and lab RTO/RPO SLA parity for the other two
+experimental HA drills (still single-host, not STONITH/production HA/SLA).**
+`ha_auto_failover_drill.sh` and `ha_quorum_drill.sh` accept the same optional
+`--fencing-command CMD` and `--fencing-timeout S` (default 10, bounds 1..120)
+plus `--sla-rto-ms N`, `--sla-rpo-rows N`, `--enforce-sla` semantics as W206:
+
+```bash
+scripts/replication/ha_auto_failover_drill.sh --experimental-ha-auto-failover \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --fencing-command '/path/to/operator-fence-wrapper.sh' --fencing-timeout 5 \
+  --sla-rto-ms 60000 --sla-rpo-rows 0 [--enforce-sla] \
+  --work-dir /tmp --report /tmp/pgrust-ha-auto-failover-report.json
+
+scripts/replication/ha_quorum_drill.sh --experimental-ha-quorum \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --fencing-command '/path/to/operator-fence-wrapper.sh' --fencing-timeout 5 \
+  --sla-rto-ms 120000 --sla-rpo-rows 0 [--enforce-sla] \
+  --work-dir /tmp --report /tmp/pgrust-ha-quorum-report.json
+```
+
+The command runs via `bash -c` with validated safe env
+`PGRUST_FENCE_NODE`, `PGRUST_FENCE_EPOCH`, `PGRUST_FENCE_TARGET`,
+`PGRUST_FENCE_TARGET_IP`, `PGRUST_FENCE_ROLE=old_primary`, and
+`PGRUST_FENCE_REASON` (identifiers `[A-Za-z0-9._:-]+`; for these host-process
+drills the target is `old_primary:<port>`). Exit `0` within timeout means a
+confirmed fence and is still followed by the bounded post-fence write-probe
+rejection; nonzero exit, timeout (`124`), missing/unexecutable command, or
+spawn failure => fail-closed `FENCE_UNCONFIRMED` with no promotion (the
+quorum drill also runs an explicit negative fence-unconfirmed refusal step
+before its positive fence). Raw commands are never logged/in the report;
+stdout/stderr is captured in its own process group, redacted and bounded
+(<=1024 B + truncation marker). Without `--fencing-command`, behavior is
+unchanged: auto-failover keeps local SIGCONT+SIGKILL process-stop
+(`fencing_provider=local_process_stop`) and quorum keeps manual SIGSTOP
+(`fencing_provider=manual_sigstop`, `automatic_failover=false`,
+`automatic_fencing=false`).
+
+Reports add `fencing_provider`/`fencing_command_configured`/`fencing_scope`,
+fence `timeout_seconds/result/timed_out/evidence_captured/durations_ms/
+output_excerpt/exit_code` (plus negative-fence equivalents),
+`failure_detection` timing, `rto_rpo.rto_ms` = failure detected
+(`failure_detected_at_ms`) -> first successful client write/read on promoted
+primary (`client_success_at_ms`, row 904) alongside legacy `failover_rto_ms`,
+and `rpo` (acked committed 2 / acked lost 0 / local-only row 902 excluded /
+unacked 0 / `rpo_rows_lost=0`). `--sla-rto-ms N` (1..600000) and
+`--sla-rpo-rows N` (0..1000000) produce PASS/FAIL/NOT_CONFIGURED checks that
+are **report-only** by default; `--enforce-sla` requires at least one
+threshold and aborts fail-closed (exit 1, status FAIL, no PASS report) when
+missed. The `ha-auto-failover` / `ha-quorum` validators accept legacy reports
+without W220 fields and fail closed on malformed/tampered external-hook,
+negative-fence, RTO/RPO and SLA fields. These remain experimental single-host
+disposable lab observations: not multi-host, not STONITH/out-of-band/storage
+fencing proof, not production consensus/HA/failure-detector, and not
+production RTO/RPO/SLA guarantees (`production_supported=false`,
+`stonith_proof=false`, `production_fencing=false`). Live validation on
+W186-fixed arm64 artifact: 8/8 drill runs (external exit-1 + timeout negative
++ default local regression + enforce-SLA fail-closed for both drills) plus
+validator PASS/tamper checks; evidence outside repo in
+`w220-ha-fencing-parity/`.
 
 Experimental real kernel network-namespace/netem/iptables partition drill
 (disposable privileged container, opt-in, separate gated script; NOT
