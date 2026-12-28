@@ -1020,6 +1020,17 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: monitoring dashboard validator self-test OK"
+    if ! out="$(python3 scripts/ops/test_memory_views.py 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_memory_views.py failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^memory-views contract: OK' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_memory_views.py did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: memory-broker SQL/Rust contract tests OK"
 
     if ! out="$(bash scripts/ops/test_observability_live_drill.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
