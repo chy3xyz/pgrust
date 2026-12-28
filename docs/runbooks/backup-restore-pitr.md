@@ -343,7 +343,11 @@ Notes on options and retention:
   `PITR_ENCRYPTED_MAC_KMS_ENVELOPE_FILE`, `PITR_ENCRYPTED_MAC_KEY_ID`.
   Key material is never placed in argv, logs, `.meta`, manifests, or reports
   (the key path is allowed); there is no built-in external KMS/HSM/cloud
-  client, only the operator hook/command contract.
+  client, only the operator hook/command contract. With an independent MAC
+  key, `verify`/`--verify-only` authenticates ciphertext with the independent
+  key and does not decrypt, so a wrong passphrase is not detected by
+  verify-only; wrong passphrase fails closed at restore/fetch and at the full
+  cadence drill restore step (W241 live-validated, offline regression tests).
   **Construction:** when no separate key is configured the W226 derived-v2
   construction above is unchanged. With an independent key the helper uses a
   domain-separated v3 construction:
@@ -1445,6 +1449,40 @@ trust auth, no multi-host/DNS/PKI rotation/cross-host transport, no
 AEAD/KMS/cloud WORM. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w232-pgrust-tls-followup/`.
 
+W241 independent MAC key + pgrust TLS/SCRAM integration (live validation): a
+pgrust 0.4 TLS/SCRAM source (`ssl=on`, `hostssl replication`/`hostssl all`
+`scram-sha-256`, `hostnossl reject`, SCRAM roles, by-reference columnar
+`pgrc_parts_in_wal=reference`/`pgrc_archive_parts=on`/`pgrc_ref_min_bytes=1`)
+with a random 64-byte raw independent MAC key file (0600, `--mac-key-id
+w241-independent-mac-1`) produced W230 v3 basebackup manifests (`v3` 15
+fields + immutable 12 fields) and WAL manifests (`v3` 14 fields + immutable 12
+fields, 22 `.pgrc` parts) authenticated with `mac_key_source=independent`;
+`basebackup_crypt.sh`/`wal_archive_crypt.sh` verify/restore/fetch accepted the
+independent key via CLI and `BASEBACKUP_MAC_*`/`PITR_ENCRYPTED_MAC_*` env; a
+KMS MAC-unwrap hook (key on stdout -> private temp, envelope on stdin,
+`MAC_KEY_ID` env) worked for basebackup backup/verify/restore and cadence
+verify-only (`mac_kms_hook=true`), adding a second basebackup `*.backup`
+history/segments so the final WAL manifest had 30 entries (6 segments + 2
+`.backup` + 22 `.pgrc`). Gated `pitr_encrypted_cadence.sh --mode
+pgrust --experimental-pgrust-pitr --pgrust-bin /art/bin` verify-only + T1/T2
+PASS with `encryption.mac_key_source=independent`, `mac_key_id`,
+`authenticated=true`, `mac_alg=hmac-sha256`, reports/history mode 0600 (T1
+RTO 3s/recovery 2s, T2 RTO 4s/recovery 3s); wrong
+passphrase fails closed at restore/fetch/full cadence drill (independent-MAC
+verify-only does not decrypt); 58 fail-closed negatives covered wrong/missing/
+short/0644 MAC key, tampered source/id/ciphertext/metadata/v3 header/immutable
+manifest, KMS hook fail/short output, wrong CA/password/`sslmode=disable`
+basebackup, wrong passphrase restore/fetch/full drill, and no-gate rc3; no
+target/partial publish; secret sweep clean (MAC key/passphrase never
+argv/logs/reports). Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w241-independent-mac-tls-pgrust/`.
+Honest limits unchanged: small arm64 single-container experimental gated
+pgrust (`production_supported=false`; native PG18 remains production PITR
+path); passphrase-only AES-256-CBC/PBKDF2 + W230 independent MAC/KMS hook (no
+AEAD/GCM, built-in external KMS/HSM, cloud WORM, or automatic rotation);
+temporary restore target private Unix-socket trust; no multi-host/DNS/x86_64/
+hosted CI/scale SLA.
+
 #### 5.1.3 Encrypted PITR cadence (`pitr_encrypted_cadence.sh`, W222)
 
 `scripts/ops/pitr_encrypted_cadence.sh` is the scheduled/recorded cadence
@@ -1455,7 +1493,12 @@ helpers directly. W228 verified the full drill also runs with source
 exported; W232 verified the gated experimental pgrust mode likewise runs
 verify-only/T1/T2 with inherited pgrust-source TLS env (`experimental=true`,
 `production_supported=false`, `source_flavor=pgrust`, 27 encrypted WAL entries
-incl. 22 `.pgrc`, W226 MAC); the restored local target connects only over its
+incl. 22 `.pgrc`, W226 MAC); W241 verified the same gated pgrust mode with
+W230 independent MAC key file + KMS MAC-unwrap hook via CLI and
+`PITR_ENCRYPTED_MAC_*` env (verify-only/T1/T2 full drill, restore_command and
+restore/fetch MAC arg propagation, v3 manifests, reports/history MAC fields,
+key/tamper negatives; independent-MAC verify-only does not decrypt so wrong
+passphrase fails closed at restore/fetch/full drill); the restored local target connects only over its
 private socket and starts postgres with `PGPASSWORD`/`PGPASSFILE` unset:
 
 1. `basebackup_crypt.sh verify --backup-dir DIR --label LABEL
@@ -1741,8 +1784,10 @@ disposable privileged arm64 container/systemd (native + gated pgrust modes),
 not on a real host/VM or non-privileged systemd/AppArmor/SELinux host.
 
 **W227 gated pgrust-source validation.** `scripts/ops/test_pitr_encrypted_cadence.sh`
-passes **325/325** offline cases after merging W226/W228/W230/W232 and W235's
-`/bin/sh` restore-wrapper cases (bash -n + shellcheck 0.12.0 clean): existing native cases preserved plus gate exit-3/rejection cases, explicit
+passes **341/341** offline cases after merging W226/W228/W230/W232, W235's
+`/bin/sh` restore-wrapper cases, and W241's independent-MAC CLI/env/restore-
+command/full-drill + v3 immutable-manifest cases (bash -n + shellcheck 0.12.0
+clean): existing native cases preserved plus gate exit-3/rejection cases, explicit
 `--mode native`, pgrust artifact/share/checksum validation negatives,
 gated dry-run/check no-write plans, pgrust verify-only report/history fields
 (`experimental=true`, `production_supported=false`, `source_flavor=pgrust`,
@@ -1804,9 +1849,13 @@ construction, records/authenticates `mac_key_source`/`mac_key_id`, verifies
 fail-closed on key/key-source/id mismatch, and is threaded through
 `backup_cadence.sh`/`pitr_encrypted_cadence.sh` reports and history
 (`mac_key_source`, `mac_key_id`, `authenticated`, `mac_alg`). Offline suites at
-W230: 70 `test_backup_encryption.sh`, 89 `test_backup_immutable_kms.sh`, 175
-`test_wal_archive_crypt.sh`, 308 merged `test_basebackup_crypt.sh`, 323 merged
-`test_pitr_encrypted_cadence.sh`, 61 `test_backup_cadence.sh` (all PASS;
+W230/W241: 70 `test_backup_encryption.sh`, 89 `test_backup_immutable_kms.sh`,
+182 `test_wal_archive_crypt.sh` (W241 independent-MAC wrong-passphrase
+fetch/verify + tampered v3 immutable manifest), 317 merged
+`test_basebackup_crypt.sh` (W241 independent-MAC restore/fetch wrong
+passphrase + env + tampered v3 immutable manifest), 341 merged
+`test_pitr_encrypted_cadence.sh` (W241 env MAC verify-only/full drill +
+restore_command propagation), 61 `test_backup_cadence.sh` (all PASS;
 `bash -n`/`shellcheck` clean). Live validation in disposable
 `postgres:18 --network none` arm64 (PG18.7/OpenSSL 3.5.10/Perl 5.40.1):
 logical backup/restore/immutable verify + KMS MAC hook, WAL push/fetch/verify +

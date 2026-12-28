@@ -712,6 +712,28 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   private Unix-socket trust auth, no multi-host/DNS/service switch/cutover
   certification/large scale/x86_64/hosted CI/external PKI; passphrase-only
   AES-CBC/PBKDF2 + W226 MAC, no AEAD/KMS/cloud WORM.
+- Independent MAC key + KMS MAC hook with pgrust 0.4 TLS/SCRAM and gated PITR
+  (W241): live-validated pgrust 0.4 TLS/SCRAM source with encrypted WAL and
+  basebackup using a random independent raw MAC key file (`--mac-key-file`/
+  `--mac-key-id`, W230 v3 manifests, 22 `.pgrc` parts) plus KMS MAC-unwrap hook
+  (envelope stdin + `MAC_KEY_ID`, key only stdout/private temp) through
+  `basebackup_crypt.sh` backup/verify/restore and gated
+  `pitr_encrypted_cadence.sh --mode pgrust --experimental-pgrust-pitr` with
+  CLI and `PITR_ENCRYPTED_MAC_*` env: verify-only + T1/T2 PASS
+  (`mac_key_source=independent`, `authenticated=true`, `mac_alg=hmac-sha256`,
+  reports/history 0600, stopped pgrust `pg_checksums --check`, timeline 2/3s
+  T1 + 4s T2 RTO, 30 final WAL entries incl. 22 `.pgrc`), 58
+  fail-closed key/tamper/TLS/KMS/no-gate/wrong-passphrase negatives with no
+  target publish, secret sweep clean. Offline suites 317 basebackup / 182 WAL
+  / 341 cadence PASS. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w241-independent-mac-tls-pgrust/`.
+  Limits: small arm64 single-container experimental gated pgrust
+  (`production_supported=false`, native PG18 remains production PITR path);
+  passphrase-only AES-256-CBC/PBKDF2 + W230 independent MAC/KMS hook (no
+  AEAD/GCM, built-in external KMS/HSM/cloud WORM, automatic rotation);
+  temporary restore target Unix-socket trust; independent-MAC verify-only does
+  not decrypt (wrong passphrase fails at restore/fetch/full drill); no
+  multi-host/DNS/x86_64/hosted CI/scale SLA.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
