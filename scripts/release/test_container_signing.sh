@@ -185,5 +185,18 @@ fi
 out=$(bash "$pins" --root "$pins_bad" --json 2>&1)
 if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["unpinned"].__len__()==2 and d["pinned"]==1' "$out"; then ok "pins --json report parses"; else bad "pins json: $out"; fi
 
+# --- release/supply-chain workflow wiring (W213) ----------------------------
+workflow_test="$here/test_release_container_workflow.py"
+if [ ! -f "$workflow_test" ]; then
+    bad "missing $workflow_test"
+else
+    out=$(python3 "$workflow_test" 2>&1); rc=$?
+    if [ "$rc" -eq 0 ] && grep -Eq '^test_release_container_workflow\.py: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        ok "release container workflow wiring + strict action pins ($(tail -n 1 <<< "$out"))"
+    else
+        bad "release container workflow wiring rc=$rc: $out"
+    fi
+fi
+
 printf 'test_container_signing.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

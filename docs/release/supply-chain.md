@@ -10,7 +10,15 @@ by W76 (2026-12-22); W93 (2026-12-22) made the source SBOM required, wired
 draft-release SBOM attachment + `SHA256SUMS`/`MANIFEST.txt` inclusion, and
 added pinned `actions/attest-build-provenance` attestation + fail-closed
 `gh attestation verify` in the release workflow config (local validation
-only; **hosted workflow still unexecuted**, no tag/release published). This
+only; **hosted workflow still unexecuted**, no tag/release published).
+W209 (2026-12-28) pinned all workflow `uses:` references to full commit SHAs
+and enforced `scripts/release/check_action_pins.sh --strict --check` locally
+in `verify-all.sh --lane script-lint`; W213 (2026-12-28) added the
+owner-gated container build/SBOM/cosign sign+verify path to
+`.github/workflows/release.yml` and an offline `action-pins` job to
+`.github/workflows/supply-chain.yml` (local static/offline validation only;
+no hosted push, signature, container SBOM upload, or workflow run claimed).
+This
 document records
 the current state and the target controls for the
 pgrust toolchain, dependency graph, build artifacts, SBOM, provenance,
@@ -93,6 +101,19 @@ Present in this checkout:
   `gh attestation verify` for every subject, and creates the draft release
   with the SBOM attached. These W93 changes are locally validated only; the
   hosted workflow still has no GitHub Actions run evidence.
+  W213 adds owner-gated container jobs: `container-release-plan` evaluates
+  `vars.ENABLE_CONTAINER_RELEASE == 'true'` plus explicit
+  `CONTAINER_REGISTRY`/`CONTAINER_REPOSITORY`/`CONTAINER_SIGN_MODE` vars,
+  registry/cosign secrets, and tools (disabled skips with notice; enabled
+  fails closed when misconfigured); `container-build` packages validated
+  Linux x86_64/aarch64 tarballs into digest-pinned-base reproducible OCI
+  archives + syft 1.58.0 CycloneDX container SBOMs; `container-release`
+  pushes per-arch `v<version>-amd64`/`-arm64` tags (immutable-tag refusal,
+  never `latest`, no combined index), resolves `@sha256:` digests, signs +
+  attests SBOMs with pinned cosign 2.4.1 (keyless OIDC or key secrets),
+  verifies with `verify_container_image_signature.sh`, and uploads
+  `container-release-evidence`. Offline-tested only; hosted execution is
+  owner/credential-gated and not claimed (see `container-signing.md`).
   W60 builds Linux artifacts in the digest-pinned Debian 12 container
   `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
   with the exact pinned Rust 1.96.0 toolchain and a fail-closed
@@ -100,14 +121,17 @@ Present in this checkout:
   disposable live `initdb`/server/`psql` SQL+columnar smoke to the packaged
   tarball step. macOS signing/notarization, container SBOM/provenance, and
   hosted workflow validation remain explicit TODO gates.
-- `.github/workflows/supply-chain.yml` (new in W54) is a scheduled (weekly,
-  Mondays 04:23 UTC) + `workflow_dispatch` online audit workflow with
-  `permissions: contents: read`, separate `cargo-deny 0.22.3` and
-  `cargo-audit 0.23.0` jobs on `ubuntu-24.04` (cached binaries, pinned
-  `cargo install --locked`, version checks, fail-closed commands), log
-  artifacts, and `$GITHUB_STEP_SUMMARY` output. Like the release workflow,
-  it is validated only by local YAML/actionlint and has **not yet run on
-  GitHub Actions**.
+- `.github/workflows/supply-chain.yml` (new in W54; W213 adds offline
+  `action-pins`) is a scheduled (weekly, Mondays 04:23 UTC) +
+  `workflow_dispatch` online audit workflow with `permissions: contents:
+  read`, separate `cargo-deny 0.22.3` and `cargo-audit 0.23.0` jobs on
+  `ubuntu-24.04` (cached binaries, pinned `cargo install --locked`, version
+  checks, fail-closed commands), log artifacts, and `$GITHUB_STEP_SUMMARY`
+  output. W213's `action-pins` job runs
+  `scripts/release/check_action_pins.sh --strict --check` offline with no
+  secrets and a SHA-pinned checkout. Like the release workflow, it is
+  validated only by local YAML/actionlint/offline tests and has **not yet
+  run on GitHub Actions**.
 - `scripts/release/build_release.sh` records commit, target triple, profile,
   features, rustc/cargo versions, `SOURCE_DATE_EPOCH`, dirty state, and
   binary layout in `BUILD_INFO.json`, and produces SHA-256 checksums and a
@@ -126,24 +150,32 @@ Not present / not wired yet (TODO / blocking for GA):
   `source-sbom`, `scripts/release/assemble_release_assets.sh`, pinned
   `actions/attest-build-provenance`, `gh attestation verify` gate, SBOM
   attached to draft release) but are **not hosted-validated** (no GitHub
-  Actions run yet). No container SBOM, no all-features inventory SBOM, and no
-  SBOM path reproducibility fix. Do not treat local tests as release evidence.
-- No container provenance; no Sigstore/cosign/GPG detached artifact
-  signatures beyond the GitHub artifact-attestation store; no macOS Developer
-  ID signing/notarization.
+  Actions run yet). W168/W207/W213 add container SBOM generation (syft
+  1.58.0 from local OCI archive) and cosign sign/attest/verify wiring in the
+  owner-gated release workflow, but no hosted registry push, published image
+  SBOM attestation, or hosted container run exists yet; no all-features
+  inventory SBOM, and no SBOM path reproducibility fix. Do not treat local
+  tests as release evidence.
+- No hosted container provenance or published cosign signature yet; no
+  Sigstore/cosign/GPG detached artifact signatures beyond the GitHub
+  artifact-attestation store; no macOS Developer ID signing/notarization.
 - Pinned `cargo-audit` and the scheduled online audit workflow are wired in
-  workflow config (W54) but have no GitHub Actions run evidence yet; no
-  `cargo-vet` audit store.
-- No Dependabot/Renovate configuration. Only the new
-  `actions/attest-build-provenance` step is pinned by full commit SHA;
-  `actions/checkout`, `actions/upload-artifact`, `actions/download-artifact`,
-  `Swatinem/rust-cache`, and `dtolnay/rust-toolchain` remain pinned by major
-  tags.
+  workflow config (W54) plus the offline `action-pins` job (W213) but have no
+  GitHub Actions run evidence yet; no `cargo-vet` audit store.
+- Dependabot configuration is present (`.github/dependabot.yml`, grouped
+  weekly Cargo/Actions PRs; hosted Dependabot runs pending). All 164 workflow
+  `uses:` references are pinned to full commit SHAs by W209 and enforced by
+  `scripts/release/check_action_pins.sh --strict --check` (local
+  `script-lint` and supply-chain `action-pins` job) and the W213 workflow
+  test.
 - No release signing keys or documented custody; macOS binaries are signed
   ad hoc and not notarized; tags are not GPG/SSH signed by default.
 - No full bit-reproducible build guarantee; PGO/tuned builder scripts
   referenced by `benchmarks/pgo/README.md` are absent.
-- No Docker publish/digest automation or container SBOM/provenance.
+- Container publish/digest automation is wired only as an owner-gated
+  workflow path (W213) and has never executed on hosted Actions; no
+  registry-published digest, container SBOM attestation, or combined
+  multi-arch index exists yet.
 
 ## 2. Pinned toolchain and build environment
 
@@ -166,16 +198,18 @@ Target controls:
 - **Runtime base image:** `POSTGRES_BASE` is already pinned to
   `postgres@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5`
   (PostgreSQL 18.6); upgrade only with a compatibility-matrix run.
-- **GitHub Actions:** pin third-party actions (`actions/checkout`,
-  `actions/upload-artifact`, `actions/download-artifact`,
-  `Swatinem/rust-cache`, `dtolnay/rust-toolchain`, future signing/SBOM
-  actions) to full commit SHAs, not mutable major tags; enable Dependabot
-  for Actions updates (**TODO**). The W93 attestation action
-  `actions/attest-build-provenance` is pinned to full commit SHA; the other
-  workflow actions still use major tags (TODO before GA). Workflow
-  permissions stay minimal (top level `contents: read`; `attest` job adds
-  only `id-token: write`/`attestations: write`; `release` job has
-  `contents: write`/`attestations: read`).
+- **GitHub Actions:** W209 pinned all workflow `uses:` references
+  (`actions/checkout`, `actions/upload-artifact`,
+  `actions/download-artifact`, `actions/cache`, `Swatinem/rust-cache`,
+  `dtolnay/rust-toolchain`, `actions/attest-build-provenance`) to full
+  40-hex commit SHAs, enforced by `check_action_pins.sh --strict --check`
+  locally and in the W213 supply-chain `action-pins` job. Dependabot config
+  exists (`.github/dependabot.yml`, grouped weekly Cargo/Actions PRs);
+  hosted Dependabot runs remain owner-gated (**TODO**). Workflow permissions
+  stay minimal (top level `contents: read`; `attest` job adds only
+  `id-token: write`/`attestations: write`; `container-release` adds
+  `id-token: write`/`packages: write` only when owner-enabled; `release` job
+  has `contents: write`/`attestations: read`).
 - **Runner images:** GitHub-hosted runner images (`ubuntu-24.04`,
   `ubuntu-24.04-arm`, `macos-15`) are mutable over time. For reproducibility
   and glibc-floor control, Linux release artifacts are built inside the
@@ -369,9 +403,10 @@ passes.
   tarballs, `.sha256` sidecars, `BUILD_INFO.json`, the SBOM, `SHA256SUMS` and
   `MANIFEST.txt`, and the `release` job verifies them before creating the
   draft. Remaining TODO/GA blockers: first hosted tag-run evidence (draft
-  only), container SBOM (`syft malisper/pgrust@sha256:<digest>`) once Docker
-  publish exists, all-features inventory SBOM, workspace-path reproducibility
-  fix, and pinning the remaining Actions by SHA.
+  only), hosted container SBOM (`syft` scan of the pushed immutable
+  `@sha256:` image, wired owner-gated in W213 via OCI archive), all-features
+  inventory SBOM, and workspace-path reproducibility fix. Action SHA pinning
+  is complete (W209).
 - Generation must run from the clean tagged checkout with the pinned
   toolchain; no network beyond fetching pinned tooling/dependencies in the
   workflow. Record the generator name/version and checksum in the release
@@ -415,16 +450,21 @@ provenance is L2-like at best until builder isolation is reviewed).
   - document verification: `gh attestation verify <artifact> --repo
     <owner>/<repo>` or `cosign verify-blob ...` plus the expected
     workflow/ref.
-- Container provenance/SBOM: buildx `--provenance=true --sbom=true` (and
-  registry attestation manifest) once Docker publishing exists; record the
-  image digest in release notes and `MANIFEST.txt`.
+- Container provenance/SBOM: W213's owner-gated `release.yml` path scans
+  each per-arch OCI archive with pinned syft 1.58.0, signs the immutable
+  `@sha256:` image and attaches a CycloneDX SBOM attestation via pinned
+  cosign 2.4.1, verifies it, and uploads `container-release-evidence`
+  (digests, SBOM SHA-256, metadata, logs). Hosted execution is not run/
+  claimed; image digest/SBOM attachment into `MANIFEST.txt`/release notes is
+  still manual (no combined multi-arch index).
 - Be honest about SLSA level: a normal GitHub-hosted workflow with
   provenance is at best L2-like until builder isolation/hardened
   non-falsifiable provenance is evaluated/audited; do not advertise L3
   without review. **W93 status:** workflow implementation is in place and
   locally validated, but verification on a hosted draft release has not been
   executed; first hosted draft run + recorded verification output remain GA
-  blockers. Container provenance remains TODO.
+  blockers. **W213 container status:** workflow wiring/scripts are locally
+  validated offline only; no hosted push/signature/attestation exists yet.
 
 ## 7. Reproducible build goals
 
@@ -502,7 +542,11 @@ provenance is L2-like at best until builder isolation is reviewed).
 **Current state:** no release signing keys or custody process are recorded
 in this repository. macOS binaries are signed ad hoc only (README Gatekeeper
 note); tags are not signed by default; no artifact/SBOM/provenance
-signatures exist.
+signatures exist. W207/W213 provide digest-pinned cosign sign/verify scripts
+and an owner-gated release workflow path (keyless OIDC or base64 key secrets
+to 0600 temp files, never echoed/argv), but they are locally tested offline
+only: no cosign key material or registry credentials are configured and no
+image signature/attestation has been published.
 
 **Target controls:**
 
@@ -643,14 +687,14 @@ Distribution requirements and controls:
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
 | `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores); W54 wired fail-closed release + weekly/manual workflow config, GitHub Actions run evidence pending |
 | Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | Release workflow Linux jobs now build in digest-pinned Debian 12 `rust@sha256:a339861...` with exact Rust 1.96.0 and a `GLIBC_<=2.34` check (W60); `Dockerfile` `RUST_IMAGE` still tag-pinned, apt package set not version-pinned, x86_64 and hosted run pending |
-| Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
+| Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | W209 pinned all 164 workflow `uses:` refs to full 40-hex SHAs; W213 adds offline `supply-chain.yml` `action-pins` job + local strict gate; Dependabot config present (hosted runs owner-gated) |
 | Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); W54 wired fail-closed in `release.yml` + scheduled/manual `supply-chain.yml`; GitHub Actions run evidence pending |
-| Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit); local YAML/actionlint validation only, no hosted run yet |
+| Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit + W213 offline `action-pins` job); local YAML/actionlint/offline validation only, no hosted run yet |
 | `cargo-vet` evaluation | W12/W4 | TODO (recommended for GA) |
-| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | W76 validated local generation/validation and added `scripts/release/generate_sbom.sh`; W93 made source SBOM required (`source-sbom`), added deterministic `assemble_release_assets.sh` (SBOM in SHA256SUMS/MANIFEST), attached it to the draft release, and added local tests; **hosted workflow unexecuted**; container SBOM still TODO (GA blocking; see `docs/release/sbom-validation.md` §9) |
-| SLSA-style provenance/Sigstore attestations | W12/release-eng | W93 added least-privilege `attest` job with pinned `actions/attest-build-provenance` and fail-closed `gh attestation verify` in release job (exact 12 subjects); locally validated only, **hosted draft verification pending**; existing Actions still major-tag pinned; no container provenance (GA blocking) |
+| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | W76 validated local generation/validation and added `scripts/release/generate_sbom.sh`; W93 made source SBOM required (`source-sbom`), added deterministic `assemble_release_assets.sh` (SBOM in SHA256SUMS/MANIFEST), attached it to the draft release, and added local tests; **hosted workflow unexecuted**. W168/W213 wire container SBOM generation (pinned syft 1.58.0 from reproducible OCI archives) into owner-gated `release.yml` `container-build`/`container-release` (offline tests only; no hosted container SBOM upload/attestation yet; GA blocking) |
+| SLSA-style provenance/Sigstore attestations | W12/release-eng | W93 added least-privilege `attest` job with pinned `actions/attest-build-provenance` and fail-closed `gh attestation verify` in release job (exact 12 subjects); locally validated only, **hosted draft verification pending**. W207/W213 add digest-pinned cosign sign/verify scripts + owner-gated workflow container sign/attest/verify/report path (offline tests only; no hosted container signature/attestation yet; GA blocking) |
 | Reproducible build recipe (path remap, vendoring, two-build check) | W12/release-eng | TODO; packaging deterministic-ish now |
 | Restore PGO/tuned builder scripts or fix README claims | W11/W12 | Open gap |
-| Signing keys/custody (macOS Developer ID/notary, Sigstore, Docker, tag signing) | W12/maintainers | TODO; documented plan above |
+| Signing keys/custody (macOS Developer ID/notary, Sigstore, Docker, tag signing) | W12/maintainers | W207/W213 cosign keyless/key hooks + owner-gated workflow wiring exist offline only; keys/registry secrets, macOS Developer ID, tag signing, and hosted signing runs remain TODO; documented plan above |
 | SECURITY.md intake placeholders (repo/contact) resolved | W4/maintainers | TODO before public reliance |
-| AGPL license/notice/source in tarballs + Docker image + legal review | Maintainers/W12 | Tarballs include license/notice; image/legal review TODO |
+| AGPL license/notice/source in tarballs + Docker image + legal review | Maintainers/W12 | Tarballs include license/notice; W213 container image includes docs/LICENSE/NOTICE via W168 staging but registry/AGPL source-offer policy and legal review remain TODO |

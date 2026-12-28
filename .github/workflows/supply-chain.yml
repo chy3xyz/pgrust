@@ -6,10 +6,16 @@ name: Supply chain audit
 # job against the default branch, independent of releases:
 #   - cargo-deny 0.22.3: advisories, bans, licenses, sources (deny.toml)
 #   - cargo-audit 0.23.0: RustSec advisory check of Cargo.lock
+# plus an offline action-pinning job (W213):
+#   - `action-pins`: runs scripts/release/check_action_pins.sh --strict
+#     --check so every `.github/workflows/*.yml` `uses:` reference must stay
+#     pinned to a full 40-hex commit SHA (or digest/local ref). Offline, no
+#     secrets, fail closed.
 #
-# Both jobs fail closed (any finding or tool/install failure exits non-zero).
-# They need outbound network access to fetch crates.io tool dependencies/the
-# index and the RustSec advisory database; no repository secrets are used.
+# All jobs fail closed (any finding or tool/install failure exits non-zero).
+# The cargo-deny/cargo-audit jobs need outbound network access to fetch
+# crates.io tool dependencies/the index and the RustSec advisory database; no
+# repository secrets are used.
 #
 # NOTE: this workflow has NOT yet been executed on GitHub Actions. It was
 # validated locally with YAML parsing and actionlint only; record the first
@@ -39,6 +45,39 @@ env:
   CARGO_AUDIT_VERSION: "0.23.0"
 
 jobs:
+  action-pins:
+    name: workflow action pin audit (strict, offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Enforce full commit-SHA/digest pinning for workflow action references
+        id: pins
+        run: |
+          set -euo pipefail
+          bash scripts/release/check_action_pins.sh --strict --check 2>&1 | tee "$RUNNER_TEMP/action-pins.log"
+      - name: Upload action-pin log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: supply-chain-action-pins-log
+          path: ${{ runner.temp }}/action-pins.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Write action-pin step summary
+        if: always()
+        env:
+          CHECK_OUTCOME: ${{ steps.pins.outcome }}
+        run: |
+          {
+            echo "### Supply-chain audit: workflow action pinning"
+            echo ""
+            echo "- Result: \`${CHECK_OUTCOME:-unknown}\` (strict, offline, no secrets)"
+            echo "- Command: \`scripts/release/check_action_pins.sh --strict --check\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Trigger: \`${GITHUB_EVENT_NAME}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   cargo-deny:
     name: cargo-deny 0.22.3 (advisories, bans, licenses, sources)
     runs-on: ubuntu-24.04

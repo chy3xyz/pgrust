@@ -1586,3 +1586,32 @@ gate after the separate raw policy summary (`--semantic-report` legacy no-op).
 Offline analyzer tests **30 pass**; preserved W175 evidence (112 tests)
 re-analyzes with `register_issue_count=0`, **0 real mismatches** and 118
 classified hunks. Not a new live `pg_regress` run; hosted CI remains disabled.
+
+## W213 owner-gated release container path + hosted action-pin check (2026-12-28)
+
+Added `container-release-plan` / `container-build` / `container-release` jobs
+to `.github/workflows/release.yml`: disabled by default unless
+`vars.ENABLE_CONTAINER_RELEASE == 'true'` plus explicit
+`CONTAINER_REGISTRY`/`CONTAINER_REPOSITORY`/`CONTAINER_SIGN_MODE` vars and
+registry/cosign secrets are set (fail-closed when enabled but misconfigured).
+Enabled path builds per-arch Linux x86_64/aarch64 OCI images from validated
+release tarballs with digest-pinned `postgres@sha256:5bf...` base and
+syft 1.58.0 container SBOMs, refuses existing destination tags, pushes
+per-arch `v<version>-amd64`/`-arm64` tags (never `latest`, no combined
+multi-arch index), resolves immutable `@sha256:` digests, signs + attests
+SBOMs with checksum-pinned cosign 2.4.1 (keyless GitHub OIDC or base64 key
+secrets decoded to 0600 temp files), verifies with
+`verify_container_image_signature.sh`, and uploads `container-release-evidence`
+(report JSON, SBOMs, metadata, logs). `.github/workflows/supply-chain.yml`
+adds an offline `action-pins` job running
+`scripts/release/check_action_pins.sh --strict --check`; all 164 workflow
+`uses:` references are full-SHA pinned. New
+`scripts/release/test_release_container_workflow.py` (54 assertions) runs via
+`test_container_signing.sh` (29 cases) in `script-dry-runs`; local validation
+ran YAML/actionlint, bash -n/shellcheck/py_compile, `doc-paths`,
+`script-lint`, `security-ratchet` and both tests. **Hosted execution not run
+and not claimed** (owner registry/credentials/secrets + Actions currently
+HTTP 422 on fork); no image pushed/signed/verified or hosted action-pins run
+exists. Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w213-release-container-signing/`.
+See `docs/release/container-signing.md`, `docs/release/process.md` §8, and
+`docs/release/supply-chain.md`.

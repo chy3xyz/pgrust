@@ -54,7 +54,19 @@ packages; source SBOM comparison). Local-only evidence: no registry push,
 published digest, signing, or provenance attestation occurred; hosted
 Actions remains disabled (`HTTP 422`). See
 [`release-artifact-validation.md`](release-artifact-validation.md) §12 and
-[`sbom-validation.md`](sbom-validation.md) §13.
+[`sbom-validation.md`](sbom-validation.md) §13. W213 (2026-12-28) wired an
+**owner-gated container release path** into `.github/workflows/release.yml`
+(`container-release-plan` -> `container-build` per-arch matrix ->
+`container-release`) using the W168 packager/SBOM generator and W207
+digest-pinned cosign sign/verify scripts, and added an offline `action-pins`
+job to `.github/workflows/supply-chain.yml` running
+`scripts/release/check_action_pins.sh --strict --check`. The container path
+is disabled unless `vars.ENABLE_CONTAINER_RELEASE == 'true'` plus explicit
+repo variables/secrets are configured; it fails closed when enabled but
+misconfigured. Hosted execution is still pending (owner registry credentials/
+approval and GitHub Actions currently disabled on the fork); no image push,
+signature, SBOM attestation, or hosted workflow run is claimed. See
+[`container-signing.md`](container-signing.md).
 
 Related documents:
 
@@ -84,7 +96,11 @@ Related documents:
   and release), unpacked live smoke, `release`/`dist` profile builds, glibc
   symbol check, and Docker runtime/entrypoint validation.
 - `.github/workflows/release.yml` — release workflow scaffold (preflight,
-  supply-chain, Linux/macOS build matrix, packaging, draft GitHub Release).
+  supply-chain, Linux/macOS build matrix, packaging, attestation, draft GitHub
+  Release, plus the W213 owner-gated container release path).
+- [`docs/release/container-signing.md`](container-signing.md) — container
+  image SBOM/sign/verify script hooks, owner-gated release workflow gates,
+  required variables/secrets, action-pin policy, and honest remaining gaps.
 - `.github/workflows/release-dry-run.yml` — opt-in branch
   `workflow_dispatch` release **dry-run** validation path (W137; no tag,
   no release creation, no signing/attestation). `scripts/release/smoke_release_tarball.sh`
@@ -187,12 +203,29 @@ What exists in this checkout:
   write`), verifies every attestation with `gh attestation verify` in the
   `release` job, and creates a **draft** GitHub Release including the source
   SBOM (`pgrust-<version>-source.cdx.json`) and its hash in
-  `SHA256SUMS`/`MANIFEST.txt`. `.github/workflows/supply-chain.yml` (W54) runs
-  the same pinned audits weekly and on `workflow_dispatch`; neither workflow
-  has GitHub Actions run evidence yet. The release workflow still does
-  **not** sign/notarize macOS artifacts, generate a container SBOM/provenance,
-  or publish a Docker image, and the existing Actions remain pinned by major
-  tags (only the new attestation action is SHA-pinned).
+  `SHA256SUMS`/`MANIFEST.txt`. W213 adds the owner-gated container release
+  path (`container-release-plan`, `container-build`, `container-release`):
+  disabled by default (`vars.ENABLE_CONTAINER_RELEASE` != `true` skips with a
+  notice, no build); when enabled it fails closed on missing
+  `vars.CONTAINER_REGISTRY` / `CONTAINER_REPOSITORY` / `CONTAINER_SIGN_MODE`,
+  registry secrets (`CONTAINER_REGISTRY_USERNAME`/`CONTAINER_REGISTRY_TOKEN`),
+  key-mode cosign key secrets, or tools; builds per-arch OCI archives +
+  container SBOMs from validated Linux tarballs with digest-pinned bases,
+  refuses existing destination tags, pushes per-arch `v<version>-amd64` /
+  `v<version>-arm64` (never `latest`, no combined index), resolves immutable
+  digests, signs/attests the CycloneDX SBOM via cosign 2.4.1 (keyless or key
+  mode), verifies the signature/attestation, and uploads
+  `container-release-evidence` (report JSON, SBOMs, metadata, logs). Hosted
+  execution has not happened and depends on owner registry/credentials and
+  Actions being enabled. `.github/workflows/supply-chain.yml` (W54) runs the
+  same pinned audits weekly and on `workflow_dispatch`, and W213 adds an
+  offline `action-pins` job running
+  `scripts/release/check_action_pins.sh --strict --check`; none of these
+  workflows has GitHub Actions run evidence yet. All workflow `uses:`
+  references are pinned to full 40-hex commit SHAs (W209), enforced locally
+  and by the new supply-chain job. The release workflow still does **not**
+  sign/notarize macOS artifacts (credentials gated) and does not attach
+  container digests to the draft release automatically.
 - `.github/workflows/release-dry-run.yml` (W137) is an opt-in branch
   `workflow_dispatch` dry-run of the release build/package/SBOM/assemble/smoke/
   glibc flow: no tag is required/created, no GitHub Release is created, no
@@ -355,7 +388,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Supply-chain audit (W4/W12/W54/W93) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0) + required source SBOM (`source-sbom` artifact, cargo-cyclonedx 0.5.10), all fail closed using `deny.toml`/`Cargo.lock`; `attest` job with pinned `actions/attest-build-provenance`; `release` job with `assemble_release_assets.sh --verify-only` + `gh attestation verify`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`); W93 SBOM/attestation code locally tested only | Required green for all tags (SBOM + provenance no longer waived for prerelease); hosted draft run pending | **Blocking**: first hosted workflow run evidence, container SBOM/provenance, remaining Action SHA pinning, macOS signing/notarization |
 | Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container; W108 added `bin/pg_controldata` staging, `--help`/`--version` smoke, and a read-only `pg_controldata -D <tmp>/data` check on the fresh cluster; W117 added `bin/pg_checksums` staging, `--help`/`--version` smoke, and a fresh-cluster `pg_checksums --check -D <tmp>/data` check; W120 added `bin/pg_waldump` staging, `--help`/`--version` smoke, glibc check, and post-shutdown bounded `pg_waldump` first-record/`--stats --limit 25` checks (workflow config and offline fixtures locally validated only) | Required green | Required green on all targets, including hosted execution (local x86_64/aarch64 dry-run PASS, W157/W160) |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
-| Docker image | `scripts/release/build_container_image.sh` + prebuilt tarball (W168 local path); root `Dockerfile`/`scripts/build-image.sh` source-build fork path | W168 packages validated six-binary tarballs into a non-root (`USER postgres`) digest-pinned `postgres@sha256:5bf055c7...` (18.7/Debian 13.8) image with OCI `rewrite-timestamp=true` reproducible exports, non-root + entrypoint/initdb/psql smoke, container SBOM via pinned syft 1.58.0, and local-only metadata (no push). Local arm64 + x86_64 (emulated) OCI byte-identical reruns PASS; evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. Root `Dockerfile` source build still uses old pinned 18.6 base + unpinned `RUST_IMAGE` | Build/verify locally, record OCI/manifest/config digest + SBOM in notes | **Blocking**: registry multi-arch build/push + immutable digest recording, hosted workflow integration, signing/provenance attachments, AGPL/source metadata review, base image policy |
+| Docker image | `release.yml` owner-gated `container-release-plan`/`container-build`/`container-release` jobs (W213) + `scripts/release/build_container_image.sh`/`generate_container_sbom.sh`/`sign_container_image.sh`/`verify_container_image_signature.sh`; root `Dockerfile`/`scripts/build-image.sh` source-build fork path | W168 local packaging of validated six-binary tarballs into non-root digest-pinned `postgres@sha256:5bf055c7...` reproducible OCI archives with local smoke + syft 1.58.0 container SBOM (`w168-container` evidence). W213 wires per-arch Linux x86_64/aarch64 build + SBOM + immutable tag push + cosign sign/attest + verification into `release.yml`, disabled unless `vars.ENABLE_CONTAINER_RELEASE == 'true'` and explicit registry/cosign variables/secrets are present; fail-closed on missing config/tools; offline-tested only (no hosted push/sign/verify yet). Root `Dockerfile` source build still uses old pinned 18.6 base + unpinned `RUST_IMAGE` | Offline validation + owner-enabled hosted run; record `container-release-evidence` digest/SBOM/metadata in notes | **Blocking**: owner-approved registry + registry/cosign secrets, hosted container-release run evidence, combined multi-arch index (optional; currently per-arch only) + digest/SBOM attachment to draft release/MANIFEST, AGPL/source metadata review, base image policy; `latest` never moved |
 | Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
 
 Notes:
@@ -821,9 +854,19 @@ root `Dockerfile` and `scripts/build-image.sh` for building a fork image, and
 W168 added a local **prebuilt-tarball** packager
 (`scripts/release/build_container_image.sh` + `scripts/release/container/`)
 with reproducible OCI export, non-root live smoke, and container SBOM
-(`scripts/release/generate_container_sbom.sh`). There is still no automated
-publish workflow, registry push, registry digest recording, image signing,
-or provenance attestation.
+(`scripts/release/generate_container_sbom.sh`). W213 wires the owner-gated
+release-workflow path (`container-release-plan` / `container-build` /
+`container-release` in `.github/workflows/release.yml`) that builds
+per-arch Linux OCI images + SBOMs from validated release tarballs, refuses
+existing destination tags, pushes per-arch `v<version>-amd64` /
+`v<version>-arm64` tags when enabled, resolves immutable digests, signs +
+attests the CycloneDX SBOM with pinned cosign 2.4.1 (keyless or key mode),
+verifies the signature/attestation, and uploads `container-release-evidence`.
+It is disabled unless `vars.ENABLE_CONTAINER_RELEASE == 'true'` plus
+owner-set vars/secrets (see [`container-signing.md`](container-signing.md))
+and is locally validated offline only: no hosted workflow run, registry
+push, published digest, cosign signature, or container SBOM attestation
+exists yet, and no combined multi-arch manifest index is created.
 
 W168 local prebuilt-tarball validation (2026-12-23, clean base commit
 `f1f6ea6c2e`, Linux aarch64 + emulated x86_64; evidence under
@@ -878,19 +921,28 @@ W168 local prebuilt-tarball validation (2026-12-23, clean base commit
     `909f50e74935b1a411dab65d6743da048824daf51d1c1a399e8c363173527a7a`;
     overlap with container SBOM `(name,version)` = 0.
 
-Release procedure (TODO to automate; manual until then):
+Release procedure (W213 workflow wired, owner-gated; manual fallback until a
+hosted run is recorded):
 
-1. Ensure the release commit is clean and tagged. Build the image from that
-   exact checkout with `PGRUST_CARGO_PROFILE=dist`, `PGRUST_BUILD_ID` =
-   short commit, and `PGRUST_SOURCE_URL` set; pin `POSTGRES_BASE` to the
-   `postgres@sha256:...` digest in `Dockerfile`/`scripts/build-image.sh`
-   (already pinned) and **TODO** pin `RUST_IMAGE` by digest. Alternatively
-   (W168) package the already-built release tarball locally with
+1. Ensure the release commit is clean and tagged. Preferred automated path:
+   set repository variables `ENABLE_CONTAINER_RELEASE=true`,
+   `CONTAINER_REGISTRY`, `CONTAINER_REPOSITORY`, `CONTAINER_SIGN_MODE`
+   (`keyless`/`key`) and the registry + cosign secrets in the protected
+   `release` environment, then push/dispatch the tag release. The
+   `container-build` jobs consume the already-built Linux release tarballs
+   and `source-sbom`, build reproducible OCI archives on the digest-pinned
+   `postgres@sha256:5bf...` base, generate container SBOMs with pinned syft
+   1.58.0, and `container-release` pushes per-arch tags, refuses to
+   overwrite existing tags, signs/attests the immutable digest, verifies,
+   and uploads `container-release-evidence` (report JSON with digest and
+   SBOM SHA-256, logs, SBOMs, metadata). When disabled, the plan job records
+   a skip notice and no container job runs. Manual fallback: package the
+   already-built release tarball locally with
    `scripts/release/build_container_image.sh --tarball <tarball> --arch
-   {arm64|x86_64}`; this consumes the validated tarball (no in-image build),
-   uses the digest-pinned `postgres@sha256:5bf...` runtime base, and exports
-   a reproducible OCI archive/metadata without pushing. Registry publish is
-   still manual/TODO.
+   {arm64|x86_64}` (no in-image build, reproducible OCI archive/metadata) and
+   push by hand only with owner approval. The root `Dockerfile` source-build
+   path still needs `POSTGRES_BASE` digest pinning and a digest-pinned
+   `RUST_IMAGE` (**TODO**).
 2. Build multi-arch (`linux/amd64`, `linux/arm64`) with `docker buildx`
    (QEMU or native arm runners) and push by tag. Suggested tags:
    `malisper/pgrust:v<version>` (manifest list),
@@ -908,11 +960,18 @@ Release procedure (TODO to automate; manual until then):
    `PGDATA` volume behavior (PostgreSQL 18 layout: `VOLUME
    /var/lib/postgresql`, default `PGDATA=/var/lib/postgresql/18/docker`).
    Record results.
-5. **TODO / GA blocking:** add a release workflow job gated on
-   `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` (stored in the protected `release`
-   environment), attach container SBOM/provenance, and include
-   `LICENSE`/`NOTICE`/source offer labels per AGPL (see
-   `docs/release/supply-chain.md`).
+5. **Still GA blocking after W213 code wiring:** configure the owner-approved
+   registry + `CONTAINER_REGISTRY_USERNAME`/`CONTAINER_REGISTRY_TOKEN` and
+   either keyless Sigstore permissions or `CONTAINER_COSIGN_PRIVATE_KEY_BASE64`/
+   `CONTAINER_COSIGN_PUBLIC_KEY_BASE64` (optional
+   `CONTAINER_COSIGN_PASSWORD`) in the protected `release` environment, run
+   the tag workflow on hosted Actions (currently disabled), record the
+   `container-release-evidence` report digest/SBOM/metadata in release notes
+   /`MANIFEST.txt` (not attached automatically), decide on a combined
+   multi-arch index (currently per-arch only), and complete
+   `LICENSE`/`NOTICE`/source-offer label review per AGPL (see
+   `docs/release/supply-chain.md`). No hosted container push/sign/verify has
+   been executed or faked.
 
 ## 9. Release notes generation
 
@@ -1017,9 +1076,9 @@ Release procedure (TODO to automate; manual until then):
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | W166 added `scripts/release/sign_macos.sh` + `notarize_macos.sh` + `test_sign_macos.sh` (offline shims + real ad-hoc codesign test PASS) and wired them into `release.yml` (secrets-gated; absent secrets keep prerelease ad-hoc with warning and fail closed for non-prerelease/partial secrets). **Still blocking GA**: real Apple Developer ID cert/notary API key secrets, notarytool submission/acceptance, stapling decision (zip vs pkg/dmg), hosted run validation, and removing README Gatekeeper caveat |
 | macOS arm64 local build/smoke | W166 | Local native dist build + packaged tarball smoke PASS on `46e2a10abc` (`pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256 `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`, six Mach-O arm64, system dylibs only; linker ad-hoc, not notarized); evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`. Hosted `macos-15` run pending |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending). W168 added local container-image SBOM generation/validation (`scripts/release/generate_container_sbom.sh`, syft 1.58.0; 153 components/148 OS packages per arch) from locally built OCI archives, with per-run syft timestamp caveat and pgrust binary non-identification documented. Hosted SBOM upload/attachment, all-features SBOM, and registry-image SBOM remain TODO, blocking GA |
-| SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; W168 local container SBOM/metadata only — no image signature/provenance attestation or cosign/signing approval, blocking GA |
+| SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending). W209 pinned all workflow actions to full SHAs; W213 wired owner-gated container cosign sign/attest/verify + SBOM report in `release.yml` (scripts W207; offline tests only). Still blocking GA: actual owner registry/credentials and hosted container push/sign/verify run evidence, combined multi-arch index/attachment to draft release |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
-| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | W168 added local prebuilt-tarball packager + Dockerfile + entrypoint wrapper + smoke + SBOM scripts; local Linux aarch64 and x86_64 (emulated) OCI builds are byte-reproducible, non-root/entrypoint live smoke and container SBOM validation PASS on base commit `f1f6ea6c2e`, evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. **Still blocking GA**: registry push + immutable digest recording, hosted workflow job/evidence, signing/provenance attestation, base-image policy review |
+| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | W168 added local prebuilt-tarball packager + Dockerfile + entrypoint wrapper + smoke + SBOM scripts; local Linux aarch64 and x86_64 (emulated) OCI builds are byte-reproducible, non-root/entrypoint live smoke and container SBOM validation PASS on base commit `f1f6ea6c2e`, evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. W213 wired owner-gated per-arch container build/SBOM/push/sign/verify into `release.yml` (`container-release-plan`/`container-build`/`container-release`) + `supply-chain.yml` `action-pins`, offline-tested with `test_release_container_workflow.py` (54 assertions) and `test_container_signing.sh` (29 cases); evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w213-release-container-signing/`. **Still blocking GA**: owner-approved registry + secrets, hosted workflow run/push/sign evidence, combined multi-arch index + digest/SBOM attachment to draft release/MANIFEST, base-image policy/AGPL review |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; W157/W160 local aarch64/x86_64 dry-runs PASS (all six max `GLIBC_2.34`), hosted run remains |
 | Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; W137 added shared `scripts/release/smoke_release_tarball.sh` and dry-run workflow; hosted execution pending |
@@ -1038,9 +1097,10 @@ runs 28 offline stub tests. `.github/dependabot.yml` enables weekly grouped
 Cargo/Actions update PRs, and `SUPPORT.md` +
 `docs/release/support-policy.md` record the beta/no-LTS support lifecycle;
 see [`container-signing.md`](container-signing.md). Remaining: real registry
-publish + cosign signing in the release workflow requires registry/owner
-credentials; workflows still need action tags pinned to SHAs (the audit
-script currently reports them); hosted Dependabot/Actions runs are owner-gated.
+publish + cosign signing execution requires registry/owner credentials
+(W213 wired the owner-gated workflow path; hosted execution still pending);
+action SHA pinning was completed by W209; hosted Dependabot/Actions runs are
+owner-gated.
 
 ## W209: workflow action SHA pinning + strict supply-chain gate
 
@@ -1052,3 +1112,56 @@ upload/download-artifact, cache, dtolnay/rust-toolchain, Swatinem/rust-cache);
 reference. `.github/dependabot.yml` updates Cargo and GitHub Actions pins
 weekly. Hosted workflow execution still depends on the owner restoring
 Actions (currently HTTP 422 on the fork).
+
+## W213: owner-gated release container path + hosted action-pin check
+
+W213 wired the W168 prebuilt-tarball container packager/SBOM generator and
+W207 cosign sign/verify hooks into `.github/workflows/release.yml` as three
+owner-gated jobs:
+
+- `container-release-plan` (needs `preflight`): evaluates
+  `vars.ENABLE_CONTAINER_RELEASE == 'true'`. Disabled/unset skips the
+  container path with a notice and no heavy build; enabled fails closed if
+  required repo variables (`CONTAINER_REGISTRY`, `CONTAINER_REPOSITORY`,
+  `CONTAINER_SIGN_MODE`), registry secrets
+  (`CONTAINER_REGISTRY_USERNAME`, `CONTAINER_REGISTRY_TOKEN`), key-mode
+  cosign secrets (`CONTAINER_COSIGN_PRIVATE_KEY_BASE64`,
+  `CONTAINER_COSIGN_PUBLIC_KEY_BASE64`), or runner tools (`docker`/buildx,
+  `python3`, `base64`, `curl`, `sha256sum`) are missing/invalid.
+- `container-build` (`needs: preflight, supply-chain, build-linux,
+  container-release-plan`; gated by `vars.ENABLE_CONTAINER_RELEASE == 'true'`
+  and plan output; Linux x86_64 + aarch64 matrix): downloads validated
+  release tarballs + `source-sbom`, builds reproducible OCI archives with
+  `build_container_image.sh` using digest-pinned
+  `postgres@sha256:5bf055c7...`, generates/validates container CycloneDX
+  SBOMs with `generate_container_sbom.sh` (digest-pinned syft 1.58.0), and
+  uploads `container-image-<platform>` artifacts (no secrets/push/signing).
+- `container-release` (`needs: preflight, container-release-plan,
+  container-build`; gated the same way; `contents: read`, `id-token: write`,
+  `packages: write` only): installs checksum-verified pinned cosign 2.4.1,
+  logs in with `--password-stdin`, refuses existing destination tags
+  (immutable tags), pushes per-arch `v<version>-amd64` / `v<version>-arm64`
+  images, resolves immutable `registry/repo@sha256:...` digests, signs +
+  attests the container SBOM with `sign_container_image.sh` (keyless GitHub
+  OIDC or base64 key secrets decoded to `0600` temp files removed on exit;
+  never echoed/argv), verifies with `verify_container_image_signature.sh`,
+  and uploads `container-release-evidence` (report JSON with digests/SBOM
+  SHA-256/metadata, SBOMs, logs) plus step summary. Never pushes `latest`;
+  no combined multi-arch index; does not auto-attach to the draft release.
+
+`.github/workflows/supply-chain.yml` adds an offline `action-pins` job
+running `scripts/release/check_action_pins.sh --strict --check` (no secrets;
+SHA-pinned checkout; log artifact + summary). All 164 workflow `uses:`
+references remain full-SHA/digest pinned.
+
+Offline tests: `scripts/release/test_release_container_workflow.py` (54
+static/YAML/actionlint/pin assertions) invoked by
+`scripts/release/test_container_signing.sh` (29 cases), so existing
+`verify-all.sh --lane script-dry-runs` wiring covers it; local validation
+also ran YAML parse, actionlint, shellcheck/bash -n, `doc-paths`,
+`script-lint`, and `security-ratchet`. **Hosted execution not run**: no
+registry push, cosign signature/attestation, container SBOM upload from CI,
+or hosted `supply-chain.yml` run exists; owner must configure the protected
+`release` environment variables/secrets, approve the registry, and enable
+GitHub Actions (currently HTTP 422 on the fork). Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w213-release-container-signing/`.
