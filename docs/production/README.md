@@ -1856,3 +1856,31 @@ experimental (`production_supported=false`); no multi-host/DNS/service
 switch/cutover certification/large scale/x86_64/hosted CI/external PKI/CRL/
 mTLS/cert rotation; passphrase-only AES-256-CBC/PBKDF2 + W226 HMAC-SHA256
 (no AEAD/KMS/cloud WORM); timer not fired.
+
+## W234 live Prometheus scrape, PromQL + Grafana validation (2026-12-28)
+
+Live-validated the W229 monitoring stack on one local arm64 Docker host using
+the fresh W231 pgrust artifact (`postgres` SHA-256 `d92fb1bb...`) in a
+disposable private bridge with real `postgres_exporter` 0.21.1 (repo
+`postgres_exporter.yml`), Prometheus 3.17.0, Alertmanager, node_exporter, and
+freshly pulled Grafana 13.4.1. Results: `pg_up 1`, load-error 0, all 26
+`pgrust_memory_pool_*` names / 48 series with nonzero live pool values, 8/10
+present alert SQL metrics (lag/wal-receiver absent on primary/empty), 39
+repo alert rules loaded (names match, 0 firing), all 105 dashboard targets
+and 39 alert expressions parse/type OK in Prometheus API (instant + range;
+41 dashboard targets non-empty, 64 legitimately empty without
+aux/watcher/standby/systemd/TLS-report fixtures), Grafana dashboard
+provisioned (`uid=pgrust-overview`, 64 panels, 105 targets match repo) with
+7/7 live datasource queries; image render SKIP (no renderer plugin). No
+defect found (docs/evidence only); offline gates dashboard self-test 10/0,
+validator PASS, unittest 16, memory-views 89, drill 13/13, doc-paths/
+script-lint/security-ratchet PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w234-live-prometheus-metrics/`;
+details in `docs/production/observability-live-results.md` W234. Limits:
+single local arm64 host/server; no Grafana image render/browser UI; no
+Alertmanager notification retest; no systemd/node or aux/watcher/standby
+fixtures; optional view needs superuser apply; pool gauges diagnostic (no
+alert rule); no multi-host/clean-host/x86_64/hosted CI; exporter default
+`wal` collector denial and promtool style lints open; observability only —
+≤1 MB/conn still unmet (W123/W128 ~1.08–1.26 MB/conn), no per-connection
+live/stack reduction.

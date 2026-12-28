@@ -1036,3 +1036,105 @@ not a per-connection memory reduction or production certification.
   gaps remain; exporter default `wal` collector permission denial and
   promtool style lints on W229 gauge names remain open (unrelated/pre-existing
   style, no functional SQL error).
+
+## W234 live Prometheus scrape, PromQL + provisioned Grafana validation (2026-12-28)
+
+Status: **live validation PASS on one local arm64 Docker host** using the
+fresh W231 pgrust Linux arm64 artifact (`postgres` SHA-256
+`d92fb1bb...`) in a private user-defined bridge with real
+`postgres_exporter` 0.21.1, Prometheus 3.17.0, Alertmanager, node_exporter,
+and a freshly pulled Grafana 13.4.1. This closes the W229/W231 "no live
+Prometheus scrape/PromQL/Grafana datasource" gap. No Rust, SQL, monitoring
+query, alert, dashboard, or validator defect was found, so W234 changes docs
+and evidence only (no code/config/test changes).
+
+- **Live topology (disposable, named containers/network `w234-prom-net`,
+  loopback-only host ports; all removed after evidencing):** pgrust ran from
+  the W231 artifact in `postgres:18` (`sha256:5bf055c7...`, `--user postgres`,
+  fresh `initdb`, TCP listen on the bridge, trust HBA for the private
+  network); superuser applied `scripts/memory-broker-views.sql`; least-
+  privilege `pgrust_monitor` (`pg_read_all_stats` + view SELECT/function
+  EXECUTE) was used by the exporter; a small table/aggr workload plus two
+  idle client sessions and a 1 s short-query churn loop kept
+  connections/pool metrics nonzero without a >60 s active query.
+  `postgres_exporter` (`sha256:3b8e05a8...`) ran the repo
+  `deploy/monitoring/postgres_exporter.yml` via `--extend.query-path` and
+  `--datasource.user-file`; Prometheus (`sha256:a6f2ddb4...`) loaded the repo
+  `deploy/monitoring/alerts.yml` and scraped jobs `pgrust` (exporter) and
+  `node` (node_exporter `sha256:7296504d...`); Alertmanager
+  (`sha256:4e3d029e...`) was wired and active. Grafana
+  `13.4.1` (`sha256:5733544633c2...`, pulled during W234) was file-provisioned
+  with a Prometheus datasource and the repo `pgrust-overview.json` dashboard.
+- **Exporter scrape:** `pg_up 1`,
+  `pg_exporter_user_queries_load_error 0`, active-query/admission/connection
+  SQL metrics live (`pgrust_connections_current 4`,
+  `pgrust_connections_max 100`, `pgrust_active_queries_over_60s 0`,
+  `pgrust_admission_gate_waiters 0`, checksum counters 0, streaming/expected
+  standbys 0, archiver failing 0). All **26 W229 `pgrust_memory_pool_*` names
+  / 48 series** appeared (21 scalars + 2 resident + 8 `part` warm + 16 `tag`
+  in-use + 1 `allocator="hearth"`); live values were nonzero (first scrape
+  `claimed 241,573,888`, `warm_free 90,025,472`, `in_use_total 144,552,448`,
+  `resident_bytes 219,308,032`, `pool_on 1`, `idle_tail_active 1`,
+  `idle_tail_cuts_total 6`, `idle_tail_runs_total 67`). The 8 present
+  alert-contract SQL names matched W231; `pgrust_replication_lag_seconds`
+  and `pgrust_wal_receiver_connected` were legitimately absent on a primary
+  with no standby. The pre-existing default `wal` collector
+  `pg_ls_waldir` permission denial remained in exporter logs; `promtool check
+  metrics` parsed the scrape with no syntax/type/duplicate errors, exiting 3
+  only for naming-style lints on upstream `pg_*` and 10 W229 `_total`/`_ns`/
+  `_ms` names.
+- **Live PromQL validation:** every one of the **105 dashboard targets** (`101`
+  metric tokens) and **39 alert expressions** was run against Prometheus
+  `/api/v1/query` (instant) with Grafana variables substituted
+  (`job=pgrust`, `node_job=node`, `instance/node_instance/aux_instance=.*`,
+  `mountpoint=/etc/hosts`), and range-vector expressions also against
+  `/api/v1/query_range`: **0 parse/type errors** in both APIs. Dashboard
+  results: **41 non-empty, 64 empty**; all 64 empties were expected and
+  documented per record — aux mTLS/bridge not deployed, watcher textfile not
+  run, no standby/replication fixture (lag/wal-receiver SQL-gated on primary),
+  no systemd in the disposable container, no TLS/backup report wiring. All 39
+  alert rules loaded in Prometheus with names matching `alerts.yml` (7 groups,
+  39 rules), `/api/v1/alerts` was empty (healthy baseline, 0 firing), and the
+  alert expressions evaluated empty because their firing thresholds are false.
+  Key live checks passed: `up{job="pgrust"}==1`, `pg_up==1`, pool claimed/
+  warm/in-use/resident > 0, pool flags `==1`, warm 8 parts/in-use 16 tags,
+  connections > 1, replication standby/expected 0, archiver 0, and the two
+  primary-absent replication metrics empty as expected.
+- **Grafana provisioning/load (no image render claimed):** Grafana
+  `/api/health` `database=ok` (13.4.1); provisioned Prometheus datasource and
+  `uid=pgrust-overview` dashboard (`provisioned=true`, folder `pgrust`,
+  `schemaVersion=39`, 64 panels, 105 targets exactly matching the repo JSON)
+  loaded via `/api/dashboards/uid/pgrust-overview`; 7/7 live queries through
+  Grafana `/api/ds/query` returned data frames (`up`, connections, pool
+  claimed/warm/in-use/allocator, connection utilization) and label values
+  `job`/`instance` resolved through the Grafana proxy. Image render is an
+  honest **SKIP**: stock Grafana has no image-renderer plugin (`/render/...`
+  HTTP 500, log `rendering service not available`); no screenshot/browser
+  render was performed or claimed.
+- **Validation/evidence:** Prometheus API validation JSON/scripts/logs at
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w234-live-prometheus-metrics/`
+  (`README.md`, `env.txt`, `scripts/`, `conf/`, `logs/`, `live/`,
+  `api/promql-validation.json`, `api/grafana-validation.json`,
+  `api/targets.json`, `api/rules.json`, `api/alerts.json`, `cleanup.log`).
+  Offline gates: dashboard self-test 10/0, validator PASS (`sql=36`,
+  `allowed=101`; local promtool SKIP), monitoring unittest 16 OK,
+  `test_memory_views.py` 89 OK, offline observability drill 13/13,
+  doc-paths/script-lint/security-ratchet PASS. All containers/network
+  removed (`cleanup.log`); no main-repo/workflow/verify-all edits.
+- **Honest limits after W234:** single local arm64 Docker host/one server
+  instance/fresh W231 fast-profile artifact (not rebuilt or dist
+  `main_main/full`); no multi-host/clean-host/x86_64/hosted CI; Grafana
+  image was pulled fresh and verified by API/query, but no image renderer/
+  screenshot/browser UI run; Alertmanager was active with a default receiver
+  but no notification delivery/webhook was re-tested; node_exporter ran in a
+  disposable container without systemd and only container mountpoints
+  (filesystem PromQL validated with `mountpoint=/etc/hosts`); aux mTLS and
+  watcher textfile sources were not deployed (their panels/targets are
+  legitimately empty); no standby/replication fixture (lag/wal-receiver
+  empty); optional `pgrust_memory_pool` view still requires superuser apply;
+  pool metrics remain diagnostic (no alert rule); exporter default `wal`
+  collector permission denial and `promtool` naming-style lints remain open
+  (pre-existing/unrelated); observability only — **≤1 MB/conn target still
+  unmet** (W123/W128 ~1.08–1.26 MB/conn), no per-connection live/stack
+  reduction, `memctx` stack high-water / broker `thread_stacks`/
+  `allocator_retained` gaps remain.

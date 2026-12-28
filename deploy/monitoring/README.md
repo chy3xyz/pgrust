@@ -63,8 +63,16 @@ filesystem/memory/systemd alert rules).
 > alerts), full contract coverage, secret-like content, and optional
 > `promtool check rules`. W229 added the Hearth memory-pool row to the
 > dashboard and the `pgrust_memory_pool_*` exporter queries (static validation
-> only; no live `postgres_exporter`/Prometheus/Grafana scrape in W229). Run
-> the same checks on your scratch server before depending on
+> only; no live `postgres_exporter`/Prometheus/Grafana scrape in W229). W234
+> then live-validated the stack on one local arm64 Docker host (fresh W231
+> pgrust artifact, real `postgres_exporter` 0.21.1, Prometheus 3.17.0,
+> Alertmanager, node_exporter, Grafana 13.4.1): `pg_up 1`, 26
+> `pgrust_memory_pool_*` names / 48 series, all 105 dashboard targets + 39
+> alert expressions parse/type OK in Prometheus API (no defect found;
+> aux/watcher/standby fixtures were not deployed), Grafana dashboard
+> provisioned and live datasource queries passed, image render SKIP (no
+> renderer plugin); see the W234 section in `observability-live-results.md`.
+> Run the same checks on your scratch server before depending on
 > deployment-specific privileges, replication, or optional views.
 
 ---
@@ -761,15 +769,21 @@ metric/alert mapping, thresholds, provisioning, limits) are in
   (`allocator="mimalloc"`, `pool_allocates=0`) Hearth fields are zeros/off and
   resident series are absent; remaining mimalloc-specific fields are not
   covered by this row.
-- **Limits:** static validation only in W217/W229; no live Grafana server,
-  datasource provisioning, rendering/screenshot, or browser run; no live
-  `postgres_exporter`/Prometheus scrape of the W229 metrics; no recording
-  rules; optional extension/non-pool memory-broker panels (budget/broker/
-  ladder/settings) still not dashboarded; metrics stay absent (panels show No
-  data) until the corresponding exporter, textfile/aux/mTLS source, report
-  wiring, and (for the pool row) `scripts/memory-broker-views.sql` are
-  deployed. Pool gauges are diagnostic only (no alert rule/severity/threshold
-  contract); mimalloc-specific fields remain limited.
+- **Limits:** W217/W229 were static validation only; **W234 live-validated**
+  real `postgres_exporter`/Prometheus scraping and PromQL (105 dashboard
+  targets + 39 alert expressions, 0 parse/type errors) plus Grafana 13.4.1
+  file-provisioned datasource/dashboard API load and live `/api/ds/query`
+  (7/7) on one local arm64 Docker host. Still open: no Grafana image
+  render/screenshot or browser UI (stock image has no renderer plugin), no
+  Alertmanager notification delivery retest, no multi-host/clean-host/x86_64/
+  hosted CI, aux mTLS/watcher/standby fixtures not deployed live in W234
+  (their targets legitimately empty), no recording rules, optional extension/
+  non-pool memory-broker panels (budget/broker/ladder/settings) still not
+  dashboarded; metrics stay absent (panels show No data) until the
+  corresponding exporter, textfile/aux/mTLS source, report wiring, and (for
+  the pool row) `scripts/memory-broker-views.sql` are deployed. Pool gauges
+  are diagnostic only (no alert rule/severity/threshold contract);
+  mimalloc-specific fields remain limited.
 
 ---
 
