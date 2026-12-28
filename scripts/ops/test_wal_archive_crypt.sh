@@ -68,6 +68,7 @@ SEG2=000000010000000000000002
 SEG3=000000010000000000000009
 HIST=00000002.history
 BAK=000000010000000000000001.00000028.backup
+PGRC=000000010000000000000001.00802690.pgrc
 
 pass() {
     PASS_COUNT=$((PASS_COUNT + 1))
@@ -287,6 +288,7 @@ make_wal_fixture "$FIX/$SEG2" "segment-two-plaintext-marker"
 make_wal_fixture "$FIX/$SEG3" "segment-three-plaintext-marker"
 printf '1\t0/1000000\tno recovery target specified\n' > "$FIX/$HIST"
 printf 'START WAL LOCATION: 0/1000000 (file 000000010000000000000001)\nSTOP WAL LOCATION: 0/2000000 (file 000000010000000000000002)\n' > "$FIX/$BAK"
+printf 'PGRC2FMT\x00\x00\x00\x00pgrust-archived-columnar-part-fixture\n' > "$FIX/$PGRC"
 
 ARCH_DRY="$TMPROOT/arch-dry"
 OFF_DRY="$TMPROOT/off-dry"
@@ -328,6 +330,18 @@ expect_fail_substr "history-8hex-required" "invalid WAL archive filename"
 run_cmd bash "$WAL" push --archive-dir "$ARCH_DRY" --passphrase-file "$PASS_FILE" \
     --source "$FIX/$SEG1" --filename "0000000g.history"
 expect_fail_substr "history-invalid-hex-refused" "invalid WAL archive filename"
+run_cmd bash "$WAL" push --archive-dir "$ARCH_DRY" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$PGRC" --filename "$PGRC" --dry-run
+expect_ok "pgrust-pgrc-push-dry-run-name-accepted"
+assert_no_path "pgrust-pgrc-dry-run-writes-nothing" "$ARCH_DRY"
+
+run_cmd bash "$WAL" push --archive-dir "$ARCH_DRY" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "000000010000000000000001.00802690.PGRC"
+expect_fail_substr "pgrust-pgrc-uppercase-extension-refused" "invalid WAL archive filename"
+
+run_cmd bash "$WAL" push --archive-dir "$ARCH_DRY" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "000000010000000000000001.0080269.pgrc"
+expect_fail_substr "pgrust-pgrc-8hex-required" "invalid WAL archive filename"
 
 run_cmd bash "$WAL" push --archive-dir "$ARCH_DRY" --source "$FIX/$SEG1" --filename "$SEG1"
 expect_fail_substr "missing-passphrase-refused" "passphrase encryption is mandatory"
@@ -447,6 +461,18 @@ assert_eq "manifest-three-records" "$(manifest_records "$MAN1")" "3"
 run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
 expect_ok "verify-three-entries"
 
+# pgrust 0.4 by-reference columnar archive parts (<24hex>.<8hex>.pgrc) are
+# also passed to archive_command/restore_command when pgrust.pgrc_archive_parts
+# is on and must archive/fetch/verify as opaque encrypted objects.
+run_cmd bash "$WAL" push --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$PGRC" --filename "$PGRC"
+expect_ok "push-pgrust-pgrc-archive-part"
+assert_file "pgrust-pgrc-encrypted-object" "$ARCH1/${PGRC}.enc"
+assert_eq "manifest-four-records" "$(manifest_records "$MAN1")" "4"
+
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1"
+expect_ok "verify-four-entries"
+
 # Separate manifest directory.
 ARCH_MD="$TMPROOT/arch-manifest-separate"
 MAN_MD="$TMPROOT/manifest-separate"
@@ -471,7 +497,7 @@ ENC1_SHA_BEFORE=$(sha256_of "$ENC1")
 run_cmd bash "$WAL" push --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
     --source "$FIX/$SEG1" --filename "$SEG1" --offsite-dir "$OFF1" --offsite-immutable
 expect_ok "idempotent-repush-local-and-offsite"
-assert_eq "idempotent-no-duplicate-manifest" "$(manifest_records "$MAN1")" "3"
+assert_eq "idempotent-no-duplicate-manifest" "$(manifest_records "$MAN1")" "4"
 assert_eq "idempotent-no-duplicate-offsite-manifest" "$(manifest_records "$OFF1/wal-archive-manifest.tsv")" "1"
 assert_eq "idempotent-no-duplicate-immutable-manifest" "$(manifest_records "$OFF1/immutable-manifest.tsv")" "1"
 assert_eq "idempotent-same-ciphertext-object" "$(sha256_of "$ENC1")" "$ENC1_SHA_BEFORE"
@@ -530,6 +556,14 @@ if ! cmp -s "$FIX/$HIST" "$OUT1/$HIST"; then
     fail "fetch-history-bytes" "history content mismatch"
 fi
 pass "fetch-history-bytes"
+
+run_cmd bash "$WAL" fetch --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
+    --filename "$PGRC" --target "$OUT1/$PGRC"
+expect_ok "fetch-pgrust-pgrc-archive-part"
+if ! cmp -s "$FIX/$PGRC" "$OUT1/$PGRC"; then
+    fail "fetch-pgrust-pgrc-bytes" "pgrust .pgrc archive part content mismatch"
+fi
+pass "fetch-pgrust-pgrc-bytes"
 
 run_cmd bash "$WAL" fetch --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
     --filename "$SEG1" --target "$OUT1/$SEG1"

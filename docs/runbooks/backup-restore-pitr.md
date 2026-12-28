@@ -105,7 +105,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | Script | Purpose | Dry-run/check | Exit codes |
 |---|---|---|---|
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command, verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv`, `--offsite-verify-immutable`, optional `--offsite-chattr`), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
-| `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file with OpenSSL AES-256-CBC/PBKDF2 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v1`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite validation; push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection or passphrase | `0` success, `1` runtime/validation error, `2` usage error |
+| `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file (or pgrust by-reference archived columnar part `<24hex>.<8hex>.pgrc`) with OpenSSL AES-256-CBC/PBKDF2 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v1`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite validation; push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection or passphrase | `0` success, `1` runtime/validation error, `2` usage error |
 | `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v1`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` (`pgrust-basebackup-immutable-manifest-v1`) and `--offsite-chattr` honest fallback; `restore` verifies/stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable validation with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
@@ -976,10 +976,13 @@ push/fetch/verify):
   [--manifest-dir DIR] [--offsite-dir DIR [--offsite-immutable
   [--offsite-chattr]]]` is the `archive_command`. Accepted `%f` names are
   completed WAL segments `[0-9A-F]{24}`, timeline history
-  `[0-9A-F]{8}.history`, and PostgreSQL backup history/label files
+  `[0-9A-F]{8}.history`, PostgreSQL backup history/label files
   `[0-9A-F]{24}.[0-9A-F]{8}.backup` (PostgreSQL 18 invokes `archive_command`
-  for these too; refusing them stalls archiving). `.partial` and non-WAL names
-  fail closed. Plaintext is streamed directly from `--source` through OpenSSL
+  for these too; refusing them stalls archiving), and pgrust 0.4 by-reference
+  archived columnar parts `[0-9A-F]{24}.[0-9A-F]{8}.pgrc` (when
+  `pgrust.pgrc_archive_parts=on`, pgrust passes these to
+  `archive_command`/`restore_command`). `.partial` and non-WAL names fail
+  closed. Plaintext is streamed directly from `--source` through OpenSSL
   AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations) into a
   mode-0600 temp in `--archive-dir` (never a plaintext temp); ciphertext is
   fsynced, SHA-256 verified, atomically linked into `<filename>.enc` without
@@ -1193,6 +1196,42 @@ relocation mapping); cluster globals are not included (use official
 requires the separate encrypted WAL archive for PITR; `pitr_drill.sh` /
 `pitr_cadence.sh` / `backup_cadence.sh` were not modified to invoke the
 encrypted helpers in this round.
+
+pgrust 0.4 source compatibility (W219 live validation): official PG18
+`pg_basebackup`/`pg_verifybackup` work against a pgrust 0.4-beta source
+(PostgreSQL 18.6-compatible) and produce backups that verify/restore with
+`basebackup_crypt.sh`; pgrust itself restores the encrypted-backup target and
+replays WAL fetched by `wal_archive_crypt.sh` using its `restore_command`
+(`recovery_target_time`/`promote`). The W219 disposable `postgres:18
+--network none` arm64 run used a pgrust source with `archive_mode=on`,
+`wal_level=logical`, by-reference columnar parts
+(`pgrust.pgrc_parts_in_wal=reference`, `pgrust.pgrc_archive_parts=on`,
+`pgrust.pgrc_ref_min_bytes=1`), `wal_archive_crypt.sh push --offsite-immutable`,
+`basebackup_crypt.sh backup --offsite-immutable --offsite-chattr`, ordinary
+markers + `items` 20 rows + `pgrcolumnar` `events` batches/`pgrc_flush` +
+`CHECKPOINT`/`pg_switch_wal`; 27 encrypted WAL/offsite entries (4 WAL segments,
+1 `.backup` history file, 22 `.pgrc` by-reference parts) archived, verify
+PASS, local + immutable-offsite restore verified by explicit
+`pg_verifybackup`, PITR at T1/T2 recovered expected markers and 4000/5000
+columnar rows with matching MD5, promoted timeline 2 (`pg_is_in_recovery()=f`,
+post-promote CHECKPOINT timeline 2), and `pg_checksums --check` PASS on both
+stopped pgrust restored targets. All 18 fail-closed negatives failed as
+expected: wrong basebackup passphrase, corrupt/missing/tampered local
+basebackup object/manifest, writable/tampered immutable offsite basebackup,
+wrong WAL passphrase (fetch and real pgrust recovery startup with no
+promotion), corrupt/missing/tampered WAL archive, and writable immutable
+offsite WAL object; failed restores left targets absent. `wal_archive_crypt.sh`
+now accepts pgrust `<24hex>.<8hex>.pgrc` archive parts (W210's filename
+allowlist would otherwise have stalled pgrust by-reference archiving); offline
+tests are 134 (`test_wal_archive_crypt.sh`) and 254
+(`test_basebackup_crypt.sh`). This is small-scale arm64 experimental evidence
+with local 0444 offsite directories and passphrase AES-CBC/PBKDF2 (no
+AEAD/KMS/HSM/automatic key rotation); pgrust self-PITR cadence/drill gating
+(`production_supported=false`) and native-PG18 production PITR scope are
+unchanged; x86_64/hosted CI, cloud WORM/remote transport, key rotation,
+large-scale RTO/RPO, and `pg_checksums --check --wal-dir` against a promoted
+PITR target (source archive contains later columnar generations) remain
+open/out of scope.
 
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
@@ -2264,7 +2303,10 @@ Rules for every branch:
   restore leaves target absent; verified offsite fallback; tablespace symlink
   layouts rejected), pairing with `wal_archive_crypt.sh` for encrypted WAL PITR
   (243 offline cases + disposable `postgres:18 --network none` live run with
-  two PITR target times and fail-closed negatives). However the scripts do not
+  two PITR target times and fail-closed negatives; W219 adds pgrust 0.4 source
+  encrypted WAL+basebackup PITR live evidence including by-reference `.pgrc`
+  archive-part support, 134/254 offline cases, and 18 negatives, still
+  small-scale experimental). However the scripts do not
   upload to remote object storage, enforce cloud object-lock/WORM retention,
   implement an external KMS/HSM client or key policy, use AEAD, or
   encrypt/replicate cluster globals. Basebackup and WAL-archive encryption have

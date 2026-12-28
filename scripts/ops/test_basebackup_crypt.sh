@@ -133,6 +133,12 @@ printf '18\n' > "$d/PG_VERSION"
 printf '{"PostgreSQL-Backup-Manifest-Version": 1}\n' > "$d/backup_manifest"
 printf '%s\n' "${FAKE_PLAINTEXT_MARKER:-plaintext-marker}" > "$d/base/1/12345"
 printf 'control-bytes\n' > "$d/global/pg_control"
+if [ "${FAKE_PGRUST_COLUMNAR:-0}" = 1 ]; then
+    mkdir -p "$d/base/5/pgrc_16401"
+    printf 'PRCM pgrust columnar manifest fixture\n' > "$d/base/5/pgrc_16401/manifest-1.pgrcm"
+    printf 'PGRC2FMT pgrust columnar part fixture\n' > "$d/base/5/pgrc_16401/part-0.pgrc"
+    printf 'pgrc-walgen 1\n' > "$d/base/5/pgrc_16401/WALGEN"
+fi
 if [ -n "${FAKE_SKIP_FILE:-}" ]; then
     rm -f -- "$d/$FAKE_SKIP_FILE"
 fi
@@ -789,6 +795,31 @@ if [ -n "$(find "$TMPROOT" -maxdepth 1 -name '.*.restore.*' -print 2>/dev/null)"
 fi
 pass "restore-no-staging-siblings"
 assert_no_secret "restored-files-no-secret" "$R1"
+
+# pgrust 0.4-flavored source fixture: nested pgrcolumnar files in the base
+# backup are encrypted/tarred/verified/restored intact with the same
+# backup_label shape (streamed primary backup).
+B_PG="$TMPROOT/backups-pgrust"
+O_PG="$TMPROOT/offsite-pgrust"
+LABEL_PG=pgrust-flavor-001
+R_PG="$TMPROOT/restored-pgrust"
+run_cmd env FAKE_PGRUST_COLUMNAR=1 bash "$BB" backup --backup-dir "$B_PG" --label "$LABEL_PG" \
+    --passphrase-file "$PASS_FILE" --offsite-dir "$O_PG" --offsite-immutable
+expect_ok "pgrust-flavor-backup-offsite-immutable"
+assert_file "pgrust-flavor-object" "$B_PG/$LABEL_PG/basebackup.tar.enc"
+assert_eq "pgrust-flavor-offsite-mode-444" "$(file_mode "$O_PG/$LABEL_PG/basebackup.tar.enc")" "444"
+assert_eq "pgrust-flavor-backup-label-sha" "$(manifest_field "$B_PG/$LABEL_PG/basebackup-manifest.tsv" 6)" "$(expected_backup_label_sha "$LABEL_PG")"
+run_cmd bash "$BB" verify --backup-dir "$B_PG" --label "$LABEL_PG" \
+    --offsite-dir "$O_PG" --offsite-immutable
+expect_ok "pgrust-flavor-verify"
+run_cmd bash "$BB" restore --backup-dir "$B_PG" --label "$LABEL_PG" --target "$R_PG" \
+    --passphrase-file "$PASS_FILE" --offsite-dir "$O_PG" --offsite-immutable
+expect_ok "pgrust-flavor-restore"
+assert_file_contains "pgrust-flavor-manifest-restored" "$R_PG/base/5/pgrc_16401/manifest-1.pgrcm" "PRCM pgrust columnar manifest fixture"
+assert_file_contains "pgrust-flavor-part-restored" "$R_PG/base/5/pgrc_16401/part-0.pgrc" "PGRC2FMT pgrust columnar part fixture"
+assert_file_contains "pgrust-flavor-walgen-restored" "$R_PG/base/5/pgrc_16401/WALGEN" "pgrc-walgen 1"
+assert_eq "pgrust-flavor-restore-backup-label" "$(cat "$R_PG/backup_label")" "$(expected_backup_label "$LABEL_PG")"
+assert_no_secret "pgrust-flavor-no-secret" "$B_PG" "$O_PG" "$R_PG"
 
 # Restore dry-run writes nothing.
 R_DRY="$TMPROOT/restored-dry"
