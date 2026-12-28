@@ -1615,3 +1615,124 @@ Evidence root:
   `pg_authid.rolpassword` (source superuser needed); slots/subscriptions,
   LSN reset, tablespace-dir preservation, production cutover/TLS,
   large-scale/x86_64/hosted CI remain as in W191.
+
+
+## W202 semi-automatic apply of the migration replication plan (2026-12-28)
+
+Status: **live Linux arm64 validation on native PG18.7 target+source** in a
+disposable Docker `postgres:18 --network none` container as non-root
+`postgres` (uid 999, official PG18.7 tools `/usr/lib/postgresql/18/bin`).
+No Rust changes and no pgrust artifact needed (two fresh native clusters,
+publisher port 55461 and target port 55462, both `wal_level=logical`, trust
+auth). Script/docs-only work. Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w202-replication-plan/`
+(`README.md`, `env.log`, `sha256sums.txt`, `plan.txt`, `fixtures/`,
+`logs/`, `reports/`, `scripts/`).
+
+### New standalone script and semantics
+
+- `scripts/ops/apply_replication_plan.sh` consumes the W191 mode-0600 plan
+  (`format=pgrust-migration-replication-plan-v1`, identical shape emitted by
+  both migration scripts) and semi-automatically recreates its replication
+  slots then subscriptions. Subscription conninfo is supplied separately via
+  `--conninfo-file FILE` (mode 0600/0400, non-symlink; lines
+  `subscription=<database>.<name><TAB><conninfo>` with `#` comments/blank
+  lines; every plan subscription requires exactly one entry and extra entries
+  are refused). Conninfo must be `REDACTED` in the plan, is never accepted in
+  argv, is sent to psql through stdin only, and is redacted/absent from
+  stdout/stderr/reports/logs.
+- Strict parser/security: plan must be non-symlink regular file mode
+  0600/0400 and start with the exact format line; duplicate/unknown/malformed
+  header fields and entries, unexpected fields, header count/presence/mode
+  contradictions, non-redacted conninfo, temporary slots, invalid simple
+  identifiers (`[A-Za-z_][A-Za-z0-9_]*`, 1-63 chars; publications comma list
+  each validated/deduplicated) and missing/malformed conninfo entries are
+  refused. `--check` validates arguments/files only and writes nothing;
+  `--dry-run` validates and prints planned actions/masked SQL
+  (`CONNECTION 'REDACTED'`) with no target connection, no mutations and no
+  files; `--report-json FILE` writes an atomic mode-0600 status/count report
+  with no secrets on real apply runs (not allowed with `--check`/`--dry-run`).
+- Apply is fail-closed and idempotent: target connectivity (`SELECT 1`) and
+  all slot/subscription preflight checks run before any mutation. Logical
+  slot databases, target subscription databases and owner roles must exist;
+  existing target slots must match type/database/plugin and be
+  non-temporary; existing subscriptions must match
+  owner/slotname/publications/enabled/binary/stream (conninfo is never
+  selected/compared) or apply fails closed. Missing slots are created via
+  `pg_create_physical_replication_slot(name)` or
+  `pg_create_logical_replication_slot(name, plugin)` (slots first), then
+  missing subscriptions via `CREATE SUBSCRIPTION ... WITH (slot_name,
+  create_slot, enabled, binary, streaming)` plus
+  `ALTER SUBSCRIPTION ... OWNER TO`. `create_slot=false` when a plan slot has
+  the same name as the subscription `slotname`, otherwise
+  `create_slot=true` (post-cutover/resync case); stream values
+  `f/t/p` and `off/on/parallel` normalize to `off/on/parallel`.
+  `migrated=false;manual_recreate=required` is enforced. Temporary slots
+  (`temporary=true`) are refused explicitly because they are session-scoped
+  and cannot be recreated persistently. Target connection uses libpq
+  env/pgpass/PGHOST/PGPORT/PGUSER/PGPASSFILE or
+  `--pg-bin/--target-psql --target-host/--target-port/--target-user/
+  --target-socket`; passwords are refused as argv options.
+- Publications are publisher-side objects; apply does not require a same-named
+  target publication, and `CREATE SUBSCRIPTION` connects to the publisher and
+  fails closed on bad conninfo/missing publication/connectivity. Apply does
+  not configure `wal_level`, create roles/databases/tables, wait for initial
+  table sync, or monitor subscription health after creation; operators must
+  still handle publisher-side old subscriptions/slots and subscriber resync.
+
+### Live results (`logs/live-run.log`, `logs/verify-after-apply1.txt`)
+
+Plan fixture: physical slot `w202_phys_slot`, logical slot `w202_log_slot`
+(`test_decoding`, database `appdb`), subscription `w202_sub` (owner
+`app_owner`, enabled true, slotname `w202_sub_slot`, publication
+`w202_pub`, binary false, stream parallel, `conninfo=REDACTED`); source
+`appdb` published table `t(id,v)` with 3 rows, target `appdb` had role
+`app_owner` (superuser fixture) and empty table `t`; conninfo file contained
+a test-only password marker and was not copied into evidence.
+
+1. `--dry-run` and `--check`: exit 0, masked `CONNECTION 'REDACTED'` SQL,
+   `CHECK_OK ... slots=2 subscriptions=1`, no connection/files, no secret.
+2. **Apply #1 (`logs/apply1.log`, `reports/report1.json`):** exit 0,
+   `slots_planned=2 slots_applied=2 slots_skipped=0
+   subscriptions_planned=1 subscriptions_applied=1 subscriptions_skipped=0`;
+   report mode 0600 `PASS` applied 3 skipped 0 no secret. Target inspection:
+   physical `w202_phys_slot` and logical `w202_log_slot` (`test_decoding`,
+   `appdb`) exist; subscription `w202_sub` exists owned by `app_owner`,
+   enabled, slotname `w202_sub_slot`, publications `{w202_pub}`, binary
+   false, substream `p`; `pg_stat_subscription` active pid with LSNs;
+   publisher has slot `w202_sub_slot` (`pgoutput`); initial 3 rows synced and
+   a post-subscription source insert (`id=4`) streamed to target (4 rows).
+3. **Apply #2 idempotent (`logs/apply2.log`, `reports/report2.json`):** exit
+   0, applied 0 skipped 3, report mode 0600 `PASS` applied 0 skipped 3, slot
+   and subscription counts unchanged.
+4. **Negatives (all exit 1 fail-closed, no mutation):** insecure conninfo
+   mode 0644, wrong plan format v2, existing slot plugin mismatch
+   (`test_decoding` vs `pgoutput`, mode 0600 `FAIL` report), missing target
+   owner role `missing_owner`. Secret scan across logs/reports/plan clean;
+   psql argv logs contained no conninfo.
+
+### Validation and remaining gaps
+
+- Offline: `bash scripts/ops/test_apply_replication_plan.sh` **102 passed,
+  0 failed** (help/usage/auth-argv refusals; plan/conninfo symlink/mode/
+  missing/malformed/duplicate/unknown headers/fields/identifiers/counts/
+  non-redacted conninfo/temporary/insecure; check creates nothing; dry-run
+  masked SQL/no mutation; apply exact SQL/order, slot+subscription options,
+  create_slot match policy, no-subscription plan, idempotent skip, slot/sub
+  mismatch, missing owner/db, connect/psql/create/alter failures, secret
+  redaction even when stub echoes SQL/password, report mode/overwrite/symlink/
+  parent). `bash -n`/`shellcheck` clean; real W191 plan fixture accepted by
+  `--check` (`logs/w191-fixture-check.log`); `verify-all.sh` lanes
+  `doc-paths`, `script-lint`, `security-ratchet` and `git diff --check`
+  recorded in the W202 commit.
+- Remaining (not production cutover certification): semi-automatic apply
+  still requires an operator-supplied mode-0600 conninfo secrets file and
+  subscriber resync/publisher-side cleanup; no credential storage/rotation;
+  target must already have `wal_level=logical` (logical slots), roles,
+  databases and tables; apply does not wait for initial sync/worker health
+  (an ad-hoc non-superuser owner probe left the worker inactive while apply
+  still created the subscription; grant privileges/verify
+  `pg_stat_subscription`); live validation is native PG18.7 target+source on
+  arm64 Docker only (pgrust-target live apply not separately exercised;
+  W168 artifact unused), small fixture, no x86_64/hosted CI, no cutover/TLS/
+  production hardening; `create_slot=false` policy only offline-covered.

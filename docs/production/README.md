@@ -416,6 +416,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W181 | Experimental single-Docker-host multi-container HA + quorum + container-stop fencing drill: `scripts/replication/ha_multicontainer_drill.sh` + `scripts/replication/ha_multicontainer_node.sh` gated `--experimental-ha-multicontainer` (default exit 3 no temp/containers/networks/volumes; `--check` no Docker contact; bounded `--lease-ms`/`--renew-ms`/`--failure-timeout-ms`/`--timeout`; `--report`, `--keep`; no published host ports); isolated Docker bridge network with separate containers/PID/network namespaces for pgrust primary, sync standby, 3 Perl TCP witness containers (persistent volumes) and coordinator on local `postgres:18` (servers `postgres`, read-only pgrust artifact mount, container-local volumes); live PASS on W168 arm64 artifact: epoch 1 3/3, acked rows 900/901 checksum `2:630a...`, real `docker network disconnect` -> probe timeout, local-only row 902, row 903 blocked on `SyncRep` with no silent ack/commit, epoch 2 majority 3/3, automatic container_stop fence (`docker stop --timeout 5`, running true->false exit 0, write probe rejected `connect_failed_rc=2`) confirmed BEFORE `pg_promote=true`, timeline 1->2, acked checksum preserved/local-only excluded, copied sync names cleared, row 904, bounded client retry to standby container IP success attempt 2 (1 failed, 1686 ms), lab RTO 6326 ms (single-Docker-host observation only, not SLA); rejoin old primary container/volume removed and rebuilt via official `pg_basebackup`+`pg_verifybackup` async->sync (`received_tli=2`, final checksum `7:5875...`); negative B stop 2 witnesses -> renewal/promotion 1/3 `NO_MAJORITY`, stale epoch 0/3 `STALE_EPOCH`; negative C disconnected primary + injected container-stop failure with epoch 4 majority 3/3 -> `FENCE_UNCONFIRMED` refusal, no promote, old primary alive, standby rejects row 907, timeline unchanged, restore resumes sync; flags `experimental_ha_multicontainer=true`, `production_supported=false`, `automatic_failover=true` (exercised), `automatic_fencing=true`, `fencing_kind=container_stop`, `fencing_scope=local_docker_daemon`, `multi_host=false`, `consensus_simulation=true`, `stonith_proof=false`, `production_fencing=false`; `experimental_report.py ha-multicontainer` fail-closed validator + 15 Python report tests (`test_ha_multicontainer_report.py`) + 107 offline replication tests (`test_replication_drills.sh`) wired into `verify-all.sh --lane script-dry-runs`; default cleanup removed containers/network/5 volumes (0/0/0 leftovers, no host ports); live PASS + validator PASS + 15 report tamper mutations rejected; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w181-ha-multicontainer/`; single Docker host/local daemon only, not multi-host/physical separation/consensus/STONITH/production HA/SLA |
 | W134 | Experimental weekly `.github/workflows/experimental-live-drills.yml` (build fast-profile artifact incl. `pg_controldata`/`pg_checksums`/`pg_waldump`; gated `self-pitr` in `postgres:18` with offline 44-case tests + default SKIP/exit-3 check; replication offline 13-case tests + default gate exit 3 + TLS/SCRAM promotion; HA split-brain; explicit NOT production evidence, fail-closed `scripts/ci/experimental_report.py` summary validation, reports/log artifacts) + offline PITR/replication self-tests wired into `verify-all.sh --lane script-dry-runs`; local workflow-step validation PASS on w125 Linux artifact + Docker postgres:18; hosted dispatch pending (`docs/production/live-verification.md`, `pitr-pgrust-live-results.md`, `replication-live-results.md`, `verification-gaps.md`) |
 | W201 | `pg_waldump` live cross-verification (`scripts/ops/pgwaldump_crossverify_drill.sh` + `pgwaldump_crossverify.py` + 22 offline tests wired into script-dry-runs): native PG18.7 workload **15/15 probes byte-identical** (28,333 records) across official/candidate/bundled; pgrust pgrcolumnar workload 15/15 probes (26,926 records) candidate==bundled, official structural match with 21 declared pgrc/Storage extension diffs (0 unexpected); clean zero-tail bounded/unbounded PASS on both; candidate sha `72d9b064...b1fd53`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w201-pgwaldump-crossverify/final/`; dump-level only (not WAL replay/recovery), x86_64/hosted open |
+| W202 | Semi-automatic apply of W191 migration replication plans: new standalone `scripts/ops/apply_replication_plan.sh` + offline `test_apply_replication_plan.sh` (**102 passed**) + live validation on native PG18.7 target/source (`postgres:18 --network none`): strict 0600/0400 plan/conninfo parsing, redaction (conninfo via stdin only, never argv/logs/report), slots-first idempotent create/skip/mismatch fail-closed, subscription create/owner/attributes with create_slot policy, check/dry-run/report-json; live physical+logical slots, enabled subscription replicated initial 3 rows + streamed row 4, idempotent skip 3, 4 negatives clean, no secret leak; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w202-replication-plan/`; still needs secrets file/resync + publisher cleanup, not production cutover certification |
 | W153 | Current-tree full-feature extension PITR rerun (`afc16a8350` with W149 WALGEN): fresh Linux arm64 `--features main_main/full` fast-profile artifact (`postgres` SHA-256 `4818f186...`, all six binaries, 48 extension controls); `self-pitr --experimental-pgrust-pitr --require-library-extensions` PASS 4/0/0 (53 s) with `pgcrypto`/`hstore`/`uuid-ossp` versions + verify-SQL, WALGEN stamps present/recovered, intagg/LO/long-tx/tablespace/timeline/columnar/by-reference and negatives; gate PASS_WITH_SKIPS 3/0/1, dry-run, require-without-experimental exit 2, smoke 11/0/0, offline 79/79; no Rust fix. Workflow builds full features + checks extension controls and self-pitr passes `--require-library-extensions`; `experimental_report.py self-pitr` rejects skipped library extensions (accepts W153 full, rejects W149 default report); local actionlint/shellcheck/verify-all lanes pass; hosted Actions execution blocked (Actions disabled); evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w153-pitr-full/` (`docs/production/pitr-pgrust-live-results.md`, `docs/production/live-verification.md`, `docs/production/verification-gaps.md`, `docs/production/GOALS.md`) |
 | W44 | Real ENOSPC + EIO fault injection in privileged Linux containers for native PG18 and pgrust (`docs/production/fault-injection-lab.md`); fsync still hardware-lab SKIP |
 | W45 | Linux arm64 5k-connection short soak: 5k idle 2.31 MB/conn, 5k+64 active 0 errors (`docs/production/soak-linux-results.md`); 24–72h still open |
@@ -1500,3 +1501,44 @@ Candidate `pg_waldump` sha256 `72d9b064...b1fd53`; evidence
 (not WAL replay/data recovery); official does not semantically decode pgrc/
 Storage extension payloads (headers/LSN/length/tx/prev/stats compared); not
 every RMGR/option; other PG minor versions, scale and x86_64/hosted CI open.
+
+
+## W202 semi-automatic replication plan apply (2026-12-28)
+
+New standalone `scripts/ops/apply_replication_plan.sh` consumes the W191
+redacted mode-0600 plan (`format=pgrust-migration-replication-plan-v1`) and
+semi-automatically recreates slots then subscriptions, with offline
+`scripts/ops/test_apply_replication_plan.sh` (**102 passed, 0 failed**;
+main agent wires it into `script-dry-runs`). Strict parser refuses
+symlink/insecure plans (mode 0600/0400), unknown/malformed/duplicate fields,
+unsafe identifiers, non-redacted conninfo, temporary slots and
+missing/extra conninfo entries. Subscription conninfo is operator-supplied
+in a mode-0600/0400 `--conninfo-file`
+(`subscription=<db>.<name><TAB><conninfo>`), sent to psql via stdin only,
+never argv/stdout/stderr/report/logs. Apply preflights target
+connectivity/databases/owner roles/existing slots+subscriptions before any
+mutation, skips exact-compatible existing objects idempotently, fails closed
+on mismatches, creates missing slots first (`pg_create_physical_replication_slot`
+/ `pg_create_logical_replication_slot`), then subscriptions (`CREATE
+SUBSCRIPTION` with slot_name/create_slot/enabled/binary/streaming +
+`ALTER SUBSCRIPTION ... OWNER TO`; `create_slot=false` when a plan slot
+matches the subscription slotname else true). `--check`/`--dry-run` write
+nothing (dry-run prints masked SQL); `--report-json` writes atomic mode-0600
+status/count JSON with no secrets. Live on disposable `postgres:18
+--network none` with native PG18.7 publisher+target clusters (arm64, no
+pgrust artifact needed): dry-run/check exit 0; apply #1 created physical +
+logical (`test_decoding`) slots and `w202_sub` (owner `app_owner`, enabled
+true, stream parallel); subscription active in `pg_stat_subscription`,
+initial 3 rows synced and streamed row 4 arrived; rerun applied 0/skipped 3;
+negatives (insecure conninfo, wrong plan format, existing slot plugin
+mismatch, missing owner) exit 1 with no mutation; secret scan clean. Real
+W191 plan fixture accepted by `--check`. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w202-replication-plan/`
+(`README.md`, `env.log`, `logs/`, `reports/`, `scripts/`). Still open:
+apply is semi-automatic and requires an operator-supplied secrets file,
+publisher-side old subscription/slot cleanup and subscriber resync (LSN
+state resets); target must already have `wal_level=logical`, roles,
+databases and tables; initial sync/worker health is not awaited by apply;
+live validation is native PG18.7 arm64 only (pgrust-target live apply not
+separately run, x86_64/hosted CI open); not production cutover
+certification. See `docs/production/upgrade-live-results.md` W202.

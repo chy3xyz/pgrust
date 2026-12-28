@@ -111,6 +111,7 @@ Related documents:
 | `pg_waldump` (`bin/pg_waldump` in release tarballs; workspace package `pg_waldump_cli`) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions and stops cleanly at an all-zero WAL tail (exit 0) while still erroring on nonzero/corrupt tail bytes. Does not verify WAL consistency or replay. |
 | `scripts/ops/logical_upgrade.sh` (W174/W177/W191) | Logical upgrade/migration into a new pgrust data dir from pgrust 0.4 or native PG18 UTF8 source: dump source databases with official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, refuse non-UTF8 source databases, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped, mode 0600 secret, bootstrap superuser `CREATE/ALTER ... WITH` skipped) and `--metadata` (requires `--globals`; restores/verifies database owner/ACL/comment/settings plus schema/table/view/sequence/function owners/privileges/comments and publications). W191: repeatable `--tablespace-map OLD=NEW` + `--tablespace-dir NEW=ABS_DIR` explicitly migrates non-default source tablespaces (target tablespaces created on the fresh target, source DDL rewritten, placement/owners verified); `--slot-mode/--subscription-mode refuse|manifest` + `--replication-plan FILE` (0600, conninfo redacted, never auto-copied) records slots/subscriptions for manual recreate. Defaults remain fail-closed before dump/target writes. Without flags restore keeps `--no-owner --no-privileges --no-tablespaces` and warns what was not migrated. Never performs switchover or deletes old/new data dirs. Live-validated native PG18.7 -> pgrust 0.4 in W174/W177/W191. |
 | `scripts/ops/native_pg_migrate.sh` (W174/W177/W191) | Logical migration from pgrust 0.4 (or PostgreSQL 18 compatible source) to a brand-new official native PostgreSQL 18 target: official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped), optional `--metadata` (requires `--globals`; database owners/ACLs/comments/settings plus object owners/privileges/comments/publications), native `initdb`/`postgres` on private socket/new port, `pg_restore` (or converted heap/mapped plain SQL), verify tables/row counts/MD5 checksums/views/sequences/indexes/constraints/extensions/LOs/roles/metadata/tablespace placement, stop target. Fails closed before dump/target writes on `pgrcolumnar` tables by default (lists them and remediation), unsupported target extensions, non-UTF8/non-PG18 source, non-empty/symlink/overlapping target dirs, unmapped non-default source tablespaces, and slots/subscriptions in default `refuse` mode. W191 `--tablespace-map`/`--tablespace-dir` and slot/subscription `manifest` modes behave as for `logical_upgrade.sh`. Never switches over or deletes old/new data dirs. Offline tests: `scripts/ops/test_native_pg_migrate.sh` (68 cases incl. metadata/globals/tablespace-map/slot/subscription-manifest guards; wired into `verify-all.sh --lane script-dry-runs`). |
+| `scripts/ops/apply_replication_plan.sh` (W202) | Semi-automatic apply of a W191 redacted mode-0600 plan (`format=pgrust-migration-replication-plan-v1`): strictly validates plan and separate mode-0600/0400 `--conninfo-file` (`subscription=<db>.<name><TAB><conninfo>`; conninfo never in argv/logs/reports), preflights target databases/owner roles/existing object compatibility before mutations, recreates missing slots first (`pg_create_physical_replication_slot`/`pg_create_logical_replication_slot`) then subscriptions (`CREATE SUBSCRIPTION` slot_name/create_slot/enabled/binary/streaming + `ALTER SUBSCRIPTION ... OWNER TO`; `create_slot=false` if a plan slot matches slotname else true), skips compatible existing objects idempotently and fails closed on mismatches/temporary slots/missing target objects. `--check`/`--dry-run` write nothing (dry-run prints masked SQL), `--report-json` writes atomic mode-0600 status/count report. Still requires operator secrets file, target `wal_level=logical`/roles/DBs/tables, publisher-side old subscription/slot cleanup and subscriber resync; does not wait for initial sync/worker health. Live-validated native PG18.7 target+source (arm64 Docker), 102 offline tests. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
 | `scripts/ops/pitr_drill.sh` (W3) | Native PG18 PITR drill; pgrust source path is gated/experimental and not production evidence. |
@@ -607,6 +608,24 @@ If a source/preflight shows items outside this support, handle them manually:
   --no-subscriptions`; target verified slots/subscriptions = 0), slot LSN
   state resets and subscribers must resync/recreate manually after cutover
   (subscriptions carry credentials that dumps omit);
+- W202 semi-automatic plan apply (after target is started and reachable):
+  `scripts/ops/apply_replication_plan.sh --plan FILE --conninfo-file FILE`
+  (plus target connection/user and `--pg-bin`/`--target-psql`; passwords via
+  libpq env/PGPASSFILE/pgpass, never argv) validates the plan and mode-0600
+  conninfo file, preflights target databases/owner roles/existing objects,
+  then recreates planned slots first and subscriptions second idempotently
+  (compatible existing objects skipped; mismatches/missing target objects
+  fail closed; temporary slots refused). `--check`/`--dry-run` validate and
+  print masked SQL without writes; `--report-json FILE` writes mode-0600
+  counts/status with no secrets. This is **semi-automatic**: the operator
+  still supplies subscription source conninfo in the separate mode-0600/
+  0400 file (never stored in the plan), ensures target `wal_level=logical`
+  and existing roles/databases/tables, stops/removes old subscriber/slots on
+  the publisher where needed and resyncs subscribers (LSN state resets); the
+  script does not wait for initial table sync or check subscription worker
+  health after creation, so verify `pg_stat_subscription`/replication.
+  Live-validated native PG18.7 target+source arm64 Docker; not production
+  cutover certification;
 - restore database-level owners/ACLs/settings/comments from
   `pg_dumpall --globals-only` + manual queries only if `--metadata` was not
   used;
@@ -947,12 +966,15 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   owners/ACLs/comments/settings and object owners/privileges/comments/
   publications with `--globals --metadata`; W191 can migrate explicitly-mapped
   tablespace placement and records slots/subscriptions into a redacted 0600
-  manifest plan for manual recreate — never auto-copied; unmapped
-  tablespaces and default-mode slots/subscriptions are refused before
-  dump/target writes; W197 `--pre-dump-check`/`--require-quiesced` record
-  per-database xid/snapshot-xmin/open-transaction state and can fail closed
-  on open writer transactions at check time, but do not make per-database
-  dumps atomic);
+  manifest plan — never auto-copied; W202 can semi-automatically apply that
+  plan from a separate operator-supplied mode-0600 conninfo file,
+  idempotently/fail-closed, still requiring publisher cleanup/resync and
+  post-create monitoring; unmapped tablespaces and default-mode
+  slots/subscriptions are refused before dump/target writes; W197
+  `--pre-dump-check`/`--require-quiesced` record per-database
+  xid/snapshot-xmin/open-transaction state and can fail closed on open
+  writer transactions at check time, but do not make per-database dumps
+  atomic);
 - final delta capture between dump snapshot and write freeze (freeze before the
   final dump or rerun; cross-database snapshots are not atomic);
 - production `postgresql.conf`/`pg_hba.conf`/TLS/extension config installation,
