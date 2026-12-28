@@ -1987,3 +1987,141 @@ conninfo supplied only via mode-0600 file with a test-only password marker.
   is synthetic (no real missing stock control and no live PostGIS/plpython
   install); apply pgrust-target fixture uses a superuser subscription owner
   and does not validate apply-worker health/lag or long-running streaming.
+
+## W224 replication plan apply sync/health wait (2026-12-28)
+
+Status: **live Linux arm64 validation** in disposable Docker
+`postgres:18 --network none` as non-root `postgres` (uid 999, official PG18.7
+tools; pgrust 0.4-beta arm64 artifact `f1f6ea6` from
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art` for the
+pgrust target). Script/docs/tests only; no Rust changes. Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w224-apply-plan-health/`
+(`README.md`, `sha256sums.txt`, `scripts/`, `fixtures/`, `logs/`, `reports/`;
+env logs under `logs/`). Closes the W202/W211 open gap where apply created
+slots/subscriptions without waiting for initial sync/worker health.
+Historical W202/W211 notes above remain as recorded at those commits.
+
+### Flags and semantics (`scripts/ops/apply_replication_plan.sh`)
+
+- `--wait-sync-timeout SECONDS` (default `0` = legacy no-wait; integer
+  0-86400): after creating **or idempotently skipping** each plan
+  subscription, poll the target every 0.2s (bounded by SECONDS, no
+  busy-spin) until an enabled subscription has an active leader apply worker
+  (`pg_stat_subscription.pid` non-empty, `relid IS NULL`), all
+  `pg_subscription_rel` rows have `srsubstate='r'` (zero rows / empty
+  publication passes once worker is active), and, when `--max-lag-bytes` is
+  set, target-side lag is within bound. On timeout exit 1 with last snapshot
+  and FAIL report; missing/malformed/unsupported health catalogs/SQL also
+  fail closed immediately with a clear diagnostic.
+- `--require-worker-healthy`: requires `--wait-sync-timeout > 0`; rejects any
+  plan subscription with `enabled=false` during validation (exit 1 before
+  target connection/mutation). Without it, disabled plan subscriptions are
+  reported `status=disabled` / `worker=not_required`, `waited_ms=0`, and are
+  never waited (no worker is expected).
+- `--max-lag-bytes N` (requires wait > 0; 0-999999999999999): bounds
+  best-effort target-side receive lag `greatest(0, pg_wal_lsn_diff(
+  pg_current_wal_lsn(), coalesce(latest_end_lsn, received_lsn)))`; if LSN/lag
+  is unavailable the wait times out fail-closed. This is **not**
+  publisher-side retained WAL/commit lag.
+- `--check`/`--dry-run` validate option bounds/dependencies and print the
+  settings without connecting/writing; `--report-json` remains atomic
+  mode-0600 and now includes `sync` summary and `subscription_sync` entries
+  (`database`, `name`, `status`, `waited_ms`, `worker`, `tables_total`,
+  `tables_ready`, `pending_tables`, `lag_bytes`, `pid`, `received_lsn`,
+  `latest_end_lsn`); no conninfo/secrets. Existing apply/idempotent/skip
+  semantics and legacy default (no wait) are preserved.
+- pgrust compatibility: pgrust 0.4 exposes compatible
+  `pg_stat_subscription(pid,relid,received_lsn,latest_end_lsn...)`,
+  `pg_subscription_rel(srsubstate)` columns and `pg_wal_lsn_diff`/
+  `pg_current_wal_lsn`, but its gravity planner refuses a combined
+  multi-subquery health SELECT with `gravity: refused (graph: lower: lowerv4:
+  Shape: a spooled drain ... D2129)`. Apply therefore uses two simple stats
+  queries (worker/lag row + table-sync count aggregate) that pass both native
+  PG18.7 and pgrust 0.4; SQL/column errors still fail closed with the
+  diagnostic above. Offline stub tests cover both the query-success path and
+  error/malformed fail-closed paths.
+
+### Live native PG18.7 target+source (`logs/native-*`, `reports/native-*`)
+
+Fixture: two fresh native clusters on 127.0.0.1 ports 55461 (source) and
+55462 (target), both `wal_level=logical`, trust auth; source `appdb`
+`t(id,v)` rows 1-3 + publication `w202_pub` (plus `bad_tbl`/`w224_pub_bad`),
+target role `app_owner` + `appdb` empty `t`; plan slots `w202_phys_slot` /
+`w202_log_slot` (`test_decoding`) + subscription `w202_sub`
+(`enabled=true`, slotname `w202_sub_slot`, `stream=parallel`);
+conninfo only via mode-0600 file with test-only marker (not copied).
+
+1. `--check`/`--dry-run` with `--wait-sync-timeout 30
+   --require-worker-healthy --max-lag-bytes 104857600`: exit 0, settings
+   printed, masked `CONNECTION 'REDACTED'`, no connect/writes/secret.
+2. **Apply #1 with wait** (`reports/native-apply1.json`): exit 0; output
+   `subscription_sync database=appdb name=w202_sub status=synced
+   waited_ms=2325 worker=active pid=208 tables_total=1 tables_ready=1
+   pending_tables=0 lag_bytes=15008 max_lag_bytes=104857600 ...`; target rows
+   immediately after wait = 3, `pg_subscription_rel=t|r`,
+   `pg_stat_subscription=leader pid 208`, publisher slot active `pgoutput`,
+   report PASS with `sync`/`subscription_sync`. Post-apply source insert
+   `id=4` streamed to target (rows `1..4`).
+3. **Apply #2 idempotent with wait**: exit 0, slots applied 0 skipped 2,
+   subscription applied 0 skipped 1, still waits/synced (`waited_ms=11`,
+   `lag_bytes=15040`), report PASS.
+4. **Disabled plan + strict rejection:** disabled plan (`enabled=false`) with
+   wait 5s created subscription and reported `status=disabled waited_ms=0
+   worker=not_required`; same plan with `--require-worker-healthy` exited 1
+   during validation (`enabled=false`) before connecting/mutating.
+5. **Negative timeout fail-closed:** fresh subscription `w224_sub_timeout`
+   to publication `w224_pub_bad` whose target table has a CHECK constraint
+   blocking initial copy. Apply with `--wait-sync-timeout 2
+   --require-worker-healthy` exited 1: `timed out after 2s ... status=timeout
+   waited_ms=2077 worker=active tables_total=1 tables_ready=0
+   pending_tables=1 lag_bytes=19776`; report FAIL with `subscription_sync`
+   status `timeout`, `failed=1`, no secret. After dropping the constraint and
+   refreshing publication, rerun apply with wait exited 0, skipped existing
+   subscription (`applied=0 skipped=1`), waited to synced
+   (`waited_ms=3169`, rel `bad_tbl|r`, rows `1..3` copied).
+6. Secret scan across logs/reports/fixtures/plans clean; psql argv contains
+   no conninfo.
+
+### Live pgrust 0.4 target (`logs/pgrust-*`, `reports/pgrust-*`)
+
+Native PG18.7 publisher (port 55461, `appdb.t` 1-3, `w202_pub`) plus pgrust
+0.4-beta target (port 55462, `wal_level=logical`, `app_owner` superuser,
+`appdb.t`), same plan shape/conninfo marker. Recorded catalog schema
+(`logs/pgrust-stats-schema.txt`): `pg_stat_subscription` columns include
+`subname,worker_type,pid,leader_pid,relid,received_lsn,latest_end_lsn,...`;
+`pg_subscription_rel` has `srsubid,srrelid,srsubstate,srsublsn`;
+`pg_current_wal_lsn`/`pg_wal_lsn_diff` exist.
+
+1. `--check`/`--dry-run` with wait/require/max-lag: exit 0, masked SQL/settings
+   printed, no secret.
+2. **Apply #1 to pgrust target with wait** (`reports/pgrust-apply1.json`):
+   exit 0; `subscription_sync ... status=synced waited_ms=1140 worker=active
+   pid=1061 tables_total=1 tables_ready=1 pending_tables=0 lag_bytes=0
+   max_lag_bytes=104857600 ...`; target rows immediately after wait = 3, rel
+   `t|r`, leader stat pid 1061, publisher slot active; report PASS/no secret.
+   Source insert `id=4` streamed to pgrust target (`1..4`).
+3. **Apply #2 idempotent with wait**: exit 0, applied 0 skipped 3, synced
+   (`waited_ms=20`, `lag_bytes=0`), report PASS/no secret.
+4. Improvement recorded from a pre-fix probe: the original combined health
+   SELECT failed closed on pgrust with gravity D2129 and a FAIL report; the
+   two-simple-query implementation above removes the planner incompatibility
+   while retaining fail-closed handling for unsupported/malformed catalogs.
+
+### Validation and remaining gaps
+
+- Offline: `scripts/ops/test_apply_replication_plan.sh` **148 passed, 0
+  failed** (was 102; new option validation/dry-run/check no-IO, active/synced,
+  empty publication, inactive/tables/lag timeouts, health SQL error/malformed,
+  lag threshold/unavailable, disabled behavior, strict disabled rejection
+  before connect, idempotent rerun with wait + inactive timeout, timeout=0
+  legacy, report fields and secret sweep). `bash -n`/`shellcheck` clean;
+  `doc-paths`, `script-lint`, `security-ratchet` clean (recorded in W224
+  commit).
+- Remaining (not production cutover certification): publisher-side old
+  subscription/slot cleanup and subscriber resync still operator work;
+  TLS/SCRAM/DNS/production cutover/service switching still out of scope;
+  `lag_bytes` is best-effort target-side receive lag (not publisher retained
+  WAL/commit lag) and waits are apply-time only (no continuous monitoring,
+  long-running load or stress); large scale, x86_64 and hosted CI remain
+  open; both fixtures use small single-database/single-table setups and
+  superuser subscription owners.

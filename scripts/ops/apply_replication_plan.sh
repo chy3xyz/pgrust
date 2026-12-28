@@ -50,6 +50,14 @@ DRY_RUN=0
 CHECK_ONLY=0
 REPORT_JSON=""
 REPORT_JSON_SET=0
+WAIT_SYNC_TIMEOUT=0
+WAIT_SYNC_TIMEOUT_SET=0
+REQUIRE_WORKER_HEALTHY=0
+REQUIRE_WORKER_HEALTHY_SET=0
+MAX_LAG_BYTES=""
+MAX_LAG_BYTES_SET=0
+MAX_WAIT_SYNC_TIMEOUT=86400
+MAX_LAG_BYTES_LIMIT=999999999999999
 
 PLAN_FORMAT_SEEN=0
 PLAN_FORMAT_VALUE=""
@@ -106,6 +114,25 @@ FAILED_COUNT=0
 ERRORS=()
 PLAN_PATH_ABS=""
 
+# Per-subscription sync/health results (indexed like SUB_* arrays).
+SYNC_STATUS=()
+SYNC_WAITED_MS=()
+SYNC_WORKER=()
+SYNC_TABLES_TOTAL=()
+SYNC_TABLES_READY=()
+SYNC_LAG_BYTES=()
+SYNC_PID=()
+SYNC_RECEIVED_LSN=()
+SYNC_LATEST_END_LSN=()
+HEALTH_WORKER=""
+HEALTH_PID=""
+HEALTH_TABLES_TOTAL=""
+HEALTH_TABLES_READY=""
+HEALTH_LAG_BYTES=""
+HEALTH_RECEIVED_LSN=""
+HEALTH_LATEST_END_LSN=""
+HEALTH_ERROR=""
+
 usage() {
     cat <<'EOF'
 Usage: apply_replication_plan.sh --plan FILE [options]
@@ -146,14 +173,48 @@ also apply; passwords are never accepted as arguments):
 
 Modes:
   --dry-run                 Validate files/identifiers and print the planned
-                            actions with masked SQL (CONNECTION 'REDACTED').
-                            No target connection, no mutations, no files
-                            written (incompatible with --report-json).
+                            actions with masked SQL (CONNECTION 'REDACTED')
+                            and validated sync-wait settings. No target
+                            connection, no mutations, no files written
+                            (incompatible with --report-json).
   --check                   Validate arguments/plan/conninfo files only; no
                             target connection, no files written (incompatible
                             with --dry-run and --report-json).
   --report-json FILE        Apply result report (written atomically mode
-                            0600; status/counts, no secrets).
+                            0600; status/counts plus sync/wait details, no
+                            secrets).
+
+Subscription health / initial sync wait (opt-in; default preserves legacy
+apply behavior with no waiting):
+  --wait-sync-timeout SECONDS
+                            Default 0 (disabled). With 1-86400, after
+                            creating OR skipping each plan subscription poll
+                            the target (0.2s interval, bounded by SECONDS)
+                            until an enabled subscription's leader apply
+                            worker is active (pg_stat_subscription pid
+                            non-empty, relid IS NULL), all initial table
+                            sync states are ready (pg_subscription_rel
+                            srsubstate='r'; zero tables/empty publication
+                            passes once the worker is active), and, when
+                            --max-lag-bytes is set, lag is within the bound.
+                            Timeout or missing/unsupported health catalogs
+                            fail closed (exit 1) with last snapshot and a
+                            FAIL report; per-subscription results are
+                            reported as subscription_sync lines/JSON.
+                            Disabled plan subscriptions (enabled=false) are
+                            reported status=disabled and never waited.
+  --require-worker-healthy  Requires --wait-sync-timeout > 0. Makes plan
+                            subscription enabled=false a validation error
+                            (fail closed before target connection/mutation)
+                            and requires the full active/ready/lag health
+                            condition for every plan subscription.
+  --max-lag-bytes N         Requires --wait-sync-timeout > 0 (N integer
+                            0-999999999999999). Bounds target-side receive
+                            lag: greatest(0, pg_wal_lsn_diff(
+                            pg_current_wal_lsn(), coalesce(latest_end_lsn,
+                            received_lsn))) <= N. Best-effort target metric,
+                            not publisher-side retained WAL/commit lag; if
+                            unavailable the wait times out fail-closed.
 
 Semantics:
   - Strict plan parser: format must match pgrust-migration-replication-plan-v1
@@ -336,6 +397,22 @@ validate_report_path() {
     fi
 }
 
+json_num_or_null() {
+    if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$1"
+    else
+        printf 'null'
+    fi
+}
+
+json_str_or_null() {
+    if [ -n "${1:-}" ]; then
+        printf '"%s"' "$(json_escape "$1")"
+    else
+        printf 'null'
+    fi
+}
+
 write_report_file() {
     local status=$1 tmp
     [ -n "$REPORT_JSON" ] || return 0
@@ -356,6 +433,58 @@ write_report_file() {
         printf '  "check": %s,\n' "$([ "$CHECK_ONLY" -eq 1 ] && printf true || printf false)"
         printf '  "slots": {"planned": %s, "applied": %s, "skipped": %s},\n' "$SLOT_COUNT" "$SLOT_APPLIED" "$SLOT_SKIPPED"
         printf '  "subscriptions": {"planned": %s, "applied": %s, "skipped": %s},\n' "$SUB_COUNT" "$SUB_APPLIED" "$SUB_SKIPPED"
+        local sync_waited_total=0 sync_synced=0 sync_disabled=0 sync_not_requested=0 sync_other=0
+        local si=0 sstatus sw
+        while [ "$si" -lt "${#SYNC_STATUS[@]}" ]; do
+            sw=${SYNC_WAITED_MS[si]:-0}
+            [[ "$sw" =~ ^[0-9]+$ ]] || sw=0
+            sync_waited_total=$((sync_waited_total + sw))
+            sstatus=${SYNC_STATUS[si]:-}
+            case "$sstatus" in
+                synced) sync_synced=$((sync_synced + 1)) ;;
+                disabled) sync_disabled=$((sync_disabled + 1)) ;;
+                not_requested) sync_not_requested=$((sync_not_requested + 1)) ;;
+                *) sync_other=$((sync_other + 1)) ;;
+            esac
+            si=$((si + 1))
+        done
+        printf '  "sync": {"wait_sync_timeout_seconds": %s, "require_worker_healthy": %s, "max_lag_bytes": %s, "waited_ms_total": %s, "synced": %s, "disabled": %s, "not_requested": %s, "other": %s},\n' \
+            "$WAIT_SYNC_TIMEOUT" \
+            "$([ "$REQUIRE_WORKER_HEALTHY" -eq 1 ] && printf true || printf false)" \
+            "$(json_num_or_null "$MAX_LAG_BYTES")" \
+            "$sync_waited_total" "$sync_synced" "$sync_disabled" "$sync_not_requested" "$sync_other"
+        printf '  "subscription_sync": ['
+        si=0
+        while [ "$si" -lt "${#SYNC_STATUS[@]}" ]; do
+            local stotal=${SYNC_TABLES_TOTAL[si]:-} sready=${SYNC_TABLES_READY[si]:-} spend=null
+            if [[ "$stotal" =~ ^[0-9]+$ ]] && [[ "$sready" =~ ^[0-9]+$ ]]; then
+                spend=$((stotal - sready))
+            fi
+            if [ "$si" -eq 0 ]; then
+                printf '\n'
+            else
+                printf ',\n'
+            fi
+            printf '    {"database": "%s", "name": "%s", "status": "%s", "waited_ms": %s, "worker": "%s", "tables_total": %s, "tables_ready": %s, "pending_tables": %s, "lag_bytes": %s, "pid": %s, "received_lsn": %s, "latest_end_lsn": %s}' \
+                "$(json_escape "${SUB_DB[si]:-}")" \
+                "$(json_escape "${SUB_NAME[si]:-}")" \
+                "$(json_escape "${SYNC_STATUS[si]:-unknown}")" \
+                "$(json_num_or_null "${SYNC_WAITED_MS[si]:-0}")" \
+                "$(json_escape "${SYNC_WORKER[si]:-unchecked}")" \
+                "$(json_num_or_null "$stotal")" \
+                "$(json_num_or_null "$sready")" \
+                "$spend" \
+                "$(json_num_or_null "${SYNC_LAG_BYTES[si]:-}")" \
+                "$(json_num_or_null "${SYNC_PID[si]:-}")" \
+                "$(json_str_or_null "${SYNC_RECEIVED_LSN[si]:-}")" \
+                "$(json_str_or_null "${SYNC_LATEST_END_LSN[si]:-}")"
+            si=$((si + 1))
+        done
+        if [ "${#SYNC_STATUS[@]}" -gt 0 ]; then
+            printf '\n  ],\n'
+        else
+            printf '],\n'
+        fi
         printf '  "applied": %s,\n' "$APPLIED_COUNT"
         printf '  "skipped": %s,\n' "$SKIPPED_COUNT"
         printf '  "failed": %s,\n' "$FAILED_COUNT"
@@ -519,6 +648,40 @@ while [ "$#" -gt 0 ]; do
             REPORT_JSON_SET=1
             shift
             ;;
+        --wait-sync-timeout)
+            need_value "$1" "$#" "${2:-}"
+            [ "$WAIT_SYNC_TIMEOUT_SET" -eq 0 ] || usage_error "duplicate --wait-sync-timeout option"
+            WAIT_SYNC_TIMEOUT=$2
+            WAIT_SYNC_TIMEOUT_SET=1
+            shift 2
+            ;;
+        --wait-sync-timeout=*)
+            [ "$WAIT_SYNC_TIMEOUT_SET" -eq 0 ] || usage_error "duplicate --wait-sync-timeout option"
+            WAIT_SYNC_TIMEOUT=${1#*=}
+            [ -n "$WAIT_SYNC_TIMEOUT" ] || usage_error "option --wait-sync-timeout requires a non-empty value"
+            WAIT_SYNC_TIMEOUT_SET=1
+            shift
+            ;;
+        --require-worker-healthy)
+            [ "$REQUIRE_WORKER_HEALTHY_SET" -eq 0 ] || usage_error "duplicate --require-worker-healthy option"
+            REQUIRE_WORKER_HEALTHY=1
+            REQUIRE_WORKER_HEALTHY_SET=1
+            shift
+            ;;
+        --max-lag-bytes)
+            need_value "$1" "$#" "${2:-}"
+            [ "$MAX_LAG_BYTES_SET" -eq 0 ] || usage_error "duplicate --max-lag-bytes option"
+            MAX_LAG_BYTES=$2
+            MAX_LAG_BYTES_SET=1
+            shift 2
+            ;;
+        --max-lag-bytes=*)
+            [ "$MAX_LAG_BYTES_SET" -eq 0 ] || usage_error "duplicate --max-lag-bytes option"
+            MAX_LAG_BYTES=${1#*=}
+            [ -n "$MAX_LAG_BYTES" ] || usage_error "option --max-lag-bytes requires a non-empty value"
+            MAX_LAG_BYTES_SET=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -571,6 +734,26 @@ if [ "$TARGET_SOCKET_SET" -eq 1 ]; then
     case "$TARGET_SOCKET" in
         *$'\n'*|*$'\r'*) usage_error "--target-socket must not contain control characters" ;;
     esac
+fi
+if [ "$WAIT_SYNC_TIMEOUT_SET" -eq 1 ]; then
+    [[ "$WAIT_SYNC_TIMEOUT" =~ ^[0-9]{1,6}$ ]] || usage_error "--wait-sync-timeout must be an integer 0-${MAX_WAIT_SYNC_TIMEOUT}: $WAIT_SYNC_TIMEOUT"
+    wait_num=$((10#$WAIT_SYNC_TIMEOUT))
+    [ "$wait_num" -ge 0 ] && [ "$wait_num" -le "$MAX_WAIT_SYNC_TIMEOUT" ] || usage_error "--wait-sync-timeout must be an integer 0-${MAX_WAIT_SYNC_TIMEOUT}: $WAIT_SYNC_TIMEOUT"
+    WAIT_SYNC_TIMEOUT=$wait_num
+fi
+if [ "$MAX_LAG_BYTES_SET" -eq 1 ]; then
+    [[ "$MAX_LAG_BYTES" =~ ^[0-9]{1,15}$ ]] || usage_error "--max-lag-bytes must be an integer 0-${MAX_LAG_BYTES_LIMIT}: $MAX_LAG_BYTES"
+    max_lag_num=$((10#$MAX_LAG_BYTES))
+    [ "$max_lag_num" -ge 0 ] && [ "$max_lag_num" -le "$MAX_LAG_BYTES_LIMIT" ] || usage_error "--max-lag-bytes must be an integer 0-${MAX_LAG_BYTES_LIMIT}: $MAX_LAG_BYTES"
+    MAX_LAG_BYTES=$max_lag_num
+fi
+if [ "$WAIT_SYNC_TIMEOUT" -eq 0 ]; then
+    if [ "$REQUIRE_WORKER_HEALTHY" -eq 1 ]; then
+        usage_error "--require-worker-healthy requires --wait-sync-timeout greater than 0"
+    fi
+    if [ "$MAX_LAG_BYTES_SET" -eq 1 ]; then
+        usage_error "--max-lag-bytes requires --wait-sync-timeout greater than 0"
+    fi
 fi
 
 if [ "$REPORT_JSON_SET" -eq 1 ]; then
@@ -984,6 +1167,40 @@ while [ "$ci_i" -lt "$CI_COUNT" ]; do
     ci_i=$((ci_i + 1))
 done
 
+# --- Initialize per-subscription sync/health state --------------------------
+
+sub_i=0
+while [ "$sub_i" -lt "$SUB_COUNT" ]; do
+    if [ "${SUB_ENABLED[sub_i]}" = "false" ]; then
+        SYNC_STATUS[sub_i]=disabled
+        SYNC_WORKER[sub_i]=not_required
+    elif [ "$WAIT_SYNC_TIMEOUT" -eq 0 ]; then
+        SYNC_STATUS[sub_i]=not_requested
+        SYNC_WORKER[sub_i]=unchecked
+    else
+        SYNC_STATUS[sub_i]=pending
+        SYNC_WORKER[sub_i]=unchecked
+    fi
+    SYNC_WAITED_MS[sub_i]=0
+    SYNC_TABLES_TOTAL[sub_i]=""
+    SYNC_TABLES_READY[sub_i]=""
+        SYNC_LAG_BYTES[sub_i]=""
+    SYNC_PID[sub_i]=""
+    SYNC_RECEIVED_LSN[sub_i]=""
+    SYNC_LATEST_END_LSN[sub_i]=""
+    sub_i=$((sub_i + 1))
+done
+
+if [ "$REQUIRE_WORKER_HEALTHY" -eq 1 ]; then
+    sub_i=0
+    while [ "$sub_i" -lt "$SUB_COUNT" ]; do
+        if [ "${SUB_ENABLED[sub_i]}" = "false" ]; then
+            die "refusing --require-worker-healthy: plan subscription '${SUB_DB[sub_i]}.${SUB_NAME[sub_i]}' has enabled=false (no apply worker can be healthy); enable it or drop --require-worker-healthy"
+        fi
+        sub_i=$((sub_i + 1))
+    done
+fi
+
 # --- Helpers for plan decisions / SQL ---------------------------------------
 
 plan_has_slot_name() {
@@ -1071,14 +1288,14 @@ build_subscription_owner_sql() {
 # --- Validate mode ----------------------------------------------------------
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    info "CHECK_OK plan=$PLAN_PATH_ABS format=$PLAN_FORMAT slots=$SLOT_COUNT subscriptions=$SUB_COUNT (no connection, no files written)"
+    info "CHECK_OK plan=$PLAN_PATH_ABS format=$PLAN_FORMAT slots=$SLOT_COUNT subscriptions=$SUB_COUNT wait_sync_timeout=$WAIT_SYNC_TIMEOUT require_worker_healthy=$REQUIRE_WORKER_HEALTHY max_lag_bytes=${MAX_LAG_BYTES:-none} (no connection, no files written)"
     exit 0
 fi
 
 # --- Dry-run mode (no connection, no writes) --------------------------------
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    info "dry-run: validated plan=$PLAN_PATH_ABS format=$PLAN_FORMAT slots=$SLOT_COUNT subscriptions=$SUB_COUNT (no target connection, no files written)"
+    info "dry-run: validated plan=$PLAN_PATH_ABS format=$PLAN_FORMAT slots=$SLOT_COUNT subscriptions=$SUB_COUNT wait_sync_timeout=$WAIT_SYNC_TIMEOUT require_worker_healthy=$REQUIRE_WORKER_HEALTHY max_lag_bytes=${MAX_LAG_BYTES:-none} (no target connection, no files written)"
     i=0
     while [ "$i" -lt "$SLOT_COUNT" ]; do
         info "DRY_RUN slot action=create name=${SLOT_NAME[i]} type=${SLOT_TYPE[i]} database=${SLOT_DB[i]} plugin=${SLOT_PLUGIN[i]} temporary=${SLOT_TEMPORARY[i]} sql=$(slot_create_sql "$i")"
@@ -1132,6 +1349,174 @@ psql_exec_fail() {
         clean=$(redact_text "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/[[:space:]]*$//')")
         die "$what failed: ${clean:-psql exit $rc}"
     fi
+}
+
+now_ms() {
+    local ns
+    if ns=$(date +%s%3N 2>/dev/null) && [[ "$ns" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$ns"
+    else
+        printf '%s000' "$(date +%s)"
+    fi
+}
+
+subscription_worker_lag_sql() {
+    local sname=$1
+    printf "SELECT 'row|' || coalesce(pid::text, '') || '|' || coalesce(received_lsn::text, '') || '|' || coalesce(latest_end_lsn::text, '') || '|' || coalesce(greatest(0, pg_wal_lsn_diff(pg_current_wal_lsn(), coalesce(latest_end_lsn, received_lsn)))::bigint::text, '') FROM pg_stat_subscription WHERE subname = '%s' AND relid IS NULL ORDER BY pid LIMIT 1" "$sname"
+}
+
+subscription_rel_counts_sql() {
+    local sname=$1
+    printf "SELECT count(*) || '|' || coalesce(sum(CASE WHEN pr.srsubstate::text = 'r' THEN 1 ELSE 0 END), 0) FROM pg_subscription_rel pr JOIN pg_subscription s ON s.oid = pr.srsubid WHERE s.subname = '%s' AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())" "$sname"
+}
+
+refresh_subscription_health() {
+    local sdb=$1 sname=$2 row_sql counts_sql row_out counts_out
+    local w_pid w_recv w_latest w_lag
+    HEALTH_WORKER=""
+    HEALTH_PID=""
+    HEALTH_TABLES_TOTAL=""
+    HEALTH_TABLES_READY=""
+    HEALTH_LAG_BYTES=""
+    HEALTH_RECEIVED_LSN=""
+    HEALTH_LATEST_END_LSN=""
+    HEALTH_ERROR=""
+    row_sql=$(subscription_worker_lag_sql "$sname")
+    if ! psql_run_sql "$sdb" "$row_sql"; then
+        HEALTH_ERROR=$(redact_text "$(printf '%s' "$PSQL_OUT" | tr '\n' ' ' | sed 's/[[:space:]]*$//')")
+        return 1
+    fi
+    row_out=$(printf '%s' "$PSQL_OUT" | tr -d '\r' | sed '/^[[:space:]]*$/d')
+    if [ -n "$row_out" ]; then
+        case "$row_out" in
+            *$'\n'*)
+                HEALTH_ERROR="multiple worker rows: $(redact_text "$(printf '%s' "$row_out" | tr '\n' ' ')")"
+                return 2
+                ;;
+            "row|"*) ;;
+            *)
+                HEALTH_ERROR="unexpected worker output: $(redact_text "$row_out")"
+                return 2
+                ;;
+        esac
+        row_out=${row_out#row|}
+        IFS='|' read -r w_pid w_recv w_latest w_lag <<< "$row_out"
+        if [ -n "$w_pid" ] && ! [[ "$w_pid" =~ ^[0-9]+$ ]]; then
+            HEALTH_ERROR="invalid worker pid: $(redact_text "$w_pid")"
+            return 2
+        fi
+        if [ -n "$w_recv" ] && ! [[ "$w_recv" =~ ^[0-9A-Fa-f]+/[0-9A-Fa-f]+$ ]]; then
+            HEALTH_ERROR="invalid received_lsn: $(redact_text "$w_recv")"
+            return 2
+        fi
+        if [ -n "$w_latest" ] && ! [[ "$w_latest" =~ ^[0-9A-Fa-f]+/[0-9A-Fa-f]+$ ]]; then
+            HEALTH_ERROR="invalid latest_end_lsn: $(redact_text "$w_latest")"
+            return 2
+        fi
+        if [ -n "$w_lag" ] && ! [[ "$w_lag" =~ ^[0-9]+$ ]]; then
+            HEALTH_ERROR="invalid lag bytes: $(redact_text "$w_lag")"
+            return 2
+        fi
+        HEALTH_PID=$w_pid
+        HEALTH_RECEIVED_LSN=$w_recv
+        HEALTH_LATEST_END_LSN=$w_latest
+        HEALTH_LAG_BYTES=$w_lag
+        if [ -n "$w_pid" ]; then
+            HEALTH_WORKER="active"
+        else
+            HEALTH_WORKER="inactive"
+        fi
+    else
+        HEALTH_WORKER="missing"
+    fi
+    counts_sql=$(subscription_rel_counts_sql "$sname")
+    if ! psql_run_sql "$sdb" "$counts_sql"; then
+        HEALTH_ERROR=$(redact_text "$(printf '%s' "$PSQL_OUT" | tr '\n' ' ' | sed 's/[[:space:]]*$//')")
+        return 1
+    fi
+    counts_out=$(printf '%s' "$PSQL_OUT" | tr -d '\r' | sed '/^[[:space:]]*$/d')
+    if ! [[ "$counts_out" =~ ^[0-9]+\|[0-9]+$ ]]; then
+        HEALTH_ERROR="unexpected table sync counts output: $(redact_text "$counts_out")"
+        return 2
+    fi
+    IFS='|' read -r HEALTH_TABLES_TOTAL HEALTH_TABLES_READY <<< "$counts_out"
+    if [ "$HEALTH_TABLES_READY" -gt "$HEALTH_TABLES_TOTAL" ]; then
+        HEALTH_ERROR="tables_ready exceeds tables_total: $counts_out"
+        return 2
+    fi
+    return 0
+}
+
+record_health_snapshot() {
+    local i=$1
+    SYNC_WORKER[i]=$HEALTH_WORKER
+    SYNC_TABLES_TOTAL[i]=$HEALTH_TABLES_TOTAL
+    SYNC_TABLES_READY[i]=$HEALTH_TABLES_READY
+        SYNC_LAG_BYTES[i]=$HEALTH_LAG_BYTES
+    SYNC_PID[i]=$HEALTH_PID
+    SYNC_RECEIVED_LSN[i]=$HEALTH_RECEIVED_LSN
+    SYNC_LATEST_END_LSN[i]=$HEALTH_LATEST_END_LSN
+}
+
+wait_for_subscription_sync() {
+    local i=$1 sdb=${SUB_DB[$1]} sname=${SUB_NAME[$1]}
+    local start deadline now waited pend health_ok health_rc
+    if [ "${SUB_ENABLED[$i]}" = "false" ]; then
+        SYNC_STATUS[i]="disabled"
+        SYNC_WORKER[i]="not_required"
+        SYNC_WAITED_MS[i]=0
+        info "subscription_sync database=$sdb name=$sname status=disabled waited_ms=0 worker=not_required tables_total=unavailable tables_ready=unavailable pending_tables=unavailable lag_bytes=unavailable (enabled=false; health not required)"
+        return 0
+    fi
+    if [ "$WAIT_SYNC_TIMEOUT" -eq 0 ]; then
+        return 0
+    fi
+    start=$(now_ms)
+    deadline=$((start + WAIT_SYNC_TIMEOUT * 1000))
+    while :; do
+        health_rc=0
+        refresh_subscription_health "$sdb" "$sname" || health_rc=$?
+        if [ "$health_rc" -ne 0 ]; then
+            now=$(now_ms)
+            waited=$((now - start))
+            [ "$waited" -ge 0 ] || waited=0
+            SYNC_STATUS[i]="error"
+            SYNC_WAITED_MS[i]=$waited
+            if [ "$health_rc" -eq 2 ]; then
+                SYNC_WORKER[i]="malformed"
+                die "subscription health query for '$sdb.$sname' returned unexpected/malformed output (incompatible target stats catalogs): ${HEALTH_ERROR:-unknown output}"
+            fi
+            SYNC_WORKER[i]="query_failed"
+            die "subscription health query failed for '$sdb.$sname' (target must expose compatible pg_stat_subscription(pid,relid), pg_subscription_rel(srsubstate) and pg_wal_lsn_diff): ${HEALTH_ERROR:-psql error}"
+        fi
+        record_health_snapshot "$i"
+        now=$(now_ms)
+        pend=$((10#$HEALTH_TABLES_TOTAL - 10#$HEALTH_TABLES_READY))
+        health_ok=0
+        if [ "$HEALTH_WORKER" = "active" ] && [ "$pend" -eq 0 ]; then
+            if [ -z "$MAX_LAG_BYTES" ]; then
+                health_ok=1
+            elif [ -n "$HEALTH_LAG_BYTES" ] && [ "$HEALTH_LAG_BYTES" -le "$MAX_LAG_BYTES" ]; then
+                health_ok=1
+            fi
+        fi
+        if [ "$health_ok" -eq 1 ]; then
+            waited=$((now - start))
+            [ "$waited" -ge 0 ] || waited=0
+            SYNC_STATUS[i]="synced"
+            SYNC_WAITED_MS[i]=$waited
+            info "subscription_sync database=$sdb name=$sname status=synced waited_ms=$waited worker=$HEALTH_WORKER pid=${HEALTH_PID:-none} tables_total=$HEALTH_TABLES_TOTAL tables_ready=$HEALTH_TABLES_READY pending_tables=$pend lag_bytes=${HEALTH_LAG_BYTES:-unavailable} max_lag_bytes=${MAX_LAG_BYTES:-none} received_lsn=${HEALTH_RECEIVED_LSN:-none} latest_end_lsn=${HEALTH_LATEST_END_LSN:-none}"
+            return 0
+        fi
+        if [ "$now" -ge "$deadline" ]; then
+            waited=$((now - start))
+            [ "$waited" -ge 0 ] || waited=0
+            SYNC_STATUS[i]="timeout"
+            SYNC_WAITED_MS[i]=$waited
+            die "timed out after ${WAIT_SYNC_TIMEOUT}s waiting for subscription '$sdb.$sname' initial sync/worker health: status=${SYNC_STATUS[$i]} waited_ms=$waited worker=$HEALTH_WORKER pid=${HEALTH_PID:-none} tables_total=$HEALTH_TABLES_TOTAL tables_ready=$HEALTH_TABLES_READY pending_tables=$pend lag_bytes=${HEALTH_LAG_BYTES:-unavailable} max_lag_bytes=${MAX_LAG_BYTES:-none}"
+        fi
+        sleep 0.2
+    done
 }
 
 # --- Connectivity check -----------------------------------------------------
@@ -1304,6 +1689,9 @@ while [ "$sub_i" -lt "$SUB_COUNT" ]; do
         APPLIED_COUNT=$((APPLIED_COUNT + 1))
         info "applied subscription database=$sdb name=$sname owner=${SUB_OWNER[sub_i]} slotname=${SUB_SLOTNAME[sub_i]} publications=${SUB_PUBS[sub_i]} enabled=${SUB_ENABLED[sub_i]} binary=${SUB_BINARY[sub_i]} stream=${SUB_STREAM[sub_i]}"
     fi
+    if [ "$WAIT_SYNC_TIMEOUT" -gt 0 ]; then
+        wait_for_subscription_sync "$sub_i"
+    fi
     sub_i=$((sub_i + 1))
 done
 
@@ -1313,5 +1701,17 @@ if [ -n "$REPORT_JSON" ]; then
     fi
 fi
 REPORT_READY=0
-info "APPLY_REPLICATION_PLAN_OK plan=$PLAN_PATH_ABS slots_planned=$SLOT_COUNT slots_applied=$SLOT_APPLIED slots_skipped=$SLOT_SKIPPED subscriptions_planned=$SUB_COUNT subscriptions_applied=$SUB_APPLIED subscriptions_skipped=$SUB_SKIPPED report=${REPORT_JSON:-none}"
+sync_synced=0 sync_disabled=0 sync_waited_total=0
+sub_i=0
+while [ "$sub_i" -lt "$SUB_COUNT" ]; do
+    case "${SYNC_STATUS[sub_i]:-unknown}" in
+        synced) sync_synced=$((sync_synced + 1)) ;;
+        disabled) sync_disabled=$((sync_disabled + 1)) ;;
+    esac
+    w=${SYNC_WAITED_MS[sub_i]:-0}
+    [[ "$w" =~ ^[0-9]+$ ]] || w=0
+    sync_waited_total=$((sync_waited_total + w))
+    sub_i=$((sub_i + 1))
+done
+info "APPLY_REPLICATION_PLAN_OK plan=$PLAN_PATH_ABS slots_planned=$SLOT_COUNT slots_applied=$SLOT_APPLIED slots_skipped=$SLOT_SKIPPED subscriptions_planned=$SUB_COUNT subscriptions_applied=$SUB_APPLIED subscriptions_skipped=$SUB_SKIPPED wait_sync_timeout=$WAIT_SYNC_TIMEOUT sync_synced=$sync_synced sync_disabled=$sync_disabled sync_waited_ms_total=$sync_waited_total report=${REPORT_JSON:-none}"
 exit 0
