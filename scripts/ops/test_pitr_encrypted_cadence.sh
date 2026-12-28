@@ -469,6 +469,9 @@ if [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 [ -n "${STUB_ARGV_LOG:-}" ] && printf 'postgres %s\n' "$*" >> "$STUB_ARGV_LOG"
+if [ -n "${PGPASSWORD+set}" ] || [ -n "${PGPASSFILE+set}" ]; then
+    [ -n "${STUB_ARGV_LOG:-}" ] && printf 'postgres-env-secret-leak\n' >> "$STUB_ARGV_LOG"
+fi
 if [ -n "${STUB_STATE_DIR:-}" ]; then
     mkdir -p "$STUB_STATE_DIR"
     printf '%s\n' "$$" > "$STUB_STATE_DIR/postgres.pid"
@@ -908,6 +911,24 @@ pass "full-auto-temp-clean"
 assert_no_stub_server "full-auto-server-stopped"
 assert_no_secret "full-auto-no-secret-report" "$OUTF/report.json"
 assert_no_secret "full-auto-no-secret-history" "$OUTF/history.jsonl"
+
+# Inherited source TLS/libpq env must not break the local encrypted PITR drill
+# and must not reach the restored postgres server process env.
+clear_state
+OUTF_ENV="$TMPROOT/out/full-inherited-tls-env"
+INHERITED_SECRET="w228-inherited-source-password-marker"
+run_cadence_env PGHOST=localhost PGPORT=1 PGUSER=sourceuser PGPASSWORD="$INHERITED_SECRET" \
+    PGPASSFILE="$TMPROOT/source.pgpass" PGSSLMODE=verify-full PGSSLROOTCERT="$TMPROOT/ca.crt" -- \
+    "${FULL_COMMON[@]}" --report-json "$OUTF_ENV/report.json" --history-file "$OUTF_ENV/history.jsonl"
+expect_ok "full-inherited-tls-env-ok"
+json_check "full-inherited-tls-env-report" "$OUTF_ENV/report.json" 'd["status"] == "PASS" and d["drill"]["performed"] is True and d["drill"]["verified"] is True'
+if grep -Fq "postgres-env-secret-leak" "$STUB_ARGV_LOG"; then
+    fail "full-inherited-tls-env-cleared" "restored postgres inherited PGPASSWORD/PGPASSFILE" "$(cat "$STUB_ARGV_LOG")"
+fi
+if grep -Fq -- "$INHERITED_SECRET" "$STUB_ARGV_LOG" "$ALL_LOG" "$OUTF_ENV/report.json" "$OUTF_ENV/history.jsonl"; then
+    fail "full-inherited-tls-env-secret" "inherited source password leaked into output/logs"
+fi
+pass "full-inherited-tls-env-postgres-env-cleared"
 
 # Explicit work-dir is kept, recovery files inspectable, restore_command script works.
 clear_state

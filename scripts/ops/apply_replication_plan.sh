@@ -157,10 +157,18 @@ Subscription credentials:
                             are rejected). Required when the plan contains
                             subscriptions. Conninfo is never accepted in the
                             plan (must be REDACTED) and is never passed in
-                            argv or printed/logged/reported.
+                            argv or printed/logged/reported. The conninfo value
+                            is passed unchanged to CREATE SUBSCRIPTION; for a
+                            TLS/SCRAM publisher include standard libpq keywords
+                            (for example host=... port=... user=... password=...
+                            sslmode=verify-full sslrootcert=/path/ca.crt; spaces
+                            separate keywords and the file is tab-delimited).
+                            This script never rewrites or downgrades sslmode.
 
 Target connection (standard libpq env/PGHOST/PGPORT/PGUSER/PGPASSFILE/pgpass
-also apply; passwords are never accepted as arguments):
+also apply, including PGSSLMODE=verify-full and PGSSLROOTCERT=CA for TLS/SCRAM;
+psql runs with -w so it never prompts and only env/PGPASSFILE credentials are
+accepted; passwords are never accepted as arguments):
   --pg-bin DIR              Target PostgreSQL 18 bin dir containing psql
                             (default /usr/lib/postgresql/18/bin).
   --target-psql PATH        Explicit psql binary (mutually exclusive with
@@ -1321,7 +1329,7 @@ fi
 if [ ! -f "$PSQL_BIN" ] || [ ! -x "$PSQL_BIN" ]; then
     die "target psql is missing or not executable: $PSQL_BIN"
 fi
-TARGET_ARGS=(-X -q -A -t -v ON_ERROR_STOP=1)
+TARGET_ARGS=(-X -q -w -A -t -v ON_ERROR_STOP=1)
 if [ "$TARGET_SOCKET_SET" -eq 1 ]; then
     TARGET_ARGS+=(-h "$TARGET_SOCKET")
 elif [ "$TARGET_HOST_SET" -eq 1 ]; then

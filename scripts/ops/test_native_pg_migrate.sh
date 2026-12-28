@@ -1086,4 +1086,15 @@ case "$out" in *"preflight_ok=2 preflight_missing=0"*) ;; *) fail "w205-version-
 pass "w205-version-mismatch-preflight"
 assert_no_path "w205-version-mismatch-preflight" "$NEWDATA" "$DUMPDIR"
 
+# W228 TLS/SCRAM source env/help and target server env hygiene guards.
+out=$(bash "$MIGRATE" --help)
+case "$out" in *"TLS/SCRAM source"*"PGSSLMODE=verify-full"*"PGSSLROOTCERT"*) ;; *) fail "w228-native-help-tls" "native help missing TLS/SCRAM source env note" ;; esac
+out=$(bash "$LOGICAL" --help)
+case "$out" in *"TLS/SCRAM source"*"PGSSLMODE=verify-full"*"PGSSLROOTCERT"*) ;; *) fail "w228-logical-help-tls" "logical help missing TLS/SCRAM source env note" ;; esac
+grep -q 'env -u PGPASSWORD -u PGPASSFILE' "$LOGICAL" \
+    || fail "w228-logical-target-env-clean" "logical target server should unset PGPASSWORD/PGPASSFILE"
+grep -q 'env -u PGPASSWORD -u PGPASSFILE' "$MIGRATE" \
+    || fail "w228-native-target-env-clean" "native target server should unset PGPASSWORD/PGPASSFILE"
+pass "w228-tls-help-and-target-env-clean"
+
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

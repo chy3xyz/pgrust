@@ -4089,3 +4089,52 @@ panels diagnostic only; no ≤1 MB/conn reduction (W123/W128 ~1.08–1.26 MB/con
 or per-connection live/stack reduction; mimalloc-specific fields remain
 limited; non-pool memory views not dashboarded; multi-host/clean-host/x86_64/
 hosted CI remain open.
+
+## W228 update (2026-12-28): TLS/SCRAM migration/apply/encrypted backup validation
+
+- **Closed (scripts + offline + live loopback):** established a disposable
+  `postgres:18 --network none` loopback TLS/SCRAM topology (ephemeral CA/server
+  cert CN=localhost SAN DNS:localhost/IP:127.0.0.1, `ssl=on`,
+  `hostssl ... scram-sha-256`, `hostnossl ... reject`, SCRAM roles, mode-0600
+  `PGPASSFILE`, `verify-full`) and live-validated: native PG18.7 TLS/SCRAM
+  source -> pgrust 0.4 (`logical_upgrade.sh --globals --metadata
+  --test-role-login`, `cutover_drill.sh`), pgrust 0.4 TLS/SCRAM source ->
+  native PG18.7 (`native_pg_migrate.sh --convert-columnar-to-heap`,
+  `cutover_drill.sh`), 7 migration/cutover fail-closed negatives (wrong
+  CA/wrong password/`PGSSLMODE=disable`, no targets/dumps),
+  `apply_replication_plan.sh` TLS/SCRAM target+publisher (slots+subscription
+  created/synced with wait/health, idempotent rerun, publisher walsender
+  TLSv1.3, 6 fail-closed negatives, no secret leak), and encrypted
+  basebackup+WAL+`pitr_encrypted_cadence.sh` from a TLS/SCRAM native PG18.7
+  source (`basebackup_crypt.sh backup --offsite-immutable`, 3 fail-closed
+  negatives, full T1 cadence PASS, offsite immutable fallback + direct PITR
+  T2 PASS, secret sweeps; apply target server log evidence is
+  password-redacted because PostgreSQL logs failed `CREATE SUBSCRIPTION`
+  conninfo text under default `log_min_error_statement=error`, so production
+  should restrict/redact target logs or use a target-owned `passfile=`
+  conninfo option). **Fixed real bug:** `basebackup_crypt.sh`
+  restore/verify rejected inherited `PGHOST`/`PGPORT`/`PGUSER` from the shell
+  as if CLI connection options; now explicit CLI args are tracked separately
+  so local restore/verify ignore inherited libpq env while backup honors it
+  (and explicit CLI args outside backup are still refused). Hardened
+  `apply_replication_plan.sh` target psql with `-w` (no prompt), target/
+  restore postgres processes in migration/cutover/PITR scripts unset
+  `PGPASSWORD`/`PGPASSFILE`, help documents TLS/SCRAM env. Offline:
+  `test_basebackup_crypt.sh` **261** (was 254), `test_native_pg_migrate.sh`
+  **98** (was 97), `test_pitr_encrypted_cadence.sh` **212** (2 new),
+  `test_apply_replication_plan.sh` 148, `test_cutover_drill.sh` 23; bash -n/
+  shellcheck clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w228-tls-scram-migration/`;
+  docs `upgrade.md`, `upgrade-live-results.md`, `backup-restore-pitr.md`,
+  `README.md`, `GOALS.md`.
+- **Remaining:** single-container loopback small fixture only (`--network
+  none`); no DNS/service switch, production cutover certification, multi-host
+  network, large scale, x86_64, or hosted CI. Temporary migration/cutover
+  target and PITR restore target remain private Unix-socket trust auth (no
+  target TLS listener); production target TLS/HBA install remains manual.
+  Apply live TLS target was native PG18.7 (pgrust target TLS apply/outbound
+  TLS subscription worker not separately run). Encrypted-backup TLS source
+  was native PG18.7 (pgrust TLS source encrypted backup/PITR not separately
+  run; W219 used trust socket). No external PKI/CRL/mTLS/cert rotation, no
+  AEAD/KMS/rotation, local 0444 offsite not cloud WORM/remote transport, timer
+  not fired.

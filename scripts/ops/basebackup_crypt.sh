@@ -41,6 +41,13 @@ HOST=${PGHOST:-}
 PORT=${PGPORT:-}
 DBUSER=${PGUSER:-}
 PASSWORD_FILE=""
+# Track explicit CLI connection arguments separately from inherited libpq env
+# (PGHOST/PGPORT/PGUSER). backup uses both; restore/verify are local-only and
+# must not fail just because the operator shell exports source connection env.
+HOST_ARG_SET=0
+PORT_ARG_SET=0
+DBUSER_ARG_SET=0
+PASSWORD_FILE_ARG_SET=0
 BACKUP_DIR=${BASEBACKUP_DIR:-}
 LABEL=${BASEBACKUP_LABEL:-}
 PASSPHRASE_FILE=${BASEBACKUP_PASSPHRASE_FILE:-}
@@ -161,7 +168,15 @@ backup:
                           WAL archiving (for example wal_archive_crypt.sh) must
                           be configured separately. Any other WAL method is
                           refused.
-  --pg-bin / connection   libpq env vars (PGPASSFILE, PGHOST, ...) are honored.
+  --pg-bin / connection   libpq env vars (PGPASSFILE, PGHOST, PGPORT,
+                          PGUSER, PGPASSWORD, PGSSLMODE, PGSSLROOTCERT, ...)
+                          are honored for backup (for example
+                          PGSSLMODE=verify-full PGSSLROOTCERT=/etc/ssl/ca.crt
+                          with a mode-0600 PGPASSFILE for SCRAM/TLS sources).
+                          restore/verify are local-only and ignore inherited
+                          PGHOST/PGPORT/PGUSER/PGPASSFILE/PGSSLMODE; explicit
+                          --host/--port/--user/--password-file are still
+                          rejected outside backup.
 
   Backup contract:
     1. Streams a plain-format official PG18 pg_basebackup into a private
@@ -1743,37 +1758,45 @@ while [ $# -gt 0 ]; do
         --host)
             need_value "$1" "$#"
             HOST=$2
+            HOST_ARG_SET=1
             shift 2
             ;;
         --host=*)
             HOST=${1#*=}
+            HOST_ARG_SET=1
             shift
             ;;
         --port)
             need_value "$1" "$#"
             PORT=$2
+            PORT_ARG_SET=1
             shift 2
             ;;
         --port=*)
             PORT=${1#*=}
+            PORT_ARG_SET=1
             shift
             ;;
         --user)
             need_value "$1" "$#"
             DBUSER=$2
+            DBUSER_ARG_SET=1
             shift 2
             ;;
         --user=*)
             DBUSER=${1#*=}
+            DBUSER_ARG_SET=1
             shift
             ;;
         --password-file)
             need_value "$1" "$#"
             PASSWORD_FILE=$2
+            PASSWORD_FILE_ARG_SET=1
             shift 2
             ;;
         --password-file=*)
             PASSWORD_FILE=${1#*=}
+            PASSWORD_FILE_ARG_SET=1
             shift
             ;;
         --backup-dir)
@@ -1907,7 +1930,7 @@ fi
 if [ "$OFFSITE_IMMUTABLE" -eq 1 ] && [ -z "$OFFSITE_DIR" ]; then
     usage_error "--offsite-immutable requires --offsite-dir DIR"
 fi
-if [ -n "$PORT" ]; then
+if [ -n "$PORT" ] && { [ "$PORT_ARG_SET" -eq 1 ] || [ "$MODE" = "backup" ]; }; then
     case "$PORT" in
         ''|*[!0-9]*) usage_error "--port must be a positive integer" ;;
     esac
@@ -1961,7 +1984,7 @@ case "$MODE" in
         if [ "$OFFSITE_CHATTR" -eq 1 ]; then
             usage_error "--offsite-chattr is only valid with backup"
         fi
-        if [ -n "$HOST" ] || [ -n "$PORT" ] || [ -n "$DBUSER" ] || [ -n "$PASSWORD_FILE" ]; then
+        if [ "$HOST_ARG_SET" -eq 1 ] || [ "$PORT_ARG_SET" -eq 1 ] || [ "$DBUSER_ARG_SET" -eq 1 ] || [ "$PASSWORD_FILE_ARG_SET" -eq 1 ]; then
             usage_error "connection options (--host/--port/--user/--password-file) are only valid with backup"
         fi
         if [ "$CHECKPOINT_MODE" != fast ] || [ "$WAL_METHOD" != none ]; then
@@ -1977,7 +2000,7 @@ case "$MODE" in
         if [ "$OFFSITE_CHATTR" -eq 1 ]; then
             usage_error "--offsite-chattr is only valid with backup"
         fi
-        if [ -n "$HOST" ] || [ -n "$PORT" ] || [ -n "$DBUSER" ] || [ -n "$PASSWORD_FILE" ]; then
+        if [ "$HOST_ARG_SET" -eq 1 ] || [ "$PORT_ARG_SET" -eq 1 ] || [ "$DBUSER_ARG_SET" -eq 1 ] || [ "$PASSWORD_FILE_ARG_SET" -eq 1 ]; then
             usage_error "connection options (--host/--port/--user/--password-file) are only valid with backup"
         fi
         if [ "$CHECKPOINT_MODE" != fast ] || [ "$WAL_METHOD" != none ]; then

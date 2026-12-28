@@ -1752,3 +1752,44 @@ diagnostic with no alert rule; no ≤1 MB/conn reduction (W123/W128 ~1.08–1.26
 MB/conn) and no per-connection live/stack reduction; mimalloc-specific fields
 remain limited; non-pool memory views not dashboarded; multi-host/clean-host/
 x86_64/hosted CI open.
+
+## W228 TLS/SCRAM migration/apply/encrypted backup validation (2026-12-28)
+
+Live-validated TLS + SCRAM authentication across upgrade/migration/apply and
+encrypted backup/PITR scripts in a disposable `postgres:18 --network none`
+loopback container (ephemeral CA/server cert SAN localhost/127.0.0.1,
+`ssl=on`, `hostssl ... scram-sha-256`, `hostnossl ... reject`, SCRAM roles,
+mode-0600 `PGPASSFILE`, `PGSSLMODE=verify-full` + `PGSSLROOTCERT`):
+`logical_upgrade.sh`/`cutover_drill.sh` native PG18.7 TLS/SCRAM -> pgrust
+0.4 (`--globals --metadata --test-role-login`, role logins=2, TLSv1.3 + SCRAM
+in server log), `native_pg_migrate.sh`/`cutover_drill.sh` pgrust 0.4
+TLS/SCRAM -> native PG18.7 (`--convert-columnar-to-heap`), 7 migration/
+cutover fail-closed negatives (wrong CA/password/`sslmode=disable`),
+`apply_replication_plan.sh` TLS/SCRAM target+publisher (2 slots + 1
+subscription synced with wait/health, idempotent rerun, publisher walsender
+TLSv1.3, 6 fail-closed negatives, no secret leak in script outputs/reports and
+password-redacted target server log evidence; PostgreSQL logs failed
+`CREATE SUBSCRIPTION` conninfo under default `log_min_error_statement=error`,
+so restrict/redact target logs or use a target-owned `passfile=` conninfo in
+production), and encrypted
+basebackup+WAL+`pitr_encrypted_cadence.sh` from a TLS/SCRAM native PG18.7
+source (local 0600/offsite immutable 0444 ciphertext, 3 fail-closed
+negatives, full T1 cadence PASS, offsite immutable fallback + PITR T2 PASS).
+Fixed `basebackup_crypt.sh` local restore/verify failing on inherited
+`PGHOST`/`PGPORT`/`PGUSER` env (explicit CLI args now tracked separately;
+backup still honors libpq TLS env); hardened `apply_replication_plan.sh` psql
+with `-w` and target postgres env (`PGPASSWORD`/`PGPASSFILE` unset);
+documented libpq TLS/SCRAM source usage in help/runbooks. Offline:
+`test_basebackup_crypt.sh` 261, `test_native_pg_migrate.sh` 98,
+`test_pitr_encrypted_cadence.sh` 212, `test_apply_replication_plan.sh` 148,
+`test_cutover_drill.sh` 23; bash -n/shellcheck; doc-paths/script-lint/
+security-ratchet. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w228-tls-scram-migration/`;
+details in `docs/production/upgrade-live-results.md` W228. Remaining:
+single-container loopback small fixture only; temporary migration/cutover/
+restore targets remain private Unix-socket trust auth (no target TLS
+listener); pgrust-target TLS apply/outbound TLS subscription worker and
+pgrust-source TLS encrypted backup/PITR not separately run; no multi-host/
+DNS/service switch, production cutover certification, large scale, x86_64,
+hosted CI, external PKI/CRL/mTLS/rotation; passphrase-only AES-CBC/PBKDF2 and
+local 0444 offsite (no AEAD/KMS/rotation/cloud WORM); timer not fired.

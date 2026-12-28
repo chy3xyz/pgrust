@@ -205,7 +205,10 @@ come from options or standard libpq environment variables: `PGHOST`, `PGPORT`,
 Prefer `PGPASSFILE` (mode `0600`) or `--password-file` (first line read into
 `PGPASSWORD` for child processes only) over `PGPASSWORD` in a shell. Do not use
 `set -x` in cron/systemd wrappers around these commands, and do not pass
-passwords on the command line.
+passwords on the command line. For TLS/SCRAM sources, export standard libpq
+TLS settings alongside `PGPASSFILE` (for example `PGSSLMODE=verify-full`,
+`PGSSLROOTCERT=/etc/pgrust/ssl/source-ca.crt`, `PGHOST`, `PGPORT`, `PGUSER`);
+the backup/PITR helpers pass these through and never force `sslmode=disable`.
 
 ### 3.3 Procedure
 
@@ -1075,7 +1078,12 @@ encryption and on every failure path.
 - `backup --backup-dir DIR --label NAME --passphrase-file FILE [--offsite-dir
   DIR [--offsite-immutable [--offsite-chattr]]]` supports libpq env/pgpass or
   `--host/--port/--user`/`--password-file` (connection password never in
-  argv/manifests), bounded options `--checkpoint fast|spread` (default fast)
+  argv/manifests; W228 validates `PGSSLMODE=verify-full` + `PGSSLROOTCERT` +
+  mode-0600 `PGPASSFILE` SCRAM against a TLS native PG18.7 source with the
+  replication role, including fail-closed wrong-CA/wrong-password/`sslmode=disable`
+  negatives; inherited libpq connection/TLS env is ignored by local
+  `restore`/`verify`, while explicit CLI connection options outside `backup`
+  are still rejected), bounded options `--checkpoint fast|spread` (default fast)
   and `--wal-method none` (only `none` accepted; WAL is archived separately),
   and `--pg-bin DIR` / `PG_BIN`. It runs `pg_basebackup -w -X none -c
   fast|spread -l LABEL -D <temp>`, rejects symlinks/tablespace layouts in the
@@ -1132,6 +1140,9 @@ Example encrypted basebackup + immutable offsite + encrypted WAL PITR:
 
 ```bash
 # 1. Encrypted basebackup with verified local immutable offsite copy.
+# For TLS/SCRAM, export libpq env (mode-0600 PGPASSFILE, PGSSLMODE=verify-full,
+# PGSSLROOTCERT=CA, PGHOST/PGPORT/PGUSER); local verify/restore below ignore
+# inherited connection env.
 umask 077
 scripts/ops/basebackup_crypt.sh backup \
   --pg-bin "$PG_BIN" \
@@ -1171,10 +1182,11 @@ touch /var/lib/postgresql/18/pitr-restore/recovery.signal
 # distinct port/socket); verify pg_is_in_recovery()=f, timeline, and data.
 ```
 
-Validation: `scripts/ops/test_basebackup_crypt.sh` has 243 offline cases
+Validation: `scripts/ops/test_basebackup_crypt.sh` has 261 offline cases
 (stub PG18 binaries, real OpenSSL/tar, malicious tar traversal/symlink
-fixtures, manifest/offsite/immutable negatives, restore failure/no-target
-checks, secret sweep). A disposable `postgres:18 --network none` non-root arm64
+fixtures, manifest/offsite/immutable negatives, inherited libpq/TLS env
+pass-through on local restore/verify, restore failure/no-target checks, secret
+sweep). A disposable `postgres:18 --network none` non-root arm64
 live run (PG 18.7, OpenSSL 3.5.10) validated encrypted 24.66 MB basebackup +
 0444 immutable offsite + honest `--offsite-chattr` warning, no plaintext
 basebackup/tar remaining, verify PASS, restore + explicit `pg_verifybackup`
@@ -1238,12 +1250,45 @@ WORM/remote transport, key rotation, large-scale RTO/RPO, and
 `pg_checksums --check --wal-dir` against a promoted PITR target (source
 archive contains later columnar generations) remain open/out of scope.
 
+TLS/SCRAM source compatibility (W228 live validation): in a disposable
+`postgres:18 --network none` non-root arm64 container with a native PG18.7
+source configured `ssl=on` (ephemeral CA/server cert CN=localhost SAN
+DNS:localhost/IP:127.0.0.1), `hostssl ... scram-sha-256`, `hostnossl ...
+reject`, SCRAM role hashes, and mode-0600 `PGPASSFILE`,
+`basebackup_crypt.sh backup --offsite-immutable --offsite-chattr` using libpq
+env (`PGHOST/PGPORT/PGUSER=repl/PGPASSFILE/PGSSLMODE=verify-full/
+PGSSLROOTCERT`) produced a 32,655,392 B encrypted basebackup (local 0600,
+offsite immutable 0444, manifests verified, no plaintext tar/workdir), with
+source `log_connections` proving SCRAM + TLSv1.3 pg_basebackup auth; wrong CA,
+wrong password, and `sslmode=disable` backups failed closed with no published
+label. A real encrypted WAL archive (`wal_archive_crypt.sh push --offsite-immutable`)
+settled at 5 objects, `pitr_encrypted_cadence.sh` full drill PASSed with the
+source TLS env inherited (timeline 2, T1 markers `before_backup,before_target`,
+`items=20` + MD5, RTO 2s/recovery 1s, JSON/Markdown/history reports PASS), and
+`basebackup_crypt.sh restore` from immutable offsite fallback + direct
+`restore_command` W210 fetch recovered T2 (`after_target,before_backup,
+before_target`, items 20, timeline 2); secret sweep found no DB passwords or
+encryption passphrase in logs/reports/manifests/objects. This closes the
+prior inherited-libpq-env bug where local `basebackup_crypt.sh
+restore`/`verify` rejected `PGHOST`/`PGPORT`/`PGUSER` from the shell as if they
+were CLI arguments, and adds `-w`/no-prompt to apply target psql plus target
+server `PGPASSWORD`/`PGPASSFILE` env unsetting. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w228-tls-scram-migration/`.
+Remaining gaps: single-container loopback only; restore target is a private
+0700 Unix socket with trust auth from the backed-up source HBA; pgrust-source
+TLS basebackup/PITR and production DNS/PKI rotation/cross-host transport are
+not separately validated (W219 pgrust source encrypted backup used a private
+socket/trust).
+
 #### 5.1.3 Encrypted PITR cadence (`pitr_encrypted_cadence.sh`, W222)
 
 `scripts/ops/pitr_encrypted_cadence.sh` is the scheduled/recorded cadence
 wrapper for the W210 + W214 encrypted path. It leaves the existing
 `pitr_cadence.sh` / `pitr_drill.sh` contracts untouched and composes the
-helpers directly:
+helpers directly. W228 verified the full drill also runs with source
+`PGHOST`/`PGPORT`/`PGUSER`/`PGPASSFILE`/`PGSSLMODE`/`PGSSLROOTCERT` env
+exported; the restored local target connects only over its private socket and
+starts postgres with `PGPASSWORD`/`PGPASSFILE` unset:
 
 1. `basebackup_crypt.sh verify --backup-dir DIR --label LABEL
    [--offsite-dir DIR [--offsite-immutable]]` (read-only, fail closed) and
@@ -2481,11 +2526,15 @@ Rules for every branch:
   fresh target with protocol-safe tar validation and `pg_verifybackup` (failed
   restore leaves target absent; verified offsite fallback; tablespace symlink
   layouts rejected), pairing with `wal_archive_crypt.sh` for encrypted WAL PITR
-  (243 offline cases + disposable `postgres:18 --network none` live run with
+  (261 offline cases + disposable `postgres:18 --network none` live run with
   two PITR target times and fail-closed negatives; W219 adds pgrust 0.4 source
   encrypted WAL+basebackup PITR live evidence including by-reference `.pgrc`
   archive-part support, 134/254 offline cases, and 18 negatives, still
-  small-scale experimental). However the scripts do not
+  small-scale experimental; W228 adds native PG18.7 TLS/SCRAM source
+  `verify-full` basebackup + encrypted WAL + full encrypted PITR cadence T1/T2
+  live evidence with wrong CA/password/`sslmode=disable` negatives and fixes
+  local restore/verify ignoring inherited libpq env, still single-container
+  loopback only). However the scripts do not
   upload to remote object storage, enforce cloud object-lock/WORM retention,
   implement an external KMS/HSM client or key policy, use AEAD, or
   encrypt/replicate cluster globals. Basebackup and WAL-archive encryption have

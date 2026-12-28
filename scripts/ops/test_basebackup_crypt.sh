@@ -385,6 +385,14 @@ case "$LAST_OUT" in
     *"Usage:"*"backup"*"restore"*"verify"*) ;;
     *) fail "help-content" "usage text missing subcommands" "$LAST_OUT" ;;
 esac
+case "$LAST_OUT" in
+    *"PGSSLMODE=verify-full"*"PGSSLROOTCERT"*"PGPASSFILE"*) ;;
+    *) fail "help-content" "help missing TLS/SCRAM libpq env note" "$LAST_OUT" ;;
+esac
+case "$LAST_OUT" in
+    *"restore/verify are local-only and ignore inherited"*) ;;
+    *) fail "help-content" "help missing restore/verify local-only env note" "$LAST_OUT" ;;
+esac
 pass "help-content"
 
 run_cmd bash "$BB"
@@ -616,6 +624,31 @@ expect_ok "verify-dry-run"
 
 # Read-only verify must not modify object/manifest.
 assert_eq "verify-readonly-object-sha" "$(sha256_of "$OBJ1")" "$(manifest_field "$MAN1" 7)"
+
+# Inherited libpq/TLS source env (PGHOST/PGPORT/PGUSER/PGPASSWORD/PGPASSFILE/
+# PGSSLMODE/PGSSLROOTCERT) must not break local verify/restore or leak into
+# argv; explicit CLI connection options are still rejected outside backup.
+run_cmd env PGHOST=localhost PGPORT=bad-port PGUSER=repl PGPASSWORD="$CONN_PASSWORD" \
+    PGPASSFILE="$PASSWORD_FILE" PGSSLMODE=verify-full PGSSLROOTCERT=/nonexistent/ca.crt \
+    bash "$BB" verify --backup-dir "$B1" --label "$LABEL1" --offsite-dir "$O1"
+expect_ok "verify-ignores-inherited-libpq-tls-env"
+assert_not_contains_file "verify-ignores-env-no-secret" "$LAST_OUT" "$CONN_PASSWORD"
+R_ENV="$TMPROOT/restored-libpq-env"
+run_cmd env PGHOST=localhost PGPORT=bad-port PGUSER=repl PGPASSWORD="$CONN_PASSWORD" \
+    PGPASSFILE="$PASSWORD_FILE" PGSSLMODE=verify-full PGSSLROOTCERT=/nonexistent/ca.crt \
+    bash "$BB" restore --backup-dir "$B1" --label "$LABEL1" --target "$R_ENV" --passphrase-file "$PASS_FILE"
+expect_ok "restore-ignores-inherited-libpq-tls-env"
+assert_file "restore-libpq-env-pg-version" "$R_ENV/PG_VERSION"
+assert_not_contains_file "restore-ignores-env-no-secret" "$LAST_OUT" "$CONN_PASSWORD"
+run_cmd env PGHOST=localhost PGPORT=5432 PGUSER=repl PGPASSFILE="$PASSWORD_FILE" \
+    PGSSLMODE=verify-full PGSSLROOTCERT=/nonexistent/ca.crt \
+    bash "$BB" restore --backup-dir "$B1" --label "$LABEL1" --target "$TMPROOT/restored-env-hostarg" \
+    --passphrase-file "$PASS_FILE" --host db
+expect_fail_rc_substr "restore-inherited-env-still-rejects-explicit-host" 2 "connection options"
+run_cmd env PGHOST=localhost PGPORT=0 PGUSER=repl \
+    bash "$BB" backup --backup-dir "$TMPROOT/backup-env-badport" --label badport \
+    --passphrase-file "$PASS_FILE" --dry-run
+expect_fail_rc_substr "backup-env-invalid-port-rejected" 2 "--port must be between 1 and 65535"
 
 # --- Backup failure cleanup -------------------------------------------------
 
@@ -1201,7 +1234,7 @@ assert_no_partials "final-no-partials-o1" "$O1/$LABEL1"
 assert_no_partials "final-no-partials-b2" "$B2/$LABEL2"
 assert_no_partials "final-no-partials-o2" "$O2/$LABEL2"
 assert_no_secret "secret-not-in-logs" "$ALL_LOG" "$FAKE_ARGV_LOG" "$FAKE_VERIFY_LOG"
-assert_no_secret "secret-not-in-artifacts" "$B1" "$O1" "$B2" "$O2" "$R1" "$R_EMPTY" "$R_OFF_FALLBACK" "$R_OFF_ONLY" "$R_IMM_FALLBACK"
+assert_no_secret "secret-not-in-artifacts" "$B1" "$O1" "$B2" "$O2" "$R1" "$R_EMPTY" "$R_ENV" "$R_OFF_FALLBACK" "$R_OFF_ONLY" "$R_IMM_FALLBACK"
 assert_not_contains_file "conn-password-not-in-argv-log" "$FAKE_ARGV_LOG" "$CONN_PASSWORD"
 assert_not_contains_file "passphrase-not-in-argv-log" "$FAKE_ARGV_LOG" "$SECRET"
 assert_not_contains_file "passphrase-not-in-verify-log" "$FAKE_VERIFY_LOG" "$SECRET"

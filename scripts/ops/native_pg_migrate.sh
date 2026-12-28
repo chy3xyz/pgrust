@@ -196,6 +196,16 @@ Source connection (libpq defaults apply when omitted):
                             PGPASSWORD for source child processes; never
                             printed. Target connections use trust auth on a
                             private socket and do not receive the password.
+  TLS/SCRAM source          Use libpq env (PGSSLMODE=verify-full,
+                            PGSSLROOTCERT=CA, PGPASSFILE mode 0600, PGUSER,
+                            PGHOST/PGPORT). Source psql/pg_dump/pg_dumpall
+                            inherit these; no sslmode downgrade and no
+                            credentials in argv/logs/dumps. Source connects
+                            over TCP TLS for a TCP --host; a Unix --host uses
+                            the local socket. The temporary target still uses
+                            temporary trust auth on a private 0700 Unix socket
+                            only (no target TLS); the target server process is
+                            started with PGPASSWORD/PGPASSFILE unset.
   --source-datadir DIR      Optional old/source data directory safety guard
                             (also checks PGDATA if set and the connected
                             source server's data_directory); refuses if
@@ -2463,7 +2473,7 @@ if ! "$INITDB_BIN" -n -D "$NEW_DATADIR_CANON" --no-locale --encoding=UTF8 -U "$S
 fi
 
 info "starting new native PostgreSQL 18 server on port $NEW_PORT (private Unix socket only)"
-"$POSTGRES_BIN" -D "$NEW_DATADIR_CANON" \
+env -u PGPASSWORD -u PGPASSFILE "$POSTGRES_BIN" -D "$NEW_DATADIR_CANON" \
     -k "$SOCKET_DIR" -p "$NEW_PORT" \
     -c listen_addresses= >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!

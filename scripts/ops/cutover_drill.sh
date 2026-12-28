@@ -146,6 +146,11 @@ Required:
 
 Source connection (libpq defaults when omitted):
   --host HOST --port PORT --user USER --source-datadir DIR
+  TLS/SCRAM: export standard libpq env (PGSSLMODE=verify-full,
+  PGSSLROOTCERT=CA, PGPASSFILE mode 0600, PGUSER, PGHOST/PGPORT); the drill,
+  its wrapped migration script, and its source snapshots inherit them. No
+  sslmode downgrade or credentials in argv/logs. The temporary verification
+  target still listens on a private 0700 Unix socket with trust auth only.
 
 Target/options:
   --target-share DIR          pgrust target share directory (default: beside
@@ -653,11 +658,11 @@ start_target_server() { # logfile
             ulimit -s 65520 || exit 1
             export RUST_MIN_STACK=33554432
             export PGRUST_PGSHAREDIR="$TARGET_SHARE"
-            exec "$TARGET_POSTGRES_BIN" -D "$NEW_DATADIR" -k "$TARGET_SOCK" -p "$NEW_PORT" \
+            exec env -u PGPASSWORD -u PGPASSFILE "$TARGET_POSTGRES_BIN" -D "$NEW_DATADIR" -k "$TARGET_SOCK" -p "$NEW_PORT" \
                 -c listen_addresses= -c io_method=sync -c max_stack_depth=60000
         ) >"$log" 2>&1 &
     else
-        "$TARGET_POSTGRES_BIN" -D "$NEW_DATADIR" -k "$TARGET_SOCK" -p "$NEW_PORT" \
+        env -u PGPASSWORD -u PGPASSFILE "$TARGET_POSTGRES_BIN" -D "$NEW_DATADIR" -k "$TARGET_SOCK" -p "$NEW_PORT" \
             -c listen_addresses= >"$log" 2>&1 &
     fi
     TARGET_PID=$!
