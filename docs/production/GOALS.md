@@ -3379,4 +3379,51 @@ TLS client options.
   already have `wal_level=logical`/roles/DBs/tables, apply does not wait for
   initial sync or worker health, native PG18.7 arm64 live only
   (pgrust-target live apply/x86_64/hosted CI open); not production cutover
+
+### Item 6 follow-up W205 (2026-12-28)
+
+- **W205 extension compatibility boundary + production cutover drill:**
+  `docs/production/extension-support-boundary.md` states the product boundary
+  (no native/C extension ABI or dlopen; bundled target
+  `share/extension/*.control` only; unsupported PostGIS/TimescaleDB/Citus/
+  pg_partman/PL/Python/etc.; no runtime `.so` promise). Both
+  `scripts/ops/logical_upgrade.sh` and `scripts/ops/native_pg_migrate.sh`
+  now run fail-closed `--extension-preflight` by default (explicit flag
+  accepted; source `pg_extension` vs target control files; missing
+  extension refused before dump/target including `--dry-run`; repeatable
+  explicit-unsafe `--allow-missing-extension NAME`; malformed metadata
+  refused; version/default mismatch warn + `--update-extensions`; counters
+  `extensions_preflight_ok/missing/allowed_missing` in dry-run/OK lines).
+  `scripts/ops/test_native_pg_migrate.sh` **97 passed** (was 86).
+- New experimental `scripts/ops/cutover_drill.sh` wraps the migration
+  scripts (no reimplementation): validates source/target flavors, runs
+  fail-closed preflight (`--extension-preflight --require-quiesced`),
+  verifies no active source writers, snapshots source/target tables row
+  counts + MD5 checksums + sequences + extensions, proves source unchanged
+  before/after, simulates application writes on target
+  (`--switch-sql`/`--rollback-probe-sql`), and writes JSON/Markdown evidence
+  with RTO/RPO/downtime (`production_supported=false`).
+  `--simulate-verification-failure` exercises fail-closed rollback;
+  `--dry-run` creates no target/work/evidence. New offline
+  `scripts/ops/test_cutover_drill.sh` **20 passed**.
+- Live in disposable `postgres:18 --network none` with W168/W199 pgrust
+  arm64 artifact (48 share controls): native PG18.7 -> pgrust 0.4 **clean
+  cutover PASS** (`LOGICAL_UPGRADE_OK`, preflight ok=3 missing=0, pgcrypto
+  1.3->1.4/hstore 1.4->1.8, 4 tables/checksums, 1 sequence, 3 extension
+  names; switch write visible on target, source unchanged and rollback
+  probe OK; RTO/downtime 5s, migration 4s, total 6s, RPO rows=0 frozen
+  drill); extension preflight supported both scripts PASS; synthetic
+  unsupported `postgis` control refused by both `logical_upgrade.sh`
+  (`extunsupported:postgis=3.4`, no target/dump) and `cutover_drill.sh
+  --dry-run`; active-writer open-transaction cutover negative exit 1 with
+  no target/dump; simulated verification-failure rollback exit 1 with
+  source byte-identical/serviceable and switch SQL not executed. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w205-cutover-extension/`.
+- Remaining: unsupported live extension is a synthetic SQL-only control
+  fixture (stock native PG18 46 controls are all bundled by the pgrust
+  artifact); small-scale single DB native->pgrust only (no live
+  pgrust->native cutover_drill run in W205); whole-second timings; RPO=0
+  only for frozen drill; check-time quiescence not fencing; no production
+  config/TLS/DNS/service switch/large-scale/x86_64/hosted CI; cutover drill
+  is procedural evidence (`production_supported=false`), not production
   certification.

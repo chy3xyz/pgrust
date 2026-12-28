@@ -3267,3 +3267,43 @@ ad-hoc non-superuser owner probe left the worker inactive while creation
 succeeded; grant privileges/verify `pg_stat_subscription`); live validation
 is native PG18.7 arm64 Docker small fixture only (no W168 pgrust-target live
 apply, x86_64/release/hosted CI), not production cutover/TLS certification.
+
+## W205 update (2026-12-28): extension boundary + cutover drill
+
+Product boundary documented in `docs/production/extension-support-boundary.md`
+(no C ABI/dlopen; bundled in-tree `share/extension/*.control` only;
+PostGIS/TimescaleDB/Citus/pg_partman/PL/Python/third-party `.so` unsupported;
+no runtime loading promise). `logical_upgrade.sh` and `native_pg_migrate.sh`
+now fail-closed on missing target extension controls by default and via
+`--extension-preflight` (source `pg_extension` vs target controls before
+dump/target incl. `--dry-run`; `--allow-missing-extension NAME` explicit
+unsafe override; malformed metadata refused; version mismatch warn +
+`--update-extensions`; `extensions_preflight_ok/missing` counters).
+`scripts/ops/test_native_pg_migrate.sh` **97 passed** (was 86).
+
+New experimental `scripts/ops/cutover_drill.sh` + offline
+`scripts/ops/test_cutover_drill.sh` (**20 passed**) orchestrate existing
+migration scripts for a small-scale cutover drill: preflight, no-active-
+writer verification, source snapshot (row counts/checksums/sequences/
+extensions), migration, independent target verification, source-unchanged
+proof, simulated switch writes on target, rollback probes, JSON/Markdown
+evidence with RTO/RPO/downtime (`production_supported=false`; dry-run creates
+nothing; `--simulate-verification-failure` exercises rollback). Live in
+disposable `postgres:18 --network none` with W168/W199 pgrust arm64 artifact
+(48 controls): native PG18.7 -> pgrust 0.4 clean cutover PASS (4
+tables/checksums, 1 sequence, 3 extensions, source unchanged, switch write
+visible on target, rollback probe OK; RTO/downtime 5s, migration 4s, total
+6s, RPO rows=0 frozen drill); extension preflight supported PASS both
+scripts; synthetic `postgis` control refused (`extunsupported:postgis=3.4`,
+no target/dump) by `logical_upgrade.sh` and `cutover_drill.sh --dry-run`;
+active-writer open-transaction negative exit 1 no target/dump; simulated
+verification-failure rollback exit 1 source byte-identical/serviceable,
+switch SQL not executed. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w205-cutover-extension/`.
+Remaining: synthetic (not real PostGIS/TimescaleDB/Citus) unsupported
+extension fixture; single DB native->pgrust only (no live
+pgrust->native cutover_drill run); whole-second timings; RPO=0 only for
+frozen drill; check-time quiescence not fencing; production
+config/TLS/DNS/service switch, large-scale/x86_64/hosted CI open;
+production_supported=false (small-scale procedural evidence, not production
+certification).

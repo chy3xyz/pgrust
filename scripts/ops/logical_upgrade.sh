@@ -65,6 +65,12 @@ ROLE_LOGINS_TESTED=0
 EXT_UPDATE_RAN=0
 EXT_DEFAULT_MISMATCH=""
 EXT_DEFAULT_MISMATCH_COUNT=0
+EXT_PREFLIGHT_OK=0
+EXT_PREFLIGHT_MISSING=0
+EXT_PREFLIGHT_ALLOWED_MISSING=0
+EXT_PREFLIGHT_MODE=1
+ALLOW_MISSING_EXT_NAMES=()
+ALLOW_MISSING_EXT_COUNT=0
 PRE_DUMP_SNAPSHOT_KEYS=""
 PRE_DUMP_WARN_MISMATCH=0
 QUIESCED_VIOLATIONS=""
@@ -238,6 +244,19 @@ Target cluster / output:
                             must be a readable regular file with a non-empty
                             first line. Duplicate users and the bootstrap
                             superuser are refused.
+  --extension-preflight     Explicitly enable target extension compatibility
+                            preflight (default: enabled; fails closed before
+                            any dump/target write when a source extension is
+                            not provided by the target share/extension or
+                            --extension-dir control files; --dry-run performs
+                            the same check).
+  --allow-missing-extension NAME
+                            Repeatable UNSAFE override for extension preflight:
+                            permit source extension NAME to be absent from the
+                            target, with a warning. Objects/functions from that
+                            extension will fail after restore; use only for a
+                            deliberate manual export/remediation. Never
+                            silences version/default_version mismatch checks.
   --update-extensions       After restore, for each restored extension whose
                             installed version differs from the target control
                             default_version, run ALTER EXTENSION <name> UPDATE
@@ -429,6 +448,43 @@ is_valid_table_name() {
 
 is_valid_db_name() {
     local re='^[A-Za-z_][A-Za-z0-9_]*$'
+    [[ "$1" =~ $re ]]
+}
+
+add_allow_missing_extension() {
+    local name=$1 i=0
+    local re='^[A-Za-z0-9_][A-Za-z0-9_-]*$'
+    if ! [[ "$name" =~ $re ]]; then
+        usage_error "invalid --allow-missing-extension name '$name' (expected extension identifier)"
+    fi
+    while [ "$i" -lt "$ALLOW_MISSING_EXT_COUNT" ]; do
+        if [ "${ALLOW_MISSING_EXT_NAMES[$i]}" = "$name" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    ALLOW_MISSING_EXT_NAMES[ALLOW_MISSING_EXT_COUNT]=$name
+    ALLOW_MISSING_EXT_COUNT=$((ALLOW_MISSING_EXT_COUNT + 1))
+}
+
+extension_missing_allowed() {
+    local name=$1 i=0
+    while [ "$i" -lt "$ALLOW_MISSING_EXT_COUNT" ]; do
+        if [ "${ALLOW_MISSING_EXT_NAMES[$i]}" = "$name" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+is_valid_ext_metadata_name() {
+    local re='^[A-Za-z0-9_][A-Za-z0-9_-]*$'
+    [[ "$1" =~ $re ]]
+}
+
+is_valid_ext_version() {
+    local re='^[A-Za-z0-9._+~-]+$'
     [[ "$1" =~ $re ]]
 }
 
@@ -851,6 +907,19 @@ while [ $# -gt 0 ]; do
             ;;
         --test-role-login=*)
             add_test_role_login "${1#*=}"
+            shift
+            ;;
+        --extension-preflight)
+            EXT_PREFLIGHT_MODE=1
+            shift
+            ;;
+        --allow-missing-extension)
+            need_value "$1" "$#"
+            add_allow_missing_extension "$2"
+            shift 2
+            ;;
+        --allow-missing-extension=*)
+            add_allow_missing_extension "${1#*=}"
             shift
             ;;
         --update-extensions)
@@ -1358,6 +1427,25 @@ EOF
     return 1
 }
 
+target_control_exists() {
+    local ext=$1 f base
+    if [ "$EXTENSION_DIR_EXPLICIT" -eq 1 ]; then
+        [ -n "$EXTENSION_DIR" ] && [ -f "${EXTENSION_DIR}/${ext}.control" ]
+        return $?
+    fi
+    [ -n "$CONTROL_FILES" ] || return 1
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base=$(basename "$f")
+        if [ "$base" = "$ext.control" ]; then
+            return 0
+        fi
+    done <<EOF
+$CONTROL_FILES
+EOF
+    return 1
+}
+
 target_control_default_version() {
     control_default_version "$1"
 }
@@ -1852,33 +1940,56 @@ EOF
     sub_idx=$((sub_idx + 1))
 done
 
-# Preflight extension inventory (report-only): record target-default mismatches.
+EXT_SQL="SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname"
+# Preflight extension compatibility: fail closed on source extensions the
+# target cannot provide (bundled in-tree controls only; no C ABI/dlopen).
+UNSUPPORTED_EXT_LIST=""
 ext_idx=0
 while [ "$ext_idx" -lt "$DB_COUNT" ]; do
     ext_db=${DBS[$ext_idx]}
-    if ! ext_out=$(source_psql "$ext_db" -c "SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname" 2>&1); then
+    if ! ext_out=$(source_psql "$ext_db" -c "$EXT_SQL" 2>&1); then
         die "failed to list source extensions in database '$ext_db': $(first_line "$ext_out")"
     fi
     while IFS= read -r extrow; do
         [ -n "$extrow" ] || continue
+        extrow=$(printf '%s' "$extrow" | tr -d '\r')
         extname=${extrow%%|*}
         extver=${extrow#*|}
         [ -n "$extname" ] || continue
+        if ! is_valid_ext_metadata_name "$extname" || ! is_valid_ext_version "$extver"; then
+            die "extension preflight: refusing unexpected source extension metadata in database '$ext_db' (expected name|version with safe characters)"
+        fi
         EXT_TOTAL=$((EXT_TOTAL + 1))
         if [ "$extname" = "plpgsql" ]; then
+            EXT_PREFLIGHT_OK=$((EXT_PREFLIGHT_OK + 1))
             continue
         fi
-        if defver=$(target_control_default_version "$extname"); then
+        if ! target_control_exists "$extname"; then
+            if extension_missing_allowed "$extname"; then
+                EXT_PREFLIGHT_ALLOWED_MISSING=$((EXT_PREFLIGHT_ALLOWED_MISSING + 1))
+                warn "extension preflight: source extension '$extname' in database '$ext_db' is missing on target but allowed by unsafe --allow-missing-extension; restore/application may fail"
+            else
+                EXT_PREFLIGHT_MISSING=$((EXT_PREFLIGHT_MISSING + 1))
+                UNSUPPORTED_EXT_LIST="$UNSUPPORTED_EXT_LIST $ext_db:$extname=$extver"
+            fi
+        elif defver=$(target_control_default_version "$extname"); then
+            EXT_PREFLIGHT_OK=$((EXT_PREFLIGHT_OK + 1))
             if [ "$defver" != "$extver" ]; then
                 EXT_DEFAULT_MISMATCH_COUNT=$((EXT_DEFAULT_MISMATCH_COUNT + 1))
                 EXT_DEFAULT_MISMATCH="$EXT_DEFAULT_MISMATCH $ext_db:$extname source=$extver target_default=$defver"
             fi
+        else
+            EXT_PREFLIGHT_MISSING=$((EXT_PREFLIGHT_MISSING + 1))
+            UNSUPPORTED_EXT_LIST="$UNSUPPORTED_EXT_LIST $ext_db:$extname=$extver(control-without-default_version)"
         fi
     done <<EOF
 $ext_out
 EOF
     ext_idx=$((ext_idx + 1))
 done
+if [ -n "$UNSUPPORTED_EXT_LIST" ]; then
+    die "refusing migration: source extension(s) are not available in the pgrust target (share/extension or --extension-dir: ${EXTENSION_DIR:-${FOUND_SHARE_DIR:-<not found>}}/extension):$UNSUPPORTED_EXT_LIST; extension preflight is fail-closed (no C ABI/dlopen; bundled in-tree controls only; see docs/production/extension-support-boundary.md); install/use a matched pgrust build or export those objects manually; no dump or target was created"
+fi
 if [ "$EXT_DEFAULT_MISMATCH_COUNT" -gt 0 ]; then
     warn "extension default_version mismatch (preflight):$EXT_DEFAULT_MISMATCH; restored extensions are created at the target default_version by pg_restore; pass --update-extensions to explicitly ALTER EXTENSION UPDATE any restored extension not at the target default (fail-closed)"
 fi
@@ -1951,6 +2062,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         info "dry-run: metadata=disabled (per-database owners/ACLs/comments/settings will NOT be migrated; pass --globals --metadata to include them)"
     fi
+    if [ -n "$CONTROL_FILES" ]; then
+        info "dry-run: extensions=verified available in ${EXTENSION_DIR:-$FOUND_SHARE_DIR/extension} ($EXT_TOTAL installed row(s) across $DB_COUNT database(s); preflight_ok=$EXT_PREFLIGHT_OK preflight_missing=$EXT_PREFLIGHT_MISSING preflight_allowed_missing=$EXT_PREFLIGHT_ALLOWED_MISSING)"
+    else
+        info "dry-run: extensions=no target extension control directory found; only plpgsql installed (preflight_ok=$EXT_PREFLIGHT_OK preflight_missing=$EXT_PREFLIGHT_MISSING preflight_allowed_missing=$EXT_PREFLIGHT_ALLOWED_MISSING)"
+    fi
+    info "dry-run: extension-preflight=enabled fail-closed=$EXT_PREFLIGHT_MODE allow_missing=$ALLOW_MISSING_EXT_COUNT preflight_ok=$EXT_PREFLIGHT_OK preflight_missing=$EXT_PREFLIGHT_MISSING preflight_allowed_missing=$EXT_PREFLIGHT_ALLOWED_MISSING"
     if [ "$UPDATE_EXTENSIONS" -eq 1 ]; then
         info "dry-run: update-extensions=enabled (ALTER EXTENSION UPDATE any restored extension not at target default; fail-closed; preflight mismatches=$EXT_DEFAULT_MISMATCH_COUNT)"
     else
@@ -2908,7 +3025,6 @@ done
 TABLES_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 ROLES_SQL="SELECT rolname || '|' || rolcanlogin::text || '|' || rolsuper::text || '|' || coalesce(array_to_string(rolconfig, ';'), '') FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY 1"
 COLUMNAR_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p') AND am.amname = 'pgrcolumnar' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
-EXT_SQL="SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname"
 PLACEMENTS_SQL="SELECT n.nspname || '.' || c.relname || '|' || c.relkind::text || '|' || CASE WHEN c.reltablespace = 0 THEN (SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = current_database()) ELSE (SELECT spcname FROM pg_tablespace WHERE oid = c.reltablespace) END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','S','f','i','I','c') ORDER BY 1"
 TARGET_TABLESPACES_SQL="SELECT spcname || '|' || pg_get_userbyid(spcowner) FROM pg_tablespace WHERE oid >= 16384 ORDER BY 1"
 
@@ -3231,7 +3347,7 @@ if [ "$GLOBALS_RESTORED" -eq 1 ]; then
     info "verified globals/roles: source and target role names/attributes/settings match"
 fi
 
-info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
+info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN extensions_preflight_ok=$EXT_PREFLIGHT_OK extensions_preflight_missing=$EXT_PREFLIGHT_MISSING extensions_preflight_allowed_missing=$EXT_PREFLIGHT_ALLOWED_MISSING role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
 
 expected_ts_list=""
 i=0
@@ -3329,7 +3445,7 @@ if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
 fi
 
 printf '\n'
-info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA tablespaces_mapped=$TABLESPACE_MAP_COUNT replication_plan=$plan_report replication_source_slots=$SLOTS_COUNT replication_source_subscriptions=$SUBS_COUNT"
+info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED extensions_updated=$EXT_UPDATE_RAN extensions_preflight_ok=$EXT_PREFLIGHT_OK extensions_preflight_missing=$EXT_PREFLIGHT_MISSING extensions_preflight_allowed_missing=$EXT_PREFLIGHT_ALLOWED_MISSING role_logins_tested=$ROLE_LOGINS_TESTED pre_dump_check=$PRE_DUMP_CHECK require_quiesced=$REQUIRE_QUIESCED pre_dump_snapshot_mismatch_warn=$PRE_DUMP_WARN_MISMATCH verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA tablespaces_mapped=$TABLESPACE_MAP_COUNT replication_plan=$plan_report replication_source_slots=$SLOTS_COUNT replication_source_subscriptions=$SUBS_COUNT"
 info "switchover was NOT performed; the source data directory and any old binaries were not modified."
 printf '%s: next manual steps (cutover):\n' "$SCRIPT_NAME"
 printf '  1. Freeze writes on the source and stop old clients/jobs; if writes occurred after the dump snapshot,\n'
