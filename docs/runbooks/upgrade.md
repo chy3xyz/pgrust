@@ -16,6 +16,9 @@ Related documents:
 
 - `docs/architecture/format-and-upgrade-policy.md` — format versions, upgrade
   path matrix, downgrade stance, open questions.
+- `docs/production/extension-support-boundary.md` — extension support
+  boundary: no C extension ABI/dlopen, bundled target `share/extension`
+  controls only, fail-closed migration preflight.
 - `docs/production/upgrade-live-results.md` — live validation of
   `preflight_upgrade.sh` and `logical_upgrade.sh`: W26 same-release pgrust 0.4
   round-trip, W101 marker refusal, W173 real v0.3.1 → v0.4 cross-version
@@ -109,8 +112,9 @@ Related documents:
 | `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
 | `pg_checksums` (`bin/pg_checksums` in release tarballs; workspace package `pg_checksums_cli`) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, validates pgrcolumnar per-table directories (`pgrc_*`) read-only through the columnar format's own CRCs/structure (CURRENT/manifest/parts/sections/sidecars/bankstats/stats runs/runrev/rowid/segext), counts/skips recognized staging or unrecognized auxiliary files without completed CRCs, explicitly refuses v0.3 `V1_MAGIC` segment main-fork files (dump/restore required), and exits nonzero on corrupt or mis-sized heap/index blocks or any bad columnar file; W144 adds read-only `--pgrc-archive=DIR` (repeatable; archived `<segment>.<off>.pgrc` parts, ignoring non-columnar archive files) and `--pgrc-spool=DIR` (repeatable; final/pending spool entries, skipping `.recv`/aux) plus automatic `PGDATA/pg_pgrc_spool` scan in `--check`, with `Columnar archive files scanned/skipped` and `Bad columnar archive files`; W147 adds read-only WAL-assisted binding via repeatable `--wal-dir=DIR` (`--check` only): scans exact `<24-hex>` WAL segments (all timelines, contiguous segment runs, clean zeroed tails; `.partial`/`.history`/`.backup` ignored) through `xlogreader`, decodes only `pgrc` `FILE_REF` records, requires/verifies matching archive parts (when `--pgrc-archive` is given) or final/pending spool entries (otherwise) by expected name, length, and masked CRC, reports missing/mismatched references and exits 1, and adds `Columnar WAL references`/`bound`/`missing` + `Bad columnar WAL references` summary lines; `--enable`/`--disable` reject archive/spool/WAL options and never mutate columnar, archived, or spooled files; W151 adds live manifest/generation binding when PGDATA pgrcolumnar table dirs are scanned with `--pgrc-archive`/`--wal-dir` (validates CURRENT commit pointer/newest manifest/part lengths+geometry+locator+DV triples and binds archived/spooled files/WAL `FILE_REF`s to live table files and the CURRENT/held manifest chain, with missing/stale/corrupt pointer and unreferenced-extra-archive errors, adding `Columnar table manifest bindings`/`Columnar archive manifest bindings`/`Bad columnar manifest bindings`; standalone behavior without PGDATA columnar dirs or without archive/WAL options unchanged; W154 adds WAL-scanned `RM_SMGR` `XLOG_SMGR_TABLE_DIR_GEN` (0x80, 12-byte locator + 32-byte `WalGen`) binding to live `dir/WALGEN` stamps and CURRENT/manifest generation chains (missing/stale/tampered/corrupt `WALGEN`, `MANIFEST_RESERVED_WALGEN`/stamped-generation checks, WAL generation ahead/behind/base/publisher/chain mismatch and missing intermediate generation errors, legacy unstamped with no stamp/records allowed, other resource managers/info skipped, malformed record errors, summary `Columnar WAL generation records`/`Columnar WAL generations bound`/`Columnar WAL generations missing`/`Bad columnar WAL generations`; scanner also handles recycled stale tail pages and resumes later initialized contiguous segments after a zero tail). Does not repair corruption, decode full column data, stream files, replay WAL, scan `.partial` segments, or infer references from WAL segments not provided. |
 | `pg_waldump` (`bin/pg_waldump` in release tarballs; workspace package `pg_waldump_cli`) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions and stops cleanly at an all-zero WAL tail (exit 0) while still erroring on nonzero/corrupt tail bytes. Does not verify WAL consistency or replay. |
-| `scripts/ops/logical_upgrade.sh` (W174/W177/W191) | Logical upgrade/migration into a new pgrust data dir from pgrust 0.4 or native PG18 UTF8 source: dump source databases with official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, refuse non-UTF8 source databases, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped, mode 0600 secret, bootstrap superuser `CREATE/ALTER ... WITH` skipped) and `--metadata` (requires `--globals`; restores/verifies database owner/ACL/comment/settings plus schema/table/view/sequence/function owners/privileges/comments and publications). W191: repeatable `--tablespace-map OLD=NEW` + `--tablespace-dir NEW=ABS_DIR` explicitly migrates non-default source tablespaces (target tablespaces created on the fresh target, source DDL rewritten, placement/owners verified); `--slot-mode/--subscription-mode refuse|manifest` + `--replication-plan FILE` (0600, conninfo redacted, never auto-copied) records slots/subscriptions for manual recreate. Defaults remain fail-closed before dump/target writes. Without flags restore keeps `--no-owner --no-privileges --no-tablespaces` and warns what was not migrated. Never performs switchover or deletes old/new data dirs. Live-validated native PG18.7 -> pgrust 0.4 in W174/W177/W191. |
-| `scripts/ops/native_pg_migrate.sh` (W174/W177/W191) | Logical migration from pgrust 0.4 (or PostgreSQL 18 compatible source) to a brand-new official native PostgreSQL 18 target: official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped), optional `--metadata` (requires `--globals`; database owners/ACLs/comments/settings plus object owners/privileges/comments/publications), native `initdb`/`postgres` on private socket/new port, `pg_restore` (or converted heap/mapped plain SQL), verify tables/row counts/MD5 checksums/views/sequences/indexes/constraints/extensions/LOs/roles/metadata/tablespace placement, stop target. Fails closed before dump/target writes on `pgrcolumnar` tables by default (lists them and remediation), unsupported target extensions, non-UTF8/non-PG18 source, non-empty/symlink/overlapping target dirs, unmapped non-default source tablespaces, and slots/subscriptions in default `refuse` mode. W191 `--tablespace-map`/`--tablespace-dir` and slot/subscription `manifest` modes behave as for `logical_upgrade.sh`. Never switches over or deletes old/new data dirs. Offline tests: `scripts/ops/test_native_pg_migrate.sh` (68 cases incl. metadata/globals/tablespace-map/slot/subscription-manifest guards; wired into `verify-all.sh --lane script-dry-runs`). |
+| `scripts/ops/logical_upgrade.sh` (W174/W177/W191/W205) | Logical upgrade/migration into a new pgrust data dir from pgrust 0.4 or native PG18 UTF8 source: dump source databases with official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, refuse non-UTF8 source databases, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped, mode 0600 secret, bootstrap superuser `CREATE/ALTER ... WITH` skipped) and `--metadata` (requires `--globals`; restores/verifies database owner/ACL/comment/settings plus schema/table/view/sequence/function owners/privileges/comments and publications). W191: repeatable `--tablespace-map OLD=NEW` + `--tablespace-dir NEW=ABS_DIR` explicitly migrates non-default source tablespaces (target tablespaces created on the fresh target, source DDL rewritten, placement/owners verified); `--slot-mode/--subscription-mode refuse|manifest` + `--replication-plan FILE` (0600, conninfo redacted, never auto-copied) records slots/subscriptions for manual recreate. Defaults remain fail-closed before dump/target writes. Without flags restore keeps `--no-owner --no-privileges --no-tablespaces` and warns what was not migrated. Never performs switchover or deletes old/new data dirs. Live-validated native PG18.7 -> pgrust 0.4 in W174/W177/W191. W205: fail-closed `--extension-preflight` (default; source `pg_extension` vs target `share/extension/*.control` or `--extension-dir`; missing extension refused before dump/target even in `--dry-run`, `--allow-missing-extension NAME` explicit unsafe override, `extensions_preflight_ok/missing` counters). |
+| `scripts/ops/native_pg_migrate.sh` (W174/W177/W191/W205) | Logical migration from pgrust 0.4 (or PostgreSQL 18 compatible source) to a brand-new official native PostgreSQL 18 target: official PG18 `pg_dump -Fc --no-subscriptions` + SHA-256, optional `--globals` (`pg_dumpall --globals-only`, or `--roles-only` when tablespaces are mapped), optional `--metadata` (requires `--globals`; database owners/ACLs/comments/settings plus object owners/privileges/comments/publications), native `initdb`/`postgres` on private socket/new port, `pg_restore` (or converted heap/mapped plain SQL), verify tables/row counts/MD5 checksums/views/sequences/indexes/constraints/extensions/LOs/roles/metadata/tablespace placement, stop target. Fails closed before dump/target writes on `pgrcolumnar` tables by default (lists them and remediation), unsupported target extensions, non-UTF8/non-PG18 source, non-empty/symlink/overlapping target dirs, unmapped non-default source tablespaces, and slots/subscriptions in default `refuse` mode. W191 `--tablespace-map`/`--tablespace-dir` and slot/subscription `manifest` modes behave as for `logical_upgrade.sh`. Never switches over or deletes old/new data dirs. W205: fail-closed `--extension-preflight` default (source extensions vs native target extension dir controls; `--allow-missing-extension NAME` unsafe override; counters in dry-run/OK lines). Offline tests: `scripts/ops/test_native_pg_migrate.sh` (97 cases incl. metadata/globals/tablespace-map/slot/subscription-manifest and W205 extension preflight guards; wired into `verify-all.sh --lane script-dry-runs`). |
+| `scripts/ops/cutover_drill.sh` (W205) | Experimental small-scale cutover drill orchestrating `logical_upgrade.sh`/`native_pg_migrate.sh` (never reimplements dump/restore): validates source/target flavors, runs migration `--dry-run --extension-preflight --require-quiesced`, verifies no active source writers, snapshots source tables/checksums/sequences/extensions, migrates, independently verifies target, proves source unchanged/serviceable, simulates app writes on target (`--switch-sql`/`--rollback-probe-sql`), writes JSON/Markdown evidence with RTO/RPO/downtime (`production_supported=false`). `--simulate-verification-failure` exercises fail-closed rollback; `--dry-run` creates no target/work/evidence. Offline `scripts/ops/test_cutover_drill.sh` 20 cases. Live W205: native PG18.7 -> pgrust 0.4 clean cutover PASS (rto 5s, 4 tables/checksums, 1 sequence, 3 extensions, switch write visible on target, source unchanged, rollback_ready=1) plus unsupported-extension/active-writer/rollback negatives. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
 | `scripts/ops/pitr_drill.sh` (W3) | Native PG18 PITR drill; pgrust source path is gated/experimental and not production evidence. |
@@ -774,6 +778,57 @@ perform the Section 8 cutover manually. Rollback before cutover: keep serving
 from the old pgrust server/data dir; after cutover: stop the native server,
 point config back to the old pgrust data dir/binary, verify, and redirect
 clients (or restore the pre-upgrade backup).
+
+### 7.6 Extension compatibility preflight and cutover drill (W205)
+
+The product boundary is in `docs/production/extension-support-boundary.md`:
+pgrust has **no C extension ABI or dlopen path**; only in-tree bundled
+extensions whose `*.control` files are staged in the target share
+(`share/extension/*.control`). `logical_upgrade.sh` and
+`native_pg_migrate.sh` always run fail-closed extension preflight before any
+dump/target write (including `--dry-run`): source `pg_extension` entries must
+be provided by a target control file (`plpgsql` is always present). Missing
+extensions fail with the `db:ext=version` list and no target created;
+`--allow-missing-extension NAME` is an explicit unsafe override for manual
+remediation and never hides version mismatches. Version/default_version
+mismatches stay warnings and are handled by `--update-extensions` +
+post-restore verification.
+
+`scripts/ops/cutover_drill.sh` is an experimental **small-scale** drill
+orchestrator over those migration scripts (not production certification,
+`production_supported=false`). It wraps the migration preflight
+(`--extension-preflight --require-quiesced`), verifies no active source
+writers, snapshots source row counts/checksums/sequences/extensions, migrates
+into a new data dir, independently verifies target data, proves source
+unchanged/serviceable, simulates application writes on the target
+(`--switch-sql`) and rollback probes on the source (`--rollback-probe-sql`),
+and records JSON/Markdown evidence including RTO/RPO/downtime fields. Example
+rehearsal (writes must already be frozen/revoked; default `--globals
+--metadata --update-extensions` are passed through):
+
+```bash
+scripts/ops/cutover_drill.sh \
+  --source-mode native --target-mode pgrust \
+  --source-bin /usr/lib/postgresql/18/bin \
+  --target-bin /opt/pgrust/bin --pg-bin /usr/lib/postgresql/18/bin \
+  --target-share /opt/pgrust/share \
+  --host /run/postgresql --port 5432 --user postgres --db appdb \
+  --source-datadir /var/lib/postgresql/18/main \
+  --new-datadir /var/lib/pgrust/drill-new \
+  --dump-dir /var/backups/pgrust/drill-dumps \
+  --work-dir /var/tmp/w205-cutover-work \
+  --evidence-dir /var/backups/pgrust/cutover-evidence \
+  --new-port 55435 \
+  --switch-sql "INSERT INTO cutover_probe VALUES (100, 'switched')" \
+  --rollback-probe-sql "SELECT count(*) FROM accounts"
+```
+
+If cutover verification fails or is interrupted, keep serving from the
+untouched source; the migration writes only to the new data dir/dump dir and
+the drill reports `rollback` state (`source_retained`, `source_unchanged`,
+`source_serviceable`, `ready`). Use `--dry-run` to exercise the preflight
+without creating target/work/evidence paths; `--simulate-verification-failure`
+is a test/demo hook proving the fail-closed rollback path.
 
 ## 8. Cutover (explicit manual step)
 

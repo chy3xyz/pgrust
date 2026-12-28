@@ -518,6 +518,7 @@ chmod +x "$LG_PGRUST/postgres" "$LG_PGRUST/initdb"
 printf 'kspell\n' > "$LG_PGRUST/share/postgres.bki"
 printf 'default_version = '\''1.0'\''\n' > "$LG_PGRUST/share/extension/plpgsql.control"
 printf 'default_version = '\''1.4'\''\n' > "$LG_PGRUST/share/extension/pgcrypto.control"
+printf 'default_version = '\''1.8'\''\n' > "$LG_PGRUST/share/extension/hstore.control"
 
 new_case "logical-nonutf8"
 run_expect "logical-non-utf8-refused" 1 "refusing non-UTF8 source database(s): latin1db=LATIN1" -- \
@@ -974,5 +975,113 @@ out=$(bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "
 case "$out" in *"pre-dump-check: database 'appdb' current_xid=12345"*"require-quiesced=1"*) ;; *) fail "pre-dump-check-dry-run-logical" "missing logical pre-dump report: $out" ;; esac
 pass "pre-dump-check-dry-run-logical"
 assert_no_path "pre-dump-check-dry-run-logical" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: W205 extension compatibility preflight ---------------------------
+
+out=$(bash "$MIGRATE" --help)
+case "$out" in
+    *"--extension-preflight"*"--allow-missing-extension"*) ;;
+    *) fail "help-w205-native" "missing W205 extension preflight options in native help" ;;
+esac
+out=$(bash "$LOGICAL" --help)
+case "$out" in
+    *"--extension-preflight"*"--allow-missing-extension"*) ;;
+    *) fail "help-w205-logical" "missing W205 extension preflight options in logical help" ;;
+esac
+pass "w205-help-options"
+
+new_case "w205-ext-native-supported"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+printf 'default_version = '\''1.8'\''\n' > "$EXTDIR/hstore.control"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\nhstore|1.8')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --extension-preflight --dry-run 2>&1) || \
+    fail "w205-native-supported-dry-run" "expected exit 0"
+case "$out" in *"preflight_ok=3 preflight_missing=0 preflight_allowed_missing=0"*) ;; *) fail "w205-native-supported-dry-run" "missing ok counters: $out" ;; esac
+case "$out" in *"dry-run: extension-preflight=enabled"*) ;; *) fail "w205-native-supported-dry-run" "missing extension-preflight line: $out" ;; esac
+pass "w205-native-supported-dry-run"
+assert_no_path "w205-native-supported-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-native-missing"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\npostgis|3.4\nplpython3u|1.0')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --extension-preflight --dry-run 2>&1 || true)
+case "$out" in *"refusing migration: source extension(s) are not available"*) ;; *) fail "w205-native-missing-ext" "missing fail-closed message: $out" ;; esac
+case "$out" in *"appdb:postgis=3.4"*"appdb:plpython3u=1.0"*) ;; *) fail "w205-native-missing-ext" "missing unsupported names: $out" ;; esac
+case "$out" in *"no C ABI/dlopen"*) ;; *) fail "w205-native-missing-ext" "missing boundary wording: $out" ;; esac
+pass "w205-native-missing-ext"
+assert_no_path "w205-native-missing-ext" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-native-allow-missing"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\npostgis|3.4')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --extension-preflight --allow-missing-extension postgis --dry-run 2>&1) || \
+    fail "w205-native-allow-missing" "expected exit 0 with explicit override"
+case "$out" in *"preflight_ok=2 preflight_missing=0 preflight_allowed_missing=1"*) ;; *) fail "w205-native-allow-missing" "missing allowed counter: $out" ;; esac
+case "$out" in *"allowed by unsafe --allow-missing-extension"*) ;; *) fail "w205-native-allow-missing" "missing unsafe warning: $out" ;; esac
+pass "w205-native-allow-missing"
+assert_no_path "w205-native-allow-missing" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-native-malformed"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+run_expect "w205-native-malformed-metadata-refused" 1 "unexpected source extension metadata" -- \
+    env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\nbad name|1.0')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --dry-run
+run_expect "w205-native-bad-allow-name-refused" 2 "invalid --allow-missing-extension name" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --allow-missing-extension "bad name" --dry-run
+assert_no_path "w205-ext-native-malformed" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-logical-supported"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\nhstore|1.8')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --extension-preflight --dry-run 2>&1) || \
+    fail "w205-logical-supported-dry-run" "expected exit 0"
+case "$out" in *"preflight_ok=3 preflight_missing=0 preflight_allowed_missing=0"*) ;; *) fail "w205-logical-supported-dry-run" "missing ok counters: $out" ;; esac
+case "$out" in *"dry-run: extensions=verified available in"*) ;; *) fail "w205-logical-supported-dry-run" "missing extensions verified line: $out" ;; esac
+pass "w205-logical-supported-dry-run"
+assert_no_path "w205-logical-supported-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-logical-missing"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npostgis|3.4\nplpython3u|1.0')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --extension-preflight --dry-run 2>&1 || true)
+case "$out" in *"refusing migration: source extension(s) are not available in the pgrust target"*) ;; *) fail "w205-logical-missing-ext" "missing fail-closed message: $out" ;; esac
+case "$out" in *"appdb:postgis=3.4"*"appdb:plpython3u=1.0"*) ;; *) fail "w205-logical-missing-ext" "missing unsupported names: $out" ;; esac
+case "$out" in *"no C ABI/dlopen"*) ;; *) fail "w205-logical-missing-ext" "missing boundary wording: $out" ;; esac
+pass "w205-logical-missing-ext"
+assert_no_path "w205-logical-missing-ext" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-logical-allow-missing"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4\npostgis|3.4')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --extension-preflight \
+    --allow-missing-extension postgis --dry-run 2>&1) || \
+    fail "w205-logical-allow-missing" "expected exit 0 with explicit override"
+case "$out" in *"preflight_ok=2 preflight_missing=0 preflight_allowed_missing=1"*) ;; *) fail "w205-logical-allow-missing" "missing allowed counter: $out" ;; esac
+case "$out" in *"allowed by unsafe --allow-missing-extension"*) ;; *) fail "w205-logical-allow-missing" "missing unsafe warning: $out" ;; esac
+pass "w205-logical-allow-missing"
+assert_no_path "w205-logical-allow-missing" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-logical-malformed"
+run_expect "w205-logical-malformed-metadata-refused" 1 "unexpected source extension metadata" -- \
+    env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\nbad|name|1.0')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "w205-ext-logical-malformed" "$NEWDATA" "$DUMPDIR"
+
+new_case "w205-ext-version-mismatch-with-preflight"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.3')" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --extension-preflight --update-extensions --dry-run 2>&1) || \
+    fail "w205-version-mismatch-preflight" "expected exit 0 (mismatch is warning; update flag updates)"
+case "$out" in *"appdb:pgcrypto source=1.3 target_default=1.4"*) ;; *) fail "w205-version-mismatch-preflight" "missing mismatch warning: $out" ;; esac
+case "$out" in *"preflight_ok=2 preflight_missing=0"*) ;; *) fail "w205-version-mismatch-preflight" "missing counters: $out" ;; esac
+pass "w205-version-mismatch-preflight"
+assert_no_path "w205-version-mismatch-preflight" "$NEWDATA" "$DUMPDIR"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

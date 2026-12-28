@@ -1615,3 +1615,92 @@ Evidence root:
   `pg_authid.rolpassword` (source superuser needed); slots/subscriptions,
   LSN reset, tablespace-dir preservation, production cutover/TLS,
   large-scale/x86_64/hosted CI remain as in W191.
+
+## W205 (2026-12-28): extension compatibility boundary + cutover drill
+
+Status: live evidence on disposable `postgres:18 --network none`
+(`postgres` uid, official PG18.7 tools) with the W168/W199 pgrust 0.4-beta
+arm64 artifact (`/work/pgrust`, 48 staged `share/extension/*.control` files;
+list saved in evidence `pgrust-extension-controls.txt`). Fixture: native
+PG18.7 `appdb` with `pgcrypto=1.3`, `hstore=1.4`, `accounts` (bytea digest),
+`attrs` (hstore), `orders` + `order_seq` (`setval=42`), `cutover_probe`
+(1 row), roles `app_owner`/`app_writer`; `app_writer` table write grants
+revoked before the drill (freeze step). Runner/evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w205-cutover-extension/`.
+
+**Extension preflight (fail-closed):**
+
+- Supported (`logical_upgrade.sh` and `native_pg_migrate.sh --dry-run
+  --extension-preflight --require-quiesced`): both exit 0 with
+  `preflight_ok=3 preflight_missing=0` (plpgsql+pgcrypto+hstore); logical log
+  includes `extension-preflight=enabled` and pgcrypto 1.3 vs target default
+  1.4 mismatch warning; no target/dump created.
+- Unsupported: source `extunsupported` database with a synthetic SQL-only
+  extension named `postgis` (fixture control/SQL mounted into the disposable
+  container; not real PostGIS - all 46 stock native PG18 controls are bundled
+  by this pgrust artifact, so a synthetic control is used to exercise a
+  missing target control). `logical_upgrade.sh --db extunsupported
+  --extension-preflight --dry-run` exited 1 with
+  `refusing migration: source extension(s) are not available in the pgrust
+  target` + `extunsupported:postgis=3.4` + `no C ABI/dlopen` boundary
+  wording and no target/dump. `cutover_drill.sh --dry-run --db
+  extunsupported` also exited 1 (`CUTOVER_DRILL_DRY_RUN_FAIL
+  status=failed_preflight`, no target/dump/work/evidence paths created).
+- `--allow-missing-extension` unsafe override and malformed extension
+  metadata refusal are covered by offline tests only (not run live).
+
+**Cutover drill (`scripts/ops/cutover_drill.sh`):**
+
+1. **Clean native PG18.7 -> pgrust 0.4** (`--switch-sql "INSERT INTO
+   cutover_probe VALUES (100,'switched')"` + read-only rollback probe):
+   **PASS rc=0**. Migration preflight `preflight_ok=3 missing=0`; migration
+   log `LOGICAL_UPGRADE_OK ... extensions_preflight_ok=3
+   extensions_preflight_missing=0` with pgcrypto 1.3->1.4 and hstore
+   1.4->1.8; independent target verification matched 4 tables/checksums,
+   1 sequence (`42|t`), 3 extension names; source snapshot byte-identical
+   before/after; simulated switch write visible on target
+   (`probe=2|1:initial,100:switched`) while source stayed `probe=1|1:initial`
+   and `accounts` md5 unchanged (`d7c8e4df81a58e0836e34ae2a85e32e9`);
+   rollback probe succeeded. Report (`clean-cutover/cutover-drill-report.json`):
+   `status=passed`, `production_supported=false`, `verification_ok=1`,
+   `source_unchanged=1`, `source_serviceable=1`, `rollback_ready=1`,
+   `switch_simulated=1`, `writes_visible_on_target=1`; timings_seconds
+   preflight=0 migration=4 verify=1 switch=0 rollback_check=0 downtime=5
+   rto=5 rto_achieved=1 rpo_rows=0 total=6; counters databases=1 tables=4
+   checksums=4 sequences=1 extensions=3 switch_statements=1
+   rollback_probes=1. Independent target inspection confirmed extensions
+   `hstore=1.8,pgcrypto=1.4,plpgsql=1.0`, roles
+   `app_owner,app_writer`, sequence `42|t`.
+2. **Active writer / `--require-quiesced` negative:** `pg_sleep(120)` open
+   transaction on `appdb`; cutover exited 1 with `require-quiesced found
+   open/active client transaction(s)`, `failed_preflight` report
+   (`production_supported=false`), no target/dump created; after killing the
+   sleeper open transactions returned to 0.
+3. **Rollback/no-change-on-failure:** `--simulate-verification-failure`
+   after a real migration (migration completed in ~4-5s) exited 1 with
+   `status=failed_verification_rollback_source_retained`; source snapshot
+   before/after identical (`source_unchanged=1`, `source_serviceable=1`,
+   `rollback_ready=1`), `switch_simulated=0`,
+   `writes_visible_on_target=0`, `rto_achieved=0`; separate inspection of
+   the migrated-but-unswitched target data dir showed `probe=1|1:initial`
+   and `forbidden_rows=0` (switch SQL `id=200` not executed). Source db
+   remained serviceable with original extensions/sequence and no writes.
+4. Fixture cleanup: container `--rm`, source server stopped, no passwords or
+   secrets in evidence; evidence directory contains only logs/reports.
+
+**Offline/docs:** `scripts/ops/test_native_pg_migrate.sh` **97 passed**
+(was 86; W205 extension preflight supported/missing/override/malformed/
+counters for both scripts), new `scripts/ops/test_cutover_drill.sh` **20
+passed** (help/args/flavor guards, dry-run supported/unsupported/active
+writer/malformed for both directions, local workdir/symlink guards, static
+markers). Docs: `docs/production/extension-support-boundary.md`,
+`docs/runbooks/upgrade.md` §7.6, `docs/production/GOALS.md`,
+`docs/production/verification-gaps.md`, `README.md`.
+
+Limits: synthetic `postgis` control fixture (not a live PostGIS/TimescaleDB/
+Citus install); small-scale single DB native->pgrust only (pgrust->native
+cutover drill not run live in W205; W197/W174 cover the underlying
+direction); cutover script times are whole seconds; RPO rows=0 only for the
+frozen drill; quiescence is check-time (not write fencing); no production
+config/TLS/DNS/service switch; **production_supported=false** procedural
+evidence only; large-scale/x86_64/hosted CI remain open.

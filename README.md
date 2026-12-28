@@ -268,10 +268,14 @@ reliability.
 If you need production ready Postgres today, use Postgres.
 
 PostgreSQL extensions don't work out of the box: there is no stable
-extension ABI in pgrust yet. But pgrust ships a large number of them,
-including pgvector, pg_cron, pg_stat_statements, pg_trgm, hstore, pgcrypto,
-postgres_fdw and most of contrib. PL/Python, PL/Perl and PL/Tcl are not
-supported yet.
+extension ABI in pgrust yet (no C extension ABI / dlopen path). But pgrust
+ships a large number of bundled in-tree extensions, including pgvector,
+pg_cron, pg_stat_statements, pg_trgm, hstore, pgcrypto, postgres_fdw and most
+of contrib. PL/Python, PL/Perl, PL/Tcl, PostGIS, TimescaleDB, Citus,
+pg_partman and third-party `.so` extensions are not supported; see
+`docs/production/extension-support-boundary.md` for the boundary and the
+fail-closed extension preflight in `scripts/ops/logical_upgrade.sh` /
+`scripts/ops/native_pg_migrate.sh`.
 
 ## Production readiness
 
@@ -344,6 +348,11 @@ for the full-feature Linux SQL/isolation lane; hosted Actions remain disabled
   [upgrade](docs/runbooks/upgrade.md),
   [observability](docs/runbooks/observability.md), and
   [replication/failover](docs/runbooks/replication-failover.md).
+- Extension boundary and cutover drill (W205):
+  [extension support boundary](docs/production/extension-support-boundary.md),
+  `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
+  `production_supported=false`), and live results in
+  [upgrade-live-results](docs/production/upgrade-live-results.md).
 - Security: [SECURITY.md](SECURITY.md),
   [threat model](docs/security/threat-model.md), and
   [hardening guide](docs/security/hardening.md).
