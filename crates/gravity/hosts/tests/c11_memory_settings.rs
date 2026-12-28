@@ -196,6 +196,28 @@ fn pool_accounting_rows_cover_allocator_pool_warm_in_use_and_idle_tail() {
         ("idle_tail", "stops"),
         ("idle_tail", "ns"),
         ("idle_tail", "max_ns"),
+        ("stack", "regions"),
+        ("stack", "mapped_bytes"),
+        ("stack", "resident_bytes"),
+        ("stack", "main_mapped_bytes"),
+        ("stack", "main_resident_bytes"),
+        ("stack", "largest_mapped_bytes"),
+        ("stack", "largest_resident_bytes"),
+        ("stack", "locked_bytes"),
+        ("retained", "allocator"),
+        ("retained", "allocator_resident"),
+        ("retained", "mimalloc_resident"),
+        ("retained", "pool_present"),
+        ("retained", "pool_present_free"),
+        ("retained", "resident_source"),
+        ("retained", "allocator_live"),
+        ("retained", "live"),
+        ("retained", "live_source"),
+        ("retained", "accounts_heap"),
+        ("retained", "not_resident_heap"),
+        ("retained", "given_back"),
+        ("retained", "retained"),
+        ("retained", "method"),
     ] {
         assert!(get(kind, name).is_some(), "missing {kind}.{name}");
     }
@@ -226,6 +248,34 @@ fn pool_accounting_rows_cover_allocator_pool_warm_in_use_and_idle_tail() {
     );
     let pool_on = get("pool", "on").and_then(num);
     assert!(matches!(pool_on, Some(0 | 1)), "pool on is 0/1");
+    // W237: stack and retained rows are honest: NULL values when unavailable, never fabricated.
+    assert!(
+        matches!(
+            get("retained", "live_source").and_then(|r| r.value),
+            Some(PoolVal::S("allocator_count" | "accounts_door1"))
+        ),
+        "live source named"
+    );
+    assert_eq!(
+        get("retained", "method").and_then(|r| r.value),
+        Some(PoolVal::S("resident_minus_live_plus_not_resident"))
+    );
+    let stack_regions = get("stack", "regions").and_then(|r| r.value);
+    let stack_resident = get("stack", "resident_bytes");
+    match stack_regions {
+        Some(PoolVal::N(n)) => {
+            assert!(n >= 1, "at least the main stack is measured");
+            assert!(matches!(
+                stack_resident.and_then(|r| r.value),
+                Some(PoolVal::N(_))
+            ));
+        }
+        None => assert!(
+            stack_resident.is_some_and(|r| r.source == "unavailable" && r.value.is_none()),
+            "unavailable stack rows carry NULL values and source unavailable"
+        ),
+        other => panic!("unexpected stack regions value: {other:?}"),
+    }
     if pool_on == Some(0) {
         for name in ["claimed", "warm_free", "lazy_committed", "in_use_total"] {
             assert_eq!(

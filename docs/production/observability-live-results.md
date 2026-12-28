@@ -1036,3 +1036,99 @@ not a per-connection memory reduction or production certification.
   gaps remain; exporter default `wal` collector permission denial and
   promtool style lints on W229 gauge names remain open (unrelated/pre-existing
   style, no functional SQL error).
+
+## W237 update (2026-12-28): stack / thread-stack / allocator-retained accounting live results
+
+- **Closed (code + live small-container evidence):** W223/W231's remaining
+  code-completable accounting gaps are closed: `memctx` stack census fixed
+  (typed mincore tag vector `Vec<u8>` — a pre-existing `i32` inference bug
+  grouped four pages per iteration — plus excluding an isolated
+  `pagegive::pin_thread_stack` low page from `high_water_kb`, reporting
+  `pin_excluded_kb`), process-wide `thread_stacks` measured via
+  `pagegive::thread_stacks()` over Linux `/proc/self/smaps` (main `[stack]` +
+  pthread stacks, mapped/resident/main/largest/locked), and
+  `allocator_retained` defined with explicit source (`allocator_count` with
+  `PGRUST_ALLOC_COUNT=1`, else `accounts_door1`), measured Hearth
+  `pool_present_free` lower bound, and a mimalloc fallback over
+  `allocarena` committed 64 KiB slices when kernel VMA naming is unavailable.
+  `pgrust_memory_pool` now returns 72 rows/8 kinds (was 50/6) by adding
+  `stack` (8) and `retained` (14) rows; `pgrust_memory_reconcile` now measures
+  `thread_stacks` and adds allocator-resident/pool-present/thread-stack info
+  rows; `pgrust: memctx` preserves existing lines and adds the `stacks` and
+  `allocator_retained` lines. Performance behavior/memory target unchanged.
+- **Fresh artifact:** built from branch `swarm/w237-memory-accounting-gaps`
+  (base `6a6000b8a9`) in `w168-arm64-builder:rust1.96` with isolated
+  APFS-cloned `CARGO_HOME`/`CARGO_TARGET_DIR` caches and `cargo build --locked
+  --offline --profile fast-profile --target aarch64-unknown-linux-gnu
+  -p main_main -p initdb -p psql` (`logs/linux-build.log`); final `postgres`
+  SHA-256 `a7010bd71b6d112012520bb46296de87376225ec0756ce1b4da047ccff4d388d`,
+  `initdb` `1cbe01cb...`, `psql` `900390fe...`. Version `pgrust 0.4-beta
+  (PostgreSQL 18.6 compatible) on aarch64-unknown-linux-gnu`; binary includes
+  the new memctx/pool accounting strings (`logs/artifact-check.log`).
+- **Live legs (all PASS, 723 assertions):** disposable `postgres:18`
+  (`sha256:5bf055c7...`, `--network none`, `--user postgres`), fresh
+  initdb/Unix socket, superuser applied `scripts/memory-broker-views.sql`:
+  default Hearth, `PGRUST_ALLOCATOR=mimalloc`, and `PGRUST_ALLOC_COUNT=1`
+  (three independent server instances). Each leg validated:
+  - **`pgrust: memctx`:** existing lines preserved; stack line now
+    `region_kb=368188 depth_now_kb=148 resident_kb=192 dirty_kb=192
+    high_water_kb=192 pin_excluded_kb=4` (all three legs; was misleading
+    `high_water_kb=368188` before W237); new `stacks` line (47–49 regions,
+    ~14.5–16.0 GB mapped virtual, ~8.3–8.8 MB resident Rss, main 132 KiB
+    mapped/~72–76 KiB resident, largest mapped 368 MiB/largest resident
+    ~200 KiB, ~184–192 KiB locked, source `proc_smaps`); new
+    `allocator_retained` line with all inputs/source/method and exact
+    `retained = max(0, resident - live + not_resident_heap)` (default before:
+    hearth, resident 137,641,984, mimalloc_resident 0, pool_present
+    137,641,984, pool_present_free 15,466,496,
+    resident_source=hearth_pool_present, live 41,191,197 accounts_door1,
+    not_resident_heap 12,582,912, retained 109,033,699; after workload
+    retained 120,959,545; mimalloc before/after: resident 160,878,592 →
+    192,344,064, retained 131,940,693 → 124,466,123,
+    resident_source=allocarena_committed_slices; alloc-count leg:
+    allocator_live 48,826,992 → 121,115,240, live_source=allocator_count,
+    retained 103,511,440 → 117,460,376). Pool lines remained coherent;
+    non-superuser rejected (`requires superuser`).
+  - **Views/functions:** `pgrust_memory_pool` 72 distinct rows/8 kinds
+    (`allocator` 5, `pool` 8, `warm` 8, `resident` 2, `in_use` 16,
+    `idle_tail` 11, `stack` 8, `retained` 14); stack rows match proc smaps and
+    bounds; retained rows hold the exact formula and Hearth/mimalloc source
+    expectations (mimalloc pool rows zero/off, `pool_present_free` NULL,
+    committed-slice allocator_resident > 0; Hearth free-present lower bound
+    0 < value <= pool_present). `pgrust_memory_reconcile` `thread_stacks`
+    measured 8.58–8.84 MB resident with mapped info 14.87–15.88 GB (was NULL);
+    `threads` 47–49; allocator/pool info rows present. `pgrust_memory_accounts`
+    exposes allocator_resident/retained and mimalloc/pool/pool-free rows.
+    Function EXECUTE/view SELECT grant semantics rechecked.
+  - **Workload/snapshots:** all 72-key snapshots (before/after workload/
+    during concurrent sessions/after sessions/after idle) passed coherence
+    checks; concurrent sessions added 3 thread stacks (~1.13 GB mapped,
+    ~0.5 MB resident); Hearth workload moved claimed/in-use/retained stats
+    then idle release moved claimed/warm; mimalloc kept pool-off zeros, moved
+    allocator retained under workload; server logs had no panic/assert/crash
+    and only expected permission-denied/shutdown messages.
+  - **W229 compatibility:** all five extracted `metrics_queries.sql` queries
+    and the full `metrics_queries.sql` returned rc 0/no ERROR as superuser
+    and least-privilege role (base 21 cols/1 row, resident 1/0 rows by
+    allocator, warm 8 parts, in-use 16 tags, allocator label). No exporter or
+    dashboard rebuild/scrape was performed in W237 (the W229 SQL filters still
+    select the same 26 metrics; view additions are new kinds).
+- **Offline/gates:** Rust unit tests updated/added (pagegive parser/format 2
+  host + 12 Linux including spawned-stack live test inside builder; postgres
+  lib 80 incl. stack high-water/pin/format/regression; memruntime allocator
+  filtered 6; gravity_hosts c11 3) and targeted `cargo check`/`clippy -D
+  warnings`; memory-views contract 103 checks; security-ratchet unchanged
+  (no new unsafe/panic/unwrap); rustfmt clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w237-memory-accounting-gaps/`
+  (`README.md`, `art/`, `logs/`, `live/{main,mimalloc,alloccnt}/`,
+  `live/validate_live.py`, `live/live-validation.json`).
+- **Honest limits after W237:** one local arm64 Docker/fast-profile host,
+  three separate disposable single-server legs; no x86_64/clean-host/
+  multi-host/hosted CI; optional views still need superuser apply;
+  `thread_stacks` is Linux `/proc/self/smaps` only (not macOS) and uses stack
+  VMA shape heuristics; `allocator_retained` remains a composition (Hearth has
+  no allocator-internal retained stat; mimalloc committed-slice fallback
+  excludes allocarena `own` range and OS arenas when `PGRUST_ALLOC_ARENAS=0`,
+  then reports unavailable); no live Prometheus/Grafana render/exporter scrape
+  in W237; observability only — **≤1 MB/conn target still unmet**
+  (~1.08–1.26 MB/conn W123/W128), no per-connection live/stack reduction.

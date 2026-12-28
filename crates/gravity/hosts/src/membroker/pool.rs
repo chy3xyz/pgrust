@@ -56,7 +56,9 @@ fn count(v: u64) -> Option<Val> {
 }
 
 /// Every row of `pgrust_memory_pool()`, in stable kind/name order: `allocator`, `pool`, `warm`, `resident`, `in_use`
-/// (one per pool tag), then `idle_tail`.
+/// (one per pool tag), `idle_tail`, then W237's `stack` (process-wide thread stack mapped/resident from
+/// `/proc/self/smaps`; NULL and source `unavailable` off Linux) and `retained` (allocator-retained decomposition with
+/// explicit live source and Hearth free-present lower bound; NULL where the platform/probe cannot measure).
 pub fn rows(out: &mut dyn FnMut(Row)) {
     let a = pagepool::accounting();
     let st = &a.stats;
@@ -368,6 +370,204 @@ pub fn rows(out: &mut dyn FnMut(Row)) {
         count(a.idle_tail_max_ns),
         "counter",
         "longest single idle tail cut in ns",
+    );
+    // W237: process-wide thread stack accounting (all OS threads, main + pthread stacks).
+    let stacks = pagegive::thread_stacks();
+    let ssrc = if stacks.is_some() {
+        "proc smaps"
+    } else {
+        "unavailable"
+    };
+    row(
+        out,
+        "stack",
+        "regions",
+        stacks.and_then(|s| count(s.regions as u64)),
+        ssrc,
+        "stack regions measured (main [stack] plus pthread stacks); signal-altstack-sized guarded chunks excluded",
+    );
+    row(
+        out,
+        "stack",
+        "mapped_bytes",
+        stacks.and_then(|s| bytes(s.mapped_bytes)),
+        ssrc,
+        "virtual stack mapping bytes excluding guard VMAs (not resident memory)",
+    );
+    row(
+        out,
+        "stack",
+        "resident_bytes",
+        stacks.and_then(|s| bytes(s.resident_bytes)),
+        ssrc,
+        "resident Rss bytes of the measured stack mappings (the process memory charge; also pgrust_memory_reconcile term thread_stacks)",
+    );
+    row(
+        out,
+        "stack",
+        "main_mapped_bytes",
+        stacks.and_then(|s| bytes(s.main_mapped_bytes)),
+        ssrc,
+        "main thread [stack] mapped bytes",
+    );
+    row(
+        out,
+        "stack",
+        "main_resident_bytes",
+        stacks.and_then(|s| bytes(s.main_resident_bytes)),
+        ssrc,
+        "main thread [stack] resident Rss bytes",
+    );
+    row(
+        out,
+        "stack",
+        "largest_mapped_bytes",
+        stacks.and_then(|s| bytes(s.largest_mapped_bytes)),
+        ssrc,
+        "largest measured stack mapping bytes (usually a backend thread reservation)",
+    );
+    row(
+        out,
+        "stack",
+        "largest_resident_bytes",
+        stacks.and_then(|s| bytes(s.largest_resident_bytes)),
+        ssrc,
+        "largest measured stack resident Rss bytes",
+    );
+    row(
+        out,
+        "stack",
+        "locked_bytes",
+        stacks.and_then(|s| bytes(s.locked_bytes)),
+        ssrc,
+        "mlocked stack bytes (pgrust pins one low page per pinned backend thread)",
+    );
+    // W237: allocator-retained decomposition (the reconcile/accounts term's inputs and honest limits).
+    let ar = memruntime::allocator_accounting();
+    let asrc = if ar.retained.is_some() {
+        "measured"
+    } else {
+        "unavailable"
+    };
+    row(
+        out,
+        "retained",
+        "allocator",
+        Some(Val::S(ar.allocator)),
+        "runtime",
+        "allocator serving this process (hearth or mimalloc)",
+    );
+    row(
+        out,
+        "retained",
+        "allocator_resident",
+        ar.allocator_resident.and_then(bytes),
+        asrc,
+        "allocator resident bytes: mimalloc named-mapping present pages plus Hearth pool present bytes",
+    );
+    row(
+        out,
+        "retained",
+        "mimalloc_resident",
+        ar.mimalloc_resident.and_then(bytes),
+        asrc,
+        "allocator resident term: named [anon:mimalloc] mappings, or pgrust arena committed-slice fallback under mimalloc when VMA naming is unavailable (may be small under Hearth)",
+    );
+    row(
+        out,
+        "retained",
+        "pool_present",
+        ar.pool_present.and_then(bytes),
+        asrc,
+        "Hearth pool present bytes from the same fresh sweep (0 when the pool is off)",
+    );
+    row(
+        out,
+        "retained",
+        "pool_present_free",
+        ar.pool_present_free.and_then(bytes),
+        if ar.pool_present_free.is_some() {
+            "present sweep"
+        } else {
+            "unavailable"
+        },
+        "measured lower bound: Hearth present bytes in runs holding no live block (excludes shelves/central/small-tier free slots)",
+    );
+    row(
+        out,
+        "retained",
+        "resident_source",
+        Some(Val::S(ar.resident_source)),
+        "runtime",
+        "source of allocator_resident: named_mappings (+hearth_present), allocarena_committed_slices fallback when VMA naming is unavailable under mimalloc, hearth_pool_present, or unavailable",
+    );
+    row(
+        out,
+        "retained",
+        "allocator_live",
+        ar.allocator_live.and_then(bytes),
+        if ar.allocator_live.is_some() {
+            "allocator count"
+        } else {
+            "unavailable"
+        },
+        "global allocator live blocks (counted only when PGRUST_ALLOC_COUNT=1 armed the wrapper; NULL means not armed)",
+    );
+    row(
+        out,
+        "retained",
+        "live",
+        Some(Val::N(ar.live_used)),
+        asrc,
+        "live bytes used in the retained formula: allocator count less given-back pages, or door-1 accounts heap when the count is off",
+    );
+    row(
+        out,
+        "retained",
+        "live_source",
+        Some(Val::S(ar.live_source)),
+        "runtime",
+        "where live came from: allocator_count (PGRUST_ALLOC_COUNT=1) or accounts_door1 (account ledger fallback)",
+    );
+    row(
+        out,
+        "retained",
+        "accounts_heap",
+        Some(Val::N(ar.accounts_heap)),
+        "accounts",
+        "door-1 account heap bytes (account_bytes - mapped_bytes summed over accounts)",
+    );
+    row(
+        out,
+        "retained",
+        "not_resident_heap",
+        Some(Val::N(ar.not_resident_heap)),
+        "residency pass",
+        "door-1 account heap bytes the residency pass found not resident",
+    );
+    row(
+        out,
+        "retained",
+        "given_back",
+        Some(Val::N(ar.given_back)),
+        "give-back",
+        "pages given back to the kernel that the allocator count still held live",
+    );
+    row(
+        out,
+        "retained",
+        "retained",
+        ar.retained.map(Val::N),
+        asrc,
+        "allocator lets resident minus live plus not-resident heap, floored at 0: free pages the allocator/pool keeps",
+    );
+    row(
+        out,
+        "retained",
+        "method",
+        Some(Val::S("resident_minus_live_plus_not_resident")),
+        "accounting",
+        "definition used for retained; Hearth pool_present_free is the directly measured free lower bound",
     );
 }
 

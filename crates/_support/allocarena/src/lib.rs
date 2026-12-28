@@ -947,6 +947,58 @@ pub fn general_arenas() -> usize {
     GENERAL.load(Relaxed)
 }
 
+/// W237: walk each installed pgrust arena's committed 64 KiB slices as merged contiguous byte ranges `(start, len)`.
+/// Used as the resident-read fallback when the kernel refuses `PR_SET_VMA_ANON_NAME` (so `/proc/self/maps` carries no
+/// `[anon:mimalloc]` names): `memruntime::allocator_resident` reads present pages only over these committed slices.
+/// When the arena is decommitted/purged its bits clear, so resident bytes fall out without reading untouched address
+/// space. Read-only; safe with concurrent callbacks (a slice can be committed or decommitted between range emission and
+/// the caller's mincore; the caller treats a partial read as unavailable rather than guessing).
+pub fn for_each_committed_range(mut f: impl FnMut(usize, usize)) {
+    let n = GENERAL.load(Relaxed);
+    for a in ARENAS.iter().take(n) {
+        committed_ranges_in(a, &mut f);
+    }
+    let cache = &ARENAS[CACHE];
+    if cache.base.load(Relaxed) != 0 {
+        committed_ranges_in(cache, &mut f);
+    }
+}
+
+fn committed_ranges_in(a: &Arena, f: &mut impl FnMut(usize, usize)) {
+    let base = a.base.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    let mut s = 0usize;
+    while s < SLICES {
+        let w = s / 64;
+        let off = s % 64;
+        let word = a.committed[w].load(Relaxed) >> off;
+        if word == 0 {
+            s = (w + 1) * 64;
+            continue;
+        }
+        let start = s + word.trailing_zeros() as usize;
+        let mut e = start;
+        while e < SLICES {
+            let ww = e / 64;
+            let oo = e % 64;
+            let wv = a.committed[ww].load(Relaxed) >> oo;
+            if wv == u64::MAX {
+                e = (ww + 1) * 64;
+            } else {
+                e += (!wv).trailing_zeros() as usize;
+                break;
+            }
+        }
+        let e = e.min(SLICES);
+        if e > start {
+            f(base + start * SLICE, (e - start) * SLICE);
+        }
+        s = e.max(start + 1);
+    }
+}
+
 // H3 step (2) (`give_back_service`, GIVEBACK-SERVICE-DESIGN step (2), memory accounting's and the broker's terms of
 // 2026-10-17): one purge owner per arena, by construction. An arena's slot names its owner: none, pg:mempurge (purge (a):
 // C3's cache arena, C4's general arenas, through `set_cache_purge_owned` / `set_general_purge_owned`), or the give-back

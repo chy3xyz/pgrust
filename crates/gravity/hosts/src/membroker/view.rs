@@ -566,6 +566,11 @@ pub fn fc_pgrust_memory_accounts(
             // one bounds RETAINED from above and is no part of 'unattributed'
             t.alloc_resident.map(|r| ("allocator_resident", r)),
             t.alloc_resident.map(|_| ("allocator_live", t.live)),
+            // W237: the allocator resident composition (mimalloc mappings + Hearth pool present) and the directly
+            // measured Hearth free-present lower bound; never accounts, never summed.
+            t.mim_maps.map(|m| ("mimalloc_resident", m)),
+            t.pool_present.map(|p| ("pool_present", p)),
+            t.pool_present_free.map(|p| ("pool_present_free", p)),
             // D3872: what the doors charge that the residency pass found not resident (off the account rows above)
             Some(("not_resident", t.nr_heap)),
             Some(("not_resident_mapped", t.nr_mapped)),
@@ -1121,6 +1126,10 @@ struct ResidentTerms {
     /// PoolAlloc's among them; the rest is the pool's mcx bytes), each from the SAME read as the sum; door 1's pool bytes
     /// (`memledger::pool_door1`: PoolAlloc's live blocks, 0 while it does not serve) read right after.
     mim_maps: Option<i64>,
+    /// W237: the pool's present bytes from the same allocator-resident read, and the free-present lower bound from the
+    /// same fresh sweep (`pagepool::free_present`; free runs holding no live block).
+    pool_present: Option<i64>,
+    pool_present_free: Option<i64>,
     front: Option<i64>,
     door1: i64,
 }
@@ -1151,10 +1160,15 @@ fn resident_terms(sums: (i64, i64)) -> Option<ResidentTerms> {
     // resident-true there is no charged-but-not-resident line any more (D3872: it subtracted the same pages twice)
     let _ = memruntime::take_allocator_resident_split();
     let alloc_resident = mcx::governor::probe_allocator_resident().map(bytes);
-    // pppress: the mimalloc term of that same read
-    let mim_maps = alloc_resident
-        .and(memruntime::take_allocator_resident_split())
-        .map(|(maps, _)| bytes(maps));
+    // pppress: the mimalloc term of that same read; W237 also keeps the pool's term and the free-present lower bound.
+    let split = alloc_resident.and(memruntime::take_allocator_resident_split());
+    let mim_maps = split.map(|(maps, _)| bytes(maps));
+    let pool_present = split.map(|(_, pool)| bytes(pool));
+    let pool_present_free = if split.is_some() && pagepool::on() {
+        pagepool::free_present().map(bytes)
+    } else {
+        None
+    };
     let charged_live = counted.map_or(heap, |c| c.wrapping_sub(given));
     let retained = alloc_resident.map(|r| memledger::arena::retained_of(r, charged_live, nr_heap));
     let unattributed = cgroup
@@ -1175,6 +1189,8 @@ fn resident_terms(sums: (i64, i64)) -> Option<ResidentTerms> {
         given,
         committed_unused,
         mim_maps,
+        pool_present,
+        pool_present_free,
         front,
         door1,
     })
@@ -2641,10 +2657,13 @@ const RECONCILE_COLS: usize = 4;
 /// 'owners_not_resident' (less the pages the residency pass found not resident: they are region pages, every region an
 /// owner's charge), 'keepers' (the keeper blocks mcx parked for the next context: on the accounts and no owner's),
 /// 'unattributed_heap' and 'unattributed_mapped' (every account's bytes less its owners' and its keepers),
-/// 'allocator_retained', 'c_libraries' (glibc's in-use bytes), 'page_cache' (memory.stat file - shmem), 'kernel', 'sock',
-/// 'thread_stacks' (not measured: NULL; the 'threads' row counts them). 'gap' = reading - the terms, signed; the band is the
-/// user's to set, so no verdict here. Then information rows (never summed): the cgroup's anon and shmem, the accounts'
-/// resident total, the threads, and the cache road's reading (`memledger::arena::road`): 'cache_road_live',
+/// 'allocator_retained' (allocator resident — mimalloc named mappings + Hearth pool present — less live accounted bytes;
+/// composition in `pgrust_memory_pool` kind `retained`), 'c_libraries' (glibc's in-use bytes), 'page_cache' (memory.stat
+/// file - shmem), 'kernel', 'sock', 'thread_stacks' (W237: measured resident Rss of main + pthread stack mappings from
+/// /proc/self/smaps; mapped bytes in `pgrust_memory_pool` kind `stack`). 'gap' = reading - the terms, signed; the band is
+/// the user's to set, so no verdict here. Then information rows (never summed): the cgroup's anon and shmem, the
+/// accounts' resident total, the threads, W237's allocator-resident split / Hearth free-present lower bound /
+/// thread-stack mapped bytes, and the cache road's reading (`memledger::arena::road`): 'cache_road_live',
 /// 'cache_road_holders', 'cache_road_unheld' (live less holders), 'cache_road_plain', 'cache_road_retention' (NULL before
 /// the arenas are installed).
 pub fn fc_pgrust_memory_reconcile(
@@ -2684,18 +2703,20 @@ pub fn fc_pgrust_memory_reconcile(
         _ => None,
     };
     let keepers = memledger::keepers_total();
+    let stacks = pagegive::thread_stacks();
+    let stack_resident = stacks.and_then(|s| i64::try_from(s.resident_bytes).ok());
     let terms: [(&str, Option<i64>, &str); 11] = [
         ("owners_held", Some(owners.0.wrapping_add(owners.1)), "measured: owner cells"),
         ("owners_not_resident", Some(nr_heap.wrapping_add(nr_mapped).wrapping_neg()), "inferred: the residency pass's not-resident bytes (regions, mapped caches' untouched pages), all on owners' charges"),
         ("keepers", Some(keepers), "measured: mcx's parked keeper blocks (its context free lists), on the accounts and no owner's"),
         ("unattributed_heap", Some(accounts.0.wrapping_sub(owners.0).wrapping_sub(keepers)), "measured: door-1 account bytes less the owners' and the keepers"),
         ("unattributed_mapped", Some(accounts.1.wrapping_sub(owners.1)), "measured: door-2 account bytes less the owners'"),
-        ("allocator_retained", t.as_ref().and_then(|t| t.retained), "measured: mimalloc's resident pages less its live blocks"),
+        ("allocator_retained", t.as_ref().and_then(|t| t.retained), "measured composition: allocator resident (mimalloc named mappings + Hearth pool present) less live accounted bytes plus not-resident heap; split/lower bound in pgrust_memory_pool kind 'retained'"),
         ("c_libraries", s(p[r::C_LIBRARIES]), "measured: glibc mallinfo2 in use"),
         ("page_cache", page_cache, "measured: memory.stat file - shmem"),
         ("kernel", s(p[r::KERNEL]), "measured: memory.stat kernel"),
         ("sock", s(p[r::SOCK]), "measured: memory.stat sock"),
-        ("thread_stacks", None, "not measured"),
+        ("thread_stacks", stack_resident, "measured: resident Rss of main + pthread stack mappings from /proc/self/smaps (mapped bytes in pgrust_memory_pool kind 'stack')"),
     ];
     let reading = s(p[r::CURRENT]);
     let mut put = |term: &str, bytes: Option<i64>, source: &str, note: &str| {
@@ -2742,8 +2763,42 @@ pub fn fc_pgrust_memory_reconcile(
         "threads",
         s(p[r::THREADS]),
         "info",
-        "the process's threads (a count, not bytes): thread_stacks is not measured",
+        "the process's OS thread count; thread_stacks (above) is the corresponding measured resident stack bytes",
     )?;
+    if let Some(t) = &t {
+        put(
+            "allocator_resident",
+            t.alloc_resident,
+            "info",
+            "info: allocator resident (mimalloc named mappings + Hearth pool present)",
+        )?;
+        put(
+            "mimalloc_resident",
+            t.mim_maps,
+            "info",
+            "info: allocator resident non-pool term (named [anon:mimalloc] mappings, or pgrust arena committed-slice fallback under mimalloc when VMA naming is unavailable; resident_source is in pgrust_memory_pool kind 'retained')",
+        )?;
+        put(
+            "pool_present",
+            t.pool_present,
+            "info",
+            "info: Hearth pool present bytes from the same fresh sweep",
+        )?;
+        put(
+            "pool_present_free",
+            t.pool_present_free,
+            "info",
+            "info: measured Hearth free-present lower bound (runs holding no live block; excludes shelves/central/small-tier free slots)",
+        )?;
+    }
+    if let Some(s) = stacks {
+        put(
+            "thread_stacks_mapped",
+            i64::try_from(s.mapped_bytes).ok(),
+            "info",
+            "info: mapped bytes of the measured stack mappings (virtual stack reservation, not RSS)",
+        )?;
+    }
     // the cache road (memledger::arena::road): its live blocks against what the cache holders hold on the heap
     let road = memledger::arena::road();
     put(

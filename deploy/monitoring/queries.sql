@@ -337,7 +337,11 @@ FROM pgrust_memory_settings
 ORDER BY kind, name;
 
 -- Process-wide Hearth page-pool accounting (W223): allocator choice, claimed/warm/in-use/resident bytes
--- and idle-tail default/active/counters. Values are text so counters and names share one row shape.
+-- and idle-tail default/active/counters. W237 adds kind 'stack' (process-wide thread-stack mapped/resident
+-- from /proc/self/smaps) and kind 'retained' (allocator-retained decomposition with explicit live/resident
+-- source, Hearth free-present lower bound). Values are text so counters and names share one row shape.
+-- W237 also measures pgrust_memory_reconcile's thread_stacks term (resident stack Rss), and defines
+-- allocator_retained = max(0, allocator_resident - live + not_resident_heap); see the W237 docs.
 SELECT kind, name, value, source, note
 FROM pgrust_memory_pool
 ORDER BY kind, name;
