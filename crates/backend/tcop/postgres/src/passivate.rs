@@ -97,6 +97,9 @@ pub(crate) fn IdlePassivate() -> PgResult<()> {
     // dip the stack), release the dead dirty stack pages below the current
     // frame. Safety argument + platform gating: stack_mem module doc.
     let stack = crate::stack_mem::release_idle_stack();
+    // W239: same idle zero-stack/TLS trim as the release stage, for configs
+    // with pgrust.memory_release_idle = 0 that go straight to passivation.
+    let _ = pagegive::release_zeroed_stack_pages();
     elog::elog(
         types_error::DEBUG1,
         format!(
@@ -174,6 +177,11 @@ pub(crate) fn idle_timer_fired(in_xact: bool) -> PgResult<()> {
         // D3003 (c): process caches parked between statements first (Gravity's depots when no statement runs)
         mcx::run_idle_release();
         let released = mcx::release_retained();
+        // W239: re-scan the calling thread's top stack/TLS window at idle. W128 runs this once at spawn,
+        // before backend init writes and clears TLS slots; by idle time many of those pages are all-zero
+        // again. Same safe split (signals blocked, only all-zero private pages madvised; live frames/TLS
+        // and nonzero pages untouched, reads-zero semantics preserved) — a no-op when nothing qualifies.
+        let _ = pagegive::release_zeroed_stack_pages();
         // pppress card 10 (PGRUST_POOL_IDLE_TAIL): this session's small runs' free tails back to the OS
         let (_, more) = pagepool::idle_tails(false);
         let release_ms = guc_tables::backing::pgrust_memory_release_idle();

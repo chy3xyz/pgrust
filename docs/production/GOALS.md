@@ -4773,3 +4773,36 @@ MB/conn), no per-connection live/stack reduction.
   Unix-socket trust; independent-MAC verify-only authenticates ciphertext
   without decrypting so wrong passphrase fails at restore/fetch/full drill; no
   multi-host/DNS/x86_64/hosted CI/scale SLA.
+
+## W239 per-connection memory reduction (2026-12-28)
+
+- **Delivered:** four bounded changes on current main — `mcx::session_root`
+  starts with the 1 KiB small first block (new `new_start_small_wholesale`
+  for GravityPointRun), lazy init-file relcache L1 shells (L2 cores still
+  published/adopted; only 22 nailed entries eager, non-nailed adopt via
+  `miss_via_l2`; entries 139→28, estimated heap 122,320→24,640 B/conn),
+  idle zero-stack/TLS trim at release/passivation (stack resident 192→180
+  KiB/conn), and smaller per-session contexts (MessageContext 16→8 KiB,
+  PqComm 16→12 KiB, ErrorContext/TransactionAbort/RecordTransactionCommit/
+  GravityPointRun small starts). Context forest 330,624→262,016 B/conn at 500.
+- **Live (fresh Linux arm64 fast-profile artifact `postgres` SHA-256
+  `cd9de5b7...`, isolated W231/W237 builder caches, disposable `postgres:18
+  --network none --user postgres`):** paired W237-baseline vs W239 default
+  idle RSS/PSS MB/conn at **100 / 500 / 1,000 / 5,000** connections:
+  **0.721→0.590 / 1.007→0.902 / 1.062→0.922 / 1.150→0.887** (saving
+  0.105–0.263 MB/conn), all 0 errors/timeouts/cancels, threads/fds unchanged
+  (+1/+5 per connection). The measured idle floor is therefore **≤1 MB/conn at
+  all four measured scales**; CRUD/DDL/SQL (joins/aggregates/views/sequences/
+  temp/savepoints/prepared/catalog), cross-connection DDL invalidation,
+  optional views snapshots, and official `pg_checksums --check` (950 files /
+  2,904 blocks / 0 bad) passed; Rust tests mcx 231, relcache 55, pqcomm 28,
+  postgres 80, xact 26/1 ignored, backend_startup 23, gravity_exec 299;
+  clippy/fmt/security-ratchet/doc-paths/script-lint pass. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w239-memory-reduction/`; docs
+  `connection-memory-analysis.md` W239.
+- **Honest limits:** short local arm64 Docker fast-profile idle legs only;
+  **not** a 24–72 h soak, 5k+64 active validation, isolated-host p99, or
+  x86_64/clean-host/multi-host/hosted CI; lazy init-file shells still need
+  full cold-planning/EXPLAIN(BUFFERS) + reactivation-latency regression gates;
+  residual ~0.40–0.45 MB/conn Hearth-pool/allocator geometry plus ~0.25–0.29
+  MB/conn live contexts/24 KiB heap/~180 KiB stack/TLS remains.

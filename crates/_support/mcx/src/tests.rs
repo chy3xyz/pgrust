@@ -2195,6 +2195,28 @@ fn start_small_aset_grows_from_one_kilobyte() {
     assert_eq!(default.stats_tree().arena_footprint, aset::INIT_BLOCK_SIZE);
 }
 
+// W239: session roots begin with a 1 KiB first block (instead of the 8 KiB
+// default keeper) and still grow geometrically on demand.
+#[test]
+fn session_root_starts_small_and_grows_on_demand() {
+    use allocator_api2::alloc::Allocator;
+    let ctx = session_root("w239 session-root small-start test");
+    let l = Layout::from_size_align(64, 8).unwrap();
+    let _first = Allocator::allocate(&ctx.mcx(), l).unwrap().cast::<u8>();
+    assert_eq!(ctx.stats_tree().arena_footprint, ALLOCSET_SMALL_INITSIZE);
+    let big = Layout::from_size_align(2048, 8).unwrap();
+    let _second = Allocator::allocate(&ctx.mcx(), big).unwrap().cast::<u8>();
+    let t = ctx.stats_tree();
+    assert!(t.arena_footprint <= 3 * ALLOCSET_SMALL_INITSIZE, "{t:?}");
+    assert!(t.arena_footprint >= 2048, "{t:?}");
+    // Wholesale small-start root (GravityPointRun): reset keeps the 1 KiB keeper.
+    let mut ws = MemoryContext::new_start_small_wholesale("w239 small wholesale");
+    let _third = Allocator::allocate(&ws.mcx(), l).unwrap().cast::<u8>();
+    assert_eq!(ws.stats_tree().arena_footprint, ALLOCSET_SMALL_INITSIZE);
+    ws.reset();
+    assert_eq!(ws.stats_tree().arena_footprint, ALLOCSET_SMALL_INITSIZE);
+}
+
 #[test]
 fn pinned_context_handle_survives_moves() {
     struct Holder {

@@ -1096,8 +1096,14 @@ impl RetiringFlag {
 
 /// The shell struct itself is deliberately never freed: at teardown it is
 /// reset and poisoned, but left allocated, so the handed-out `&'static` can never become dangling.
+///
+/// W239: a session root starts with a 1 KiB first block (`new_start_small`,
+/// C's ALLOCSET_SMALL_INITSIZE) instead of the 8 KiB default keeper. A
+/// backend creates 20-30 roots for a short idle session, most holding a few
+/// bytes; the smaller first block tracks the live footprint and still grows
+/// geometrically to `MAX_BLOCK_SIZE` on demand.
 pub fn session_root(name: &'static str) -> &'static MemoryContext {
-    session_root_from(MemoryContext::new(name))
+    session_root_from(MemoryContext::new_start_small(name))
 }
 
 pub fn session_root_from(ctx: MemoryContext) -> &'static MemoryContext {
@@ -1960,6 +1966,14 @@ impl MemoryContext {
 
     pub fn new_wholesale_sized(name: &'static str, init: usize) -> Self {
         let ctx = Self::new_sized(name, init);
+        ctx.acct.wholesale_reset.set(true);
+        ctx
+    }
+
+    /// `new_start_small` whose reset drops live chunks (C's AllocSetReset): a long-lived root with a 1 KiB first block
+    /// that keeps little between uses (`GravityPointRun`).
+    pub fn new_start_small_wholesale(name: &'static str) -> Self {
+        let ctx = Self::new_start_small(name);
         ctx.acct.wholesale_reset.set(true);
         ctx
     }

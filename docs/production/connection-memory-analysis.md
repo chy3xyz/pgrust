@@ -57,6 +57,19 @@ zero-page stack/TLS trim saves a measured 4 KiB/conn after full backend init.
 ≤1 MB/conn is still **not met** (+0.083 / +0.203 / +0.209 MB/conn over);
 details are in the W128 section of [`idletail-5k-results.md`](idletail-5k-results.md).
 
+**W239 reduction follow-up:** on a fresh Linux arm64 fast-profile artifact
+from current main (`postgres` SHA-256 `cd9de5b7...`), four bounded changes
+(small-start session roots, lazy init-file relcache L1 shells, idle zero-stack/
+TLS trim, and smaller per-session contexts) bring the measured default-config
+idle floor **below the ≤1 MB/conn target at every measured scale**:
+**0.590 / 0.902 / 0.922 / 0.887 MB/conn** at 100 / 500 / 1,000 / 5,000 idle
+connections versus paired W237 baseline **0.721 / 1.007 / 1.062 / 1.150
+MB/conn** (RSS and PSS within 0.002 MB/conn; saving **0.105–0.263 MB/conn**),
+with 0 errors/timeouts/cancels and CRUD/DDL/query + `pg_checksums` checks
+passing. This is a short local arm64 Docker fast-profile measurement, not a
+24–72 h soak or 5k+64 active validation; details, artifact hashes and honest
+limits are in the W239 section below.
+
 All "MB" values below are `KiB / 1024` (MiB), matching the W45 analyzer
 convention. Raw kernel units are KiB.
 
@@ -551,6 +564,105 @@ change and no monitoring exporter/dashboard change.
   live Prometheus/Grafana scrape in W237 (W229/W231 surfaces unchanged; view
   filters keep the 26 pool metrics / 48 series intact).
 
+## W239 follow-up: per-connection floor reduction below 1 MB/conn (2026-12-28)
+
+W239 attacks the remaining live/stack estate with four bounded changes, after
+profiling the W237 artifact (`postgres` SHA-256 `a7010bd7...`) with the
+accurate `memctx` stack/stacks/retained accounting:
+
+- **Session roots start small** (`crates/_support/mcx/src/lib.rs`):
+  `mcx::session_root` now uses the existing 1 KiB small first block
+  (`ALLOCSET_SMALL_INITSIZE`, C's AllocSet small start) instead of the 8 KiB
+  default keeper; it still grows geometrically to `MAX_BLOCK_SIZE` on demand.
+  Added `MemoryContext::new_start_small_wholesale` for the idle-reset
+  `GravityPointRun` root. New unit test
+  `session_root_starts_small_and_grows_on_demand`.
+- **Lazy init-file relcache L1 shells** (`relcache/src/initfile.rs`): the L2
+  routing loader still publishes/adopts the shared `RelCoreShared` for every
+  init-file entry, but inserts only the 22 **nailed** entries into the
+  backend's L1 relcache; non-nailed entries stay one shared-L2 lookup away and
+  take their shell through the existing `miss_via_l2` path (the same path
+  idle passivation uses) on first use. This drops per-backend relcache entries
+  from **139 to 28**, estimated relcache global-heap bytes from **122,320 to
+  24,640 B/conn**, and `CacheMemoryContext` (relcache) from **49,672 to
+  33,288 B/conn** while keeping the shared L2 core set unchanged.
+- **Idle zero stack/TLS trim** (`postgres/src/passivate.rs`): W128 ran
+  `pagegive::release_zeroed_stack_pages()` only once at thread spawn, before
+  backend init writes/clears TLS slots. W239 runs the same safe trim (signals
+  blocked, only all-zero private pages in the top 256 KiB stack/TLS window
+  `MADV_DONTNEED`ed; live frames/nonzero pages untouched, zero-read semantics
+  preserved) at the idle release stage and at passivation (for
+  `pgrust.memory_release_idle=0`). Measured `memctx` stack resident
+  **192 → 180 KiB/conn**; process-wide stack RSS saved ~12 KiB/conn.
+- **Smaller per-session contexts**: MessageContext first block 16 → 8 KiB
+  (C's `ALLOCSET_DEFAULT_INITSIZE`), PqComm send-buffer context sized 12 KiB
+  so its header + 8 KiB send buffer fit one block (16 → 12 KiB), ErrorContext
+  small child, TransactionAbortContext and RecordTransactionCommit scratch
+  start small, and GravityPointRun starts 1 KiB wholesale. No semantics or
+  query behavior changes; long messages/statements still grow on demand.
+
+Artifact built from the modified worktree with W231/W237's isolated-cache
+method (`w168-arm64-builder:rust1.96`, APFS-cloned caches, `cargo build
+--locked --offline --profile fast-profile --target aarch64-unknown-linux-gnu
+-p main_main -p initdb -p psql`, 60 s final; `postgres` SHA-256
+`cd9de5b7c9371db05657145c1540b25e572c4599496b364ebfa0b4b25ed3d0f9`).
+Measured in disposable `postgres:18 --network none --user postgres` on a fresh
+cluster per leg with the same harness for baseline W237 artifact and W239
+final (default Hearth + default-on `PGRUST_POOL_IDLE_TAIL`; raw-wire v3 idle
+connections, one `SELECT 1;` per connection, 15–30 s settle, 8–10 s hold,
+`/proc` RSS/PSS summed over supervisor + server child):
+
+| N idle | Baseline RSS / PSS (MB/conn) | W239 final RSS / PSS (MB/conn) | Saving (MB/conn) | Threads / FDs final | Errors / timeouts / cancels |
+|---|---|---|---|---|---|
+| 100 | 0.7211 / 0.7211 | **0.5896 / 0.5897** | 0.1316 | 148 / 593 | 0 / 0 / 0 |
+| 500 | 1.0069 / 1.0055 | **0.9018 / 0.9001** | 0.1051 | 548 / 2593 | 0 / 0 / 0 |
+| 1,000 | 1.0622 / 1.0623 | **0.9219 / 0.9220** | 0.1403 | 1048 / 5093 | 0 / 0 / 0 |
+| 5,000 | 1.1501 / 1.1500 | **0.8873 / 0.8872** | 0.2627 | 5048 / 25093 | 0 / 0 / 0 |
+
+At 500 idle connections `pgrust: memctx` moved context forest grand total
+**330,624 → 262,016 B/conn** (used 152,140 → 137,020), relcache entries
+**139 → 28** with `est_global_heap_bytes` **122,320 → 24,640**, stack
+resident **192 → 180 KiB/conn**; process-wide context blocks dropped
+**168.1 → 132.7 MB** at 500 and **1841.2 → 1446.9 MB** at 5,000. Per-connection
+thread/fd counts were unchanged (+1 thread, +5 fds per idle connection).
+
+**Correctness/smoke (fresh W239 artifact, disposable `postgres:18 --network
+none --user postgres`):** CRUD (insert/update/delete/select, unique/primary
+key, join/group/having, numeric), DDL (create/alter/drop table/index/view/
+sequence), temp table, savepoint/rollback, PREPARE/EXECUTE/DEALLOCATE,
+catalog queries and cross-connection DDL invalidation all exited 0; official
+`pg_checksums --check -D` on a `--data-checksums` cluster reported **950 files /
+2,904 blocks / 0 bad checksums** (`rc=0`); `scripts/memory-broker-views.sql`
+applied (rc 0) and `memctx`/`pgrust_memory_pool`/`pgrust_memory_reconcile`/
+`pgrust_memory_settings` snapshots with 100 idle connections all rc 0; server
+logs had 0 `ERROR`/`FATAL`/`PANIC`/cancel lines (only the expected shutdown
+FATAL). Rust tests: mcx 231 (incl. new test), relcache 55, pqcomm 28, postgres
+80, xact 26/1 ignored, backend_startup 23, gravity_exec 299 all pass;
+clippy `-D warnings` on changed crates (gravity_exec with pre-existing
+`tpde_elf_mapper` `missing_transmute_annotations` allowed because it is an
+untouched dependency on this compiler), rustfmt clean on changed files,
+security-ratchet unchanged (14076/13967/1130), doc-paths/script-lint clean.
+Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w239-memory-reduction/`
+(`README.md`, `measurements-summary.tsv`, raw `baseline/` and `new/` logs,
+`validation/`, `logs/`, `art-final/`).
+
+**Honest limits / remaining gap:** the ≤1 MB/conn target is met on these
+measured default-config Linux arm64 fast-profile **idle** legs (100–5,000
+connections), but this round does **not** close the 24–72 h soak,
+5k+64 active-client, isolated-host p99, x86_64/clean-host/multi-host/hosted
+CI, or full SQL-regression gates; the lazy-initfile change should still be
+checked against cold-planning/EXPLAIN(BUFFERS) and workload
+reactivation-latency suites (the `miss_via_l2` adopt path is the existing
+passivation path, but W239 did not rerun the W123/W128 interleaved p99 probes).
+Residual steady memory is still ~**0.40–0.45 MB/conn** allocator/Hearth-pool
+geometry (small-tier free runs/shelves beyond idle-tail) plus ~0.25–0.29
+MB/conn live contexts, 24 KiB/conn relcache heap and ~180 KiB/conn
+stack/TLS/depth. Next steps: run the 5k+64 active and 24–72 h soak legs on
+this artifact, run full regression/isolated-host p99 gates, then attack the
+remaining Hearth small-tier retained geometry or active-session contexts if a
+clean-host floor below ~0.9 MB/conn is required.
+
 ## Conclusions
 
 1. **The per-connection floor is dominated by Hearth retained pool pages, not
@@ -589,9 +701,15 @@ change and no monitoring exporter/dashboard change.
    contexts + ~0.35–0.45 MB/conn residual allocator/overhead. W128 cut the
    measured 1k/5k floor by a further ~0.07–0.08 MB/conn (context forest
    −83 KB/conn, stack/TLS −4 KB/conn), leaving ~+0.083/+0.203 MB/conn at the
-   1k/5k final artifact. Active query loops add ~2.1 MB per active connection
-   while running (same pool mechanism); a sort statement adds ~25 MB
-   transiently and retains ~19 MB past 1.5 s.
+   1k/5k final artifact. **W239** adds small-start session roots, lazy
+   init-file relcache shells, idle zero-stack/TLS trim and smaller session
+   contexts, measuring **0.590 / 0.902 / 0.922 / 0.887 MB/conn** at 100 / 500 /
+   1,000 / 5,000 idle connections (paired baseline **0.721 / 1.007 / 1.062 /
+   1.150**), so the measured idle floor is now below ≤1 MB/conn at all four
+   scales; 24–72 h soak, 5k+64 active and isolated-host p99 gates remain open.
+   Active query loops add ~2.1 MB per active connection while running (same
+   pool mechanism); a sort statement adds ~25 MB transiently and retains
+   ~19 MB past 1.5 s.
 
 ## Prioritized recommendations and next steps
 

@@ -31,7 +31,7 @@ fn RecordTransactionCommit(xp: XsPtr) -> PgResult<TransactionId> {
                     }
                 });
             }));
-            core::mem::ManuallyDrop::new(MemoryContext::new("RecordTransactionCommit"))
+            core::mem::ManuallyDrop::new(MemoryContext::new_start_small("RecordTransactionCommit"))
         });
         let out = RecordTransactionCommitGuts(xp, scratch.mcx());
         // An Err escaping the commit critical section (still open: the guts

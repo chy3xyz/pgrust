@@ -116,7 +116,10 @@ fn grow_zeroed(buf: &mut PgVec<'_, u8>, new_len: usize) -> PgResult<()> {
 }
 
 fn new_send_buf() -> PgResult<McxOwned<SendBufTy>> {
-    McxOwned::try_new(MemoryContext::new("PqComm"), |mcx| {
+    // W239: 12 KiB first block holds the McxOwned header + the 8 KiB C-sized
+    // send buffer in one block (the 8 KiB default keeper split them into two
+    // blocks / 16 KiB per idle session).
+    McxOwned::try_new(MemoryContext::new_sized("PqComm", 12 * 1024), |mcx| {
         let mut buf = PgVec::new_in(mcx);
         grow_zeroed(&mut buf, PQ_SEND_BUFFER_SIZE)?;
         Ok(SendBuf { buf })

@@ -658,7 +658,7 @@ pub(crate) fn AtStart_Cache() -> PgResult<()> {
 pub(crate) fn AtStart_Memory(xp: XsPtr) {
     xp.with(|s| {
         if s.transaction_abort_context.is_none() {
-            let c = MemoryContext::new("TransactionAbortContext");
+            let c = MemoryContext::new_start_small("TransactionAbortContext");
             c.set_owner_session();
             s.transaction_abort_context = Some(c);
         }
@@ -871,7 +871,8 @@ pub(crate) fn AtSubCommit_childXids() -> PgResult<()> {
 pub(crate) fn AtAbort_Memory(xp: XsPtr) {
     xp.with(|s| {
         if s.transaction_abort_context.is_none() {
-            s.transaction_abort_context = Some(MemoryContext::new("TransactionAbortContext"));
+            s.transaction_abort_context =
+                Some(MemoryContext::new_start_small("TransactionAbortContext"));
         }
     });
 }
