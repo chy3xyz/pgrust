@@ -2871,7 +2871,8 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   `target_session_attrs`, and `\conninfo` TLS detail rows):** GSSAPI/SSPI/
   OAuth, `require_auth`, `requirepeer` and SCRAM pass-through keys
   unimplemented (explicit security requests fail closed with clear errors);
-  `load_balance_hosts=random` rejected; Linux arm64 fast-profile psql only
+  `load_balance_hosts=random` rejected at W183 (implemented in W218 update
+  below); Linux arm64 fast-profile psql only
   (no x86_64/release artifact build and no hosted CI execution for this
   branch; server artifact reused from W168); `.github/workflows` and scripts
   untouched.
@@ -3114,7 +3115,7 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   primary|standby|prefer-standby` enforcement via `SHOW
   transaction_read_only` / `SELECT pg_catalog.pg_is_in_recovery()` with
   libpq mismatch messages, and `load_balance_hosts` invalid/random
-  fail-closed behavior. `secure.rs` enables CRL flags only when CRL
+  fail-closed behavior at W187 (random implemented in W218 update below). `secure.rs` enables CRL flags only when CRL
   file/dir loaded, creates `sslkeylogfile` with mode 0600 and warnings, and
   supports encrypted-key prompting; `describe.rs` adds `\conninfo` TLS
   library/protocol/key-bits/cipher/compression/ALPN rows and Host Address.
@@ -3150,7 +3151,8 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
 - **Remaining gaps:** `require_auth`/`requirepeer` (closed by W198 below),
   GSSAPI/SSPI/OAuth and pass-through SCRAM keys remain fail-closed
   unimplemented;
-  `load_balance_hosts=random` rejected; live two-server fixture is primary +
+  `load_balance_hosts=random` rejected at W187 (implemented in W218 update
+  below); live two-server fixture is primary +
   read-only-session server (real streaming standby positive not live-started;
   standby positive in fake-server tests, standby rejection live);
   `connect_timeout` uses socket read/write timeouts rather than libpq async
@@ -3759,3 +3761,41 @@ into `script-dry-runs` (`verify-all.sh` not edited here).
   indexed target update shapes keep existing refusals); concurrent
   MVCC/EPQ/locking isolation not live-tested (overlay runner absent); local
   arm64 Docker only, no x86_64/hosted CI.
+
+## W218 update (2026-12-28): bundled psql `load_balance_hosts=random`
+
+- **Code:** `crates/bin/psql/src/conninfo.rs` accepts libpq
+  `load_balance_hosts=disable|random` (compiled default `disable`), rejects
+  invalid values including wrong case and explicit empty with `invalid
+  load_balance_hosts value: "<v>"` before dialing, and resolves
+  conninfo/URI/service/`PGLOADBALANCEHOSTS` through the existing options
+  ladder. `main.rs` mirrors `connectOptions2`: seeds `pg_prng` from
+  `pg_strong_random` (time/PID/address fallback), shuffles whole
+  host/hostaddr/port `HostTarget` tuples once per connection attempt with
+  libpq's inside-out Fisher-Yates shuffle, reuses that order for the
+  `prefer-standby` second pass and password-prompt retries, keeps
+  `target_session_attrs` failover, shuffles resolved TCP address order, and
+  keeps active host/port/`\conninfo` reporting correct. Adds only existing
+  workspace `pg_prng`/`pg_strong_random` deps; zero new `unsafe`.
+- **Tests:** `cargo test --offline --locked -p psql` **137 unit + 118
+  integration** pass (2 new main.rs unit tests for seeded shuffle
+  bijection/tuple pairing/determinism + disable order and host/hostaddr/port
+  pairing, conninfo parse/URI/env-default/invalid-empty assertions, 1 new
+  integration test `load_balance_hosts_random_permutes_hosts_and_forms`
+  covering disable identity, 32-attempt explicit/env/URI random reaching both
+  healthy fake hosts, hostaddr+host pairing, random+prefer-standby two-pass
+  with/without standby, unreachable-host failover, invalid/empty pre-dial
+  errors). fmt clean; clippy no new warnings in added code; security ratchet
+  passes. Live Linux arm64 fast-profile bundled psql (SHA-256
+  `4ba214976d71f0df502f06de9a45ae02323ae27ecb5ba46bbc3f748f20b619e3`) in
+  disposable `postgres:18 --network none` against two real PG18.7 clusters
+  (read-write + read-only), compared with official PG18.7 psql: **24/24
+  PASS** (disable first-port 5 each; random conninfo 60/env 40/URI 40/
+  hostaddr-list 30 each with both ports reached, zero errors/stderr;
+  `target_session_attrs=read-only|read-write` + random 24 each always
+  matching port; down-port failover 12 each; invalid bogus/case/empty
+  conninfo+URI/env errors byte-identical rc/stdout/stderr). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w218-psql-load-random/`;
+  containers removed, build caches deleted. Remaining: GSSAPI/SSPI/OAuth and
+  pass-through SCRAM keys fail-closed; real streaming-standby and multi-A DNS
+  live fixtures not run; x86_64/release artifact and hosted CI not run.

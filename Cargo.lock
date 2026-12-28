@@ -17198,6 +17198,8 @@ dependencies = [
  "pg_hmac",
  "pg_md5",
  "pg_path",
+ "pg_prng",
+ "pg_strong_random",
  "pgclient",
  "saslprep",
  "scram_common",

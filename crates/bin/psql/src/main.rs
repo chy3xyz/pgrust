@@ -28,6 +28,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lexer::{ScanItem, ScanSnapshot, ScanState};
+use pg_prng::PgPrng;
 use print::PrintOptions;
 use proto::{Conn, ExecStatus, PipelineStatus, QueryResult};
 
@@ -442,6 +443,69 @@ fn build_hosts(opts: &[(String, String)]) -> Result<Vec<HostTarget>, String> {
     Ok(hosts)
 }
 
+/// libpq `load_balance_hosts=random` (connectOptions2): seed a connection
+/// PRNG from the OS entropy source (with libpq's time/pid/address fallback)
+/// and shuffle the host list with the inside-out Fisher-Yates variant.
+fn connection_prng() -> PgPrng {
+    let mut seed = [0u8; 8];
+    if pg_strong_random::pg_strong_random(&mut seed) {
+        return PgPrng::seeded(u64::from_le_bytes(seed));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let addr = std::ptr::addr_of!(seed) as usize as u64;
+    PgPrng::seeded(now ^ ((std::process::id() as u64) << 32) ^ addr)
+}
+
+fn shuffle_entries<T>(entries: &mut [T], rng: &mut PgPrng) {
+    for i in 1..entries.len() {
+        let j = rng.u64_range(0, i as u64) as usize;
+        entries.swap(i, j);
+    }
+}
+
+fn shuffle_hosts(hosts: &mut [HostTarget], rng: &mut PgPrng) {
+    shuffle_entries(hosts, rng);
+}
+
+fn load_balance_random(opts: &[(String, String)]) -> bool {
+    conninfo::opt(opts, "load_balance_hosts") == Some("random")
+}
+
+fn shuffle_hosts_for_attempt(opts: &[(String, String)], hosts: &mut [HostTarget]) {
+    if hosts.len() > 1 && load_balance_random(opts) {
+        let mut rng = connection_prng();
+        shuffle_hosts(hosts, &mut rng);
+    }
+}
+
+/// Host slots for one connection attempt, shuffled once when
+/// `load_balance_hosts=random`. The same order is reused by the
+/// `prefer-standby` second pass and password-prompt retries.
+fn connection_hosts_for_attempt(p: &ConnParams) -> Vec<HostTarget> {
+    let mut hosts = if p.hosts.is_empty() {
+        vec![HostTarget {
+            host: if p.host.is_empty() {
+                DEFAULT_PGSOCKET_DIR.to_string()
+            } else {
+                p.host.clone()
+            },
+            hostaddr: p.hostaddr.clone(),
+            port: if p.port.is_empty() {
+                "5432".to_string()
+            } else {
+                p.port.clone()
+            },
+        }]
+    } else {
+        p.hosts.clone()
+    };
+    shuffle_hosts_for_attempt(&p.opts, &mut hosts);
+    hosts
+}
+
 /// Build ConnParams from a resolved option array (after validation). Shared
 /// by the CLI startup path and \connect so \c keeps TLS options / re-resolves
 /// conninfo strings the same way.
@@ -539,6 +603,7 @@ pub(crate) fn connect_with_password_prompt(
     if st.get_password == GetPassword::Yes {
         prompted_password = Some(prompt::simple_prompt("Password: ", false));
     }
+    let hosts = connection_hosts_for_attempt(p);
     loop {
         let mut attempt = p.clone();
         if let Some(pw) = &prompted_password {
@@ -548,7 +613,7 @@ pub(crate) fn connect_with_password_prompt(
                 Some(pw.clone())
             };
         }
-        match do_connect(st, &attempt) {
+        match do_connect_with_hosts(st, &attempt, hosts.clone()) {
             Ok(c) => return Ok(c),
             Err(e) => {
                 if e.needs_password
@@ -571,7 +636,11 @@ pub(crate) fn connect_with_password_prompt(
 
 /// Open a transport + TLS negotiate (when enabled) + run startup for the
 /// given params. Returns the live conn or a libpq-shaped error message.
-pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> {
+fn do_connect_with_hosts(
+    st: &PsqlState,
+    p: &ConnParams,
+    hosts: Vec<HostTarget>,
+) -> Result<Conn, ConnectError> {
     let channel_binding = conninfo::check_transport_options(&p.opts).map_err(ConnectError::new)?;
     let auth_policy = auth::AuthPolicy::parse(conninfo::opt(&p.opts, "require_auth"))
         .map_err(ConnectError::new)?
@@ -608,24 +677,6 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> 
         None
     };
     let passfile = passfile_path.as_deref().and_then(passfile::PassFile::load);
-
-    let hosts = if p.hosts.is_empty() {
-        vec![HostTarget {
-            host: if p.host.is_empty() {
-                DEFAULT_PGSOCKET_DIR.to_string()
-            } else {
-                p.host.clone()
-            },
-            hostaddr: p.hostaddr.clone(),
-            port: if p.port.is_empty() {
-                "5432".to_string()
-            } else {
-                p.port.clone()
-            },
-        }]
-    } else {
-        p.hosts.clone()
-    };
 
     if let Some((rfd, wfd)) = st.fd_transport {
         let conn = Conn::new(Box::new(proto::FdTransport::new(rfd, wfd)));
@@ -841,11 +892,12 @@ fn tcp_connect(
     dial_host: &str,
     port: &str,
     timeout: Option<Duration>,
+    randomize_order: bool,
 ) -> Result<std::net::TcpStream, String> {
     let port_num: u16 = port
         .parse()
         .map_err(|_| format!("invalid port number: \"{port}\""))?;
-    let addrs: Vec<std::net::SocketAddr> = (dial_host, port_num)
+    let mut addrs: Vec<std::net::SocketAddr> = (dial_host, port_num)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
@@ -853,6 +905,10 @@ fn tcp_connect(
         return Err(format!(
             "could not translate host name \"{dial_host}\" to address: no addresses"
         ));
+    }
+    if randomize_order && addrs.len() > 1 {
+        let mut rng = connection_prng();
+        shuffle_entries(&mut addrs, &mut rng);
     }
     let mut last: Option<std::io::Error> = None;
     match timeout {
@@ -1051,6 +1107,7 @@ fn try_host(
         h.host.as_str()
     };
     let direct = conninfo::opt(&p.opts, "sslnegotiation") == Some("direct");
+    let randomize_order = load_balance_random(&p.opts);
     let deadline = connect_timeout.map(|t| Instant::now() + t);
     let mut errs = String::new();
     let mut any_password_missing = false;
@@ -1062,7 +1119,7 @@ fn try_host(
         if rem.is_some_and(|t| t.is_zero()) || (connect_timeout.is_some() && rem.is_none()) {
             return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
         }
-        let mut stream = match tcp_connect(dial_host, disp_port, rem) {
+        let mut stream = match tcp_connect(dial_host, disp_port, rem, randomize_order) {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("{prefix}{e}");
@@ -3316,6 +3373,132 @@ mod tests {
         assert_eq!(cmd_tuples("SELECT x"), "");
         assert_eq!(cmd_tuples("INSERT 0"), "");
         assert_eq!(cmd_tuples(""), "");
+    }
+
+    fn test_host(host: &str, hostaddr: &str, port: &str) -> HostTarget {
+        HostTarget {
+            host: host.to_string(),
+            hostaddr: hostaddr.to_string(),
+            port: port.to_string(),
+        }
+    }
+
+    fn host_tuples(hosts: &[HostTarget]) -> Vec<(String, String, String)> {
+        hosts
+            .iter()
+            .map(|h| (h.host.clone(), h.hostaddr.clone(), h.port.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn load_balance_random_shuffle_is_seeded_bijection() {
+        let original = vec![
+            test_host("h0", "a0", "1"),
+            test_host("h1", "a1", "2"),
+            test_host("h2", "a2", "3"),
+            test_host("h3", "a3", "4"),
+        ];
+        let mut expected = host_tuples(&original);
+        expected.sort();
+        let mut seen: std::collections::BTreeSet<Vec<(String, String, String)>> =
+            std::collections::BTreeSet::new();
+        for seed in 0..200u64 {
+            let mut hosts = original.clone();
+            let mut rng = PgPrng::seeded(seed);
+            shuffle_hosts(&mut hosts, &mut rng);
+            let got = host_tuples(&hosts);
+            // Every host/hostaddr/port tuple stays paired and the mapping is
+            // a bijection over the input slots.
+            let mut sorted = got.clone();
+            sorted.sort();
+            assert_eq!(sorted, expected, "seed {seed}");
+            // Same seed reproduces the same order.
+            let mut again = original.clone();
+            let mut rng2 = PgPrng::seeded(seed);
+            shuffle_hosts(&mut again, &mut rng2);
+            assert_eq!(host_tuples(&again), got, "seed {seed}");
+            seen.insert(got);
+        }
+        assert!(seen.len() > 1, "shuffle never changed order");
+    }
+
+    #[test]
+    fn load_balance_disable_keeps_host_order_and_pairs() {
+        let opts = vec![
+            ("host", "127.0.0.1,localhost,db.example"),
+            ("hostaddr", "127.0.0.1,127.0.0.2,127.0.0.3"),
+            ("port", "1111,2222,3333"),
+            ("load_balance_hosts", "disable"),
+        ];
+        let opts: Vec<(String, String)> = opts
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let hosts = build_hosts(&opts).unwrap();
+        assert_eq!(
+            host_tuples(&hosts),
+            vec![
+                ("127.0.0.1".into(), "127.0.0.1".into(), "1111".into()),
+                ("localhost".into(), "127.0.0.2".into(), "2222".into()),
+                ("db.example".into(), "127.0.0.3".into(), "3333".into()),
+            ]
+        );
+        let params = |opts: Vec<(String, String)>, hosts: Vec<HostTarget>| {
+            let first = hosts[0].clone();
+            ConnParams {
+                host: first.host,
+                hostaddr: first.hostaddr,
+                port: first.port,
+                user: "alice".into(),
+                dbname: "postgres".into(),
+                password: None,
+                progname: "psql".into(),
+                opts,
+                hosts,
+            }
+        };
+        assert!(!load_balance_random(&opts));
+        let mut disable_opts = opts.clone();
+        disable_opts.retain(|(k, _)| k != "load_balance_hosts");
+        disable_opts.push(("load_balance_hosts".into(), "disable".into()));
+        let p = params(disable_opts, hosts.clone());
+        let got = connection_hosts_for_attempt(&p);
+        assert_eq!(host_tuples(&got), host_tuples(&hosts));
+        let mut random_opts = opts.clone();
+        random_opts.retain(|(k, _)| k != "load_balance_hosts");
+        random_opts.push(("load_balance_hosts".into(), "random".into()));
+        assert!(load_balance_random(&random_opts));
+        let p = params(random_opts, hosts.clone());
+        let got = connection_hosts_for_attempt(&p);
+        let mut got_sorted = host_tuples(&got);
+        got_sorted.sort();
+        let mut want_sorted = host_tuples(&hosts);
+        want_sorted.sort();
+        assert_eq!(got_sorted, want_sorted);
+
+        // Parsed/resolved random is accepted; bogus is rejected before dial.
+        assert!(params_from_resolved(
+            vec![
+                ("host".into(), "a,b".into()),
+                ("load_balance_hosts".into(), "random".into()),
+            ],
+            "psql".into()
+        )
+        .is_ok());
+        for bad in ["bogus", ""] {
+            assert_eq!(
+                params_from_resolved(
+                    vec![
+                        ("host".into(), "a,b".into()),
+                        ("load_balance_hosts".into(), bad.into()),
+                    ],
+                    "psql".into()
+                )
+                .err()
+                .unwrap(),
+                format!("invalid load_balance_hosts value: \"{bad}\"")
+            );
+        }
     }
 
     #[test]

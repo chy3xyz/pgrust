@@ -760,13 +760,9 @@ fn check_supported_options(opts: &[(String, String)]) -> Result<(), String> {
         }
     }
     if let Some(v) = opt(opts, "load_balance_hosts") {
-        if !v.is_empty() && v != "disable" {
-            if v == "random" {
-                return Err(
-                    "load_balance_hosts value \"random\" is not supported by this psql port".into(),
-                );
-            }
-            return Err(format!("invalid load_balance_hosts value: \"{v}\""));
+        match v {
+            "disable" | "random" => {}
+            other => return Err(format!("invalid load_balance_hosts value: \"{other}\"")),
         }
     }
     if opt(opts, "replication").is_some_and(|v| !v.is_empty()) {
@@ -877,6 +873,24 @@ mod tests {
         assert_eq!(opt(&u, "sslmode"), Some("verify-full"));
         assert_eq!(opt(&u, "sslrootcert"), Some("/ca.crt"));
         assert_eq!(opt(&u, "sslnegotiation"), Some("direct"));
+
+        // load_balance_hosts parses from conninfo, URI query and
+        // PGLOADBALANCEHOSTS defaults, and rejects only unknown values.
+        let lb = parse_conninfo("host=a,b load_balance_hosts=random").unwrap();
+        assert_eq!(opt(&lb, "load_balance_hosts"), Some("random"));
+        let lb_uri = parse_conninfo("postgresql://localhost/db?load_balance_hosts=random").unwrap();
+        assert_eq!(opt(&lb_uri, "load_balance_hosts"), Some("random"));
+        let mut lb_env = vec![("host".to_string(), "a,b".to_string())];
+        add_defaults(&mut lb_env, &|name| {
+            (name == "PGLOADBALANCEHOSTS").then(|| "random".to_string())
+        });
+        assert_eq!(opt(&lb_env, "load_balance_hosts"), Some("random"));
+        let resolved =
+            resolve_options(parse_conninfo("host=a load_balance_hosts=bogus").unwrap()).unwrap();
+        assert_eq!(
+            check_transport_options(&resolved).unwrap_err(),
+            "invalid load_balance_hosts value: \"bogus\""
+        );
     }
 
     #[test]
@@ -1001,8 +1015,18 @@ mod tests {
             "invalid load_balance_hosts value: \"bogus\""
         );
         assert_eq!(
-            check_transport_options(&o("load_balance_hosts", "random")).unwrap_err(),
-            "load_balance_hosts value \"random\" is not supported by this psql port"
+            check_transport_options(&o("load_balance_hosts", "disable")),
+            Ok(ChannelBinding::Prefer)
+        );
+        assert_eq!(
+            check_transport_options(&o("load_balance_hosts", "random")),
+            Ok(ChannelBinding::Prefer)
+        );
+        // Explicit empty value is invalid in libpq (only absent/default or
+        // "disable"/"random" are accepted).
+        assert_eq!(
+            check_transport_options(&o("load_balance_hosts", "")).unwrap_err(),
+            "invalid load_balance_hosts value: \"\""
         );
         assert_eq!(parse_int_param(" 42 ", "connect_timeout"), Ok(42));
         assert_eq!(

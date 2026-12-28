@@ -1242,10 +1242,10 @@ Supported connection options/env: `host`, `hostaddr`, `port`, `user`,
 service file). The wasm build keeps no-TLS behavior and rejects
 SSL-requiring modes/options cleanly. Unimplemented security/connection
 options fail closed when explicitly requested (`require_auth`/`requirepeer`
-implemented in W198 below; `scram_client_key`/`scram_server_key`,
-`replication`, non-default
+implemented in W198 below; `load_balance_hosts=random` implemented in W218
+below; `scram_client_key`/`scram_server_key`, `replication`, non-default
 `load_balance_hosts`/`target_session_attrs`, multi-host comma lists, invalid
-ports).
+ports at W183).
 
 Validation (W183): 4 new TLS integration tests in
 `crates/bin/psql/tests/tls.rs` (sslmode matrix/negative paths,
@@ -1268,10 +1268,11 @@ script. Evidence lives outside the repo under
 Remaining gaps (W183 historical; W187 below closes `.pgpass`/`passfile`
 lookup, interactive `-W`/password and encrypted-key prompting, CRL revocation
 live negative, `sslkeylogfile` output, multi-host/`connect_timeout`/keepalive/
-`target_session_attrs`, and `\conninfo` TLS detail rows): GSSAPI/SSPI/OAuth/
-`require_auth`/pass-through SCRAM keys and `load_balance_hosts=random` remain
-unimplemented/fail-closed; `sslcompression` runtime behavior beyond disabling
-compression remains unverified.
+`target_session_attrs`, and `\conninfo` TLS detail rows; W198 closes
+`require_auth`/`requirepeer`; W218 closes `load_balance_hosts=random`):
+GSSAPI/SSPI/OAuth/pass-through SCRAM keys remain unimplemented/fail-closed;
+`sslcompression` runtime behavior beyond disabling compression remains
+unverified.
 
 ## Client completeness: passfile, prompts, CRL, keylog, multi-host (W187)
 
@@ -1352,10 +1353,12 @@ W187 closes the remaining bundled-psql client gaps on top of W183:
   to the next host with libpq's messages (`session is read-only`, `session
   is not read-only`, `server is in hot standby mode`, `server is not in hot
   standby mode`); `prefer-standby` does the libpq two-pass retry; invalid
-  values fail before dialing. `load_balance_hosts=random` remains a clear
-  unsupported fail-closed error (`bogus` gets libpq's
-  `invalid load_balance_hosts value: "bogus"`). `require_auth`,
-  `requirepeer`, SCRAM pass-through keys and `replication` still fail closed.
+  values fail before dialing. At W187 `load_balance_hosts=random` remained a
+  clear unsupported fail-closed error (`bogus` gets libpq's
+  `invalid load_balance_hosts value: "bogus"`; W218 below implements
+  random). At W187 `require_auth`, `requirepeer`, SCRAM pass-through keys and
+  `replication` still failed closed (W198 below implements
+  `require_auth`/`requirepeer`).
 
 Validation (W187): 4 new unit tests in `passfile.rs` and 5 new integration
 tests in `crates/bin/psql/tests/client.rs` (passfile format/escapes/wildcards/
@@ -1382,8 +1385,8 @@ unchanged).
 
 Remaining W187 gaps: `require_auth`/`requirepeer` (implemented in W198
 below), GSSAPI/SSPI/OAuth and pass-through SCRAM keys remain fail-closed
-unimplemented; `load_balance_hosts`
-supports only `disable` (random rejected); no real streaming-standby fixture
+unimplemented; `load_balance_hosts=random` was rejected at W187 (implemented
+in W218 below); no real streaming-standby fixture
 was started live (two-server live fixture is primary + read-only-session
 server; `standby` positive is covered by the fake-server integration test and
 `standby` rejection by live primary); `connect_timeout` applies to all
@@ -1407,9 +1410,9 @@ arm64 fast-profile psql only (no x86_64/release artifact or hosted CI);
   `connect_timeout`, keepalives and `target_session_attrs` are implemented
   and live-validated; remaining client gaps are listed in the W187 section
   above (GSSAPI/SSPI/OAuth/SCRAM pass-through keys fail closed — both
-  `require_auth` and `requirepeer` are now implemented in W198 below —
-  `load_balance_hosts=random` unsupported, real live standby fixture not run,
-  etc.). No pager is implemented (pager options are
+  `require_auth` and `requirepeer` are now implemented in W198 below and
+  `load_balance_hosts=random` in W218 below — real live standby fixture not
+  run, etc.). No pager is implemented (pager options are
   stored only); terminal `$COLUMNS`/ioctl width detection is not implemented
   (only `\pset columns` drives widths; `\h` no-arg listing uses the captured
   80-column layout).
@@ -1479,7 +1482,7 @@ arm64 fast-profile psql only (no x86_64/release artifact or hosted CI);
   `crosstabview` so upstream `psql.sql` scripts run directly, then decide
   whether to implement external-editor (`\e`/`\ef`/`\ev`), large objects,
   pager integration, and the remaining client fail-closed options
-  (GSSAPI/OAuth, `load_balance_hosts=random`).
+  (GSSAPI/SSPI/OAuth and pass-through SCRAM keys).
   The extended-query/pipeline family is implemented and validated in W81;
   small meta-commands are implemented and validated in W88; client TLS and
   client completeness are implemented and live-validated in W183/W187.
@@ -1518,3 +1521,67 @@ live-verified on both servers). Evidence
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`.
 Still fail-closed unimplemented: GSSAPI/SSPI/OAuth exchanges and SCRAM
 pass-through keys; x86_64/release artifact and hosted CI not run.
+
+## `load_balance_hosts=random` (W218)
+
+`crates/bin/psql/src/conninfo.rs` now accepts libpq `load_balance_hosts`
+values `disable` (compiled default) and `random`; invalid values (including
+wrong case and explicit empty `load_balance_hosts=`) fail before dialing with
+`invalid load_balance_hosts value: "<v>"`. The option works via conninfo,
+URI query (including comma-separated authority host:port lists), service file
+and `PGLOADBALANCEHOSTS`.
+
+`crates/bin/psql/src/main.rs` follows libpq `connectOptions2`: when effective
+`load_balance_hosts=random`, a connection PRNG is seeded from
+`pg_strong_random` (with libpq-style time/PID/address fallback) and the
+`HostTarget` slots are permuted with libpq's inside-out Fisher-Yates shuffle,
+swapping whole host/hostaddr/port tuples (reading libpq from
+`crates/postgres-18.6-reference/src/interfaces/libpq/fe-connect.c`). The
+shuffle happens once per connection attempt and that order is reused by the
+`prefer-standby` second pass (`whichhost` resets to 0 without reshuffling) and
+by password-prompt retries, matching libpq; `target_session_attrs` mismatches
+still advance through the shuffled list. Resolved TCP address lists for a
+host are also shuffled when `random` is active. Active host/port display,
+error host labels and `\conninfo` continue to report the actual target
+connected. No new external dependencies were added: existing workspace
+`pg_prng` and `pg_strong_random` crates back the shuffle, with a
+seedable/unit-tested `shuffle_hosts` helper and zero new `unsafe`.
+
+Validation (W218): `cargo test --offline --locked -p psql` — **137 unit +
+118 integration** pass. New unit coverage in `main.rs` exercises seeded
+shuffle bijection/tuple pairing/determinism and `disable` identity/order plus
+host/hostaddr/port pairing; `conninfo.rs` unit tests cover conninfo/URI
+parsing, `PGLOADBALANCEHOSTS` default resolution, valid `random`/`disable`
+and invalid/empty rejection. New integration test
+`load_balance_hosts_random_permutes_hosts_and_forms` in `tests/client.rs`
+covers `disable` first-host identity, explicit/env/URI `random`: 32 repeated
+connections each reaching both healthy fake hosts, hostaddr+host pairing,
+`prefer-standby` two-pass semantics with and without a standby under random,
+unreachable-host failover, and invalid/empty conninfo/env/URI rejection
+before dialing. fmt clean; clippy has no new warnings in added code;
+security ratchet passes.
+
+Live validation (W218): Linux arm64 `fast-profile` bundled psql (SHA-256
+`4ba214976d71f0df502f06de9a45ae02323ae27ecb5ba46bbc3f748f20b619e3`)
+built in `w168-arm64-builder:rust1.96` with external cargo-home/target and
+run in disposable `postgres:18 --network none` against two real PG18.7
+clusters on 127.0.0.1 (one read-write, one
+`default_transaction_read_only=on`), comparing bundled and official psql:
+**24/24 PASS** — `disable` conninfo/env always first port (5 attempts each),
+`random` conninfo 60 / env 40 / URI 40 / hostaddr+host list 30 connections
+each per binary all reaching both ports with zero psql errors and no stderr,
+`target_session_attrs=read-only`/`read-write` with `random` (24 each per
+binary) always selecting the matching port, unreachable-port failover 12
+each, and invalid `bogus`/case/empty conninfo + single-host + URI/env errors
+matching official PG18.7 rc/stdout/stderr. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w218-psql-load-random/`
+(`README.md`, `env.txt`, `validate_load_balance.sh`,
+`logs/build-psql.log`, `logs/live-pg18.log`, `build/out/psql`); containers
+removed, build caches deleted after evidencing.
+
+Remaining client gaps after W218: GSSAPI/SSPI/OAuth exchanges and
+pass-through SCRAM keys remain fail-closed; real streaming-standby live
+fixture not run (`prefer-standby` covered by fake multi-host servers and
+live read-only/read-write target attrs); DNS multi-address order shuffle is
+exercised indirectly via hostaddr/host list tests but has no separate
+multi-A DNS live fixture; x86_64/release artifact and hosted CI not run.
