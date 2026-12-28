@@ -5,7 +5,8 @@ Stdlib-only. Validates the Grafana dashboard JSON artifact(s) against the
 metric contracts shipped in this repository:
 
   * deploy/monitoring/alerts.yml            (PromQL alert expressions and node_*/up)
-  * deploy/monitoring/postgres_exporter.yml (SQL-backed pgrust_* metric names)
+  * deploy/monitoring/postgres_exporter.yml (SQL-backed pgrust_* metric names,
+    including W229 diagnostic pgrust_memory_pool_* gauges)
   * deploy/monitoring/metrics_queries.sql   (manual copy cross-check)
   * crates/backend/postmaster/instaux/src/metrics.rs (native /metrics gauges)
   * deploy/monitoring/pgrust_aux_bridge.py  (bridge-only aux timestamps)
@@ -47,6 +48,51 @@ DEFAULT_DASHBOARD = DASHBOARD_DIR / "pgrust-overview.json"
 # named in each comment.
 EXPECTED_SQL_METRICS = {
     # deploy/monitoring/postgres_exporter.yml + metrics_queries.sql
+    "pgrust_connections_current",
+    "pgrust_connections_max",
+    "pgrust_admission_gate_waiters",
+    "pgrust_active_queries_over_60s",
+    "pgrust_checksum_failures_total",
+    "pgrust_replication_lag_seconds",
+    "pgrust_replication_streaming_standbys",
+    "pgrust_replication_expected_standbys",
+    "pgrust_wal_receiver_connected",
+    "pgrust_wal_archiver_failing",
+    # W229 diagnostic Hearth page-pool accounting (optional pgrust_memory_pool
+    # view; W223 schema kind/name/value/source/note). These are dashboard/export
+    # gauges, not alert-contract metrics.
+    "pgrust_memory_pool_pool_allocates",
+    "pgrust_memory_pool_pool_on",
+    "pgrust_memory_pool_hearth_default",
+    "pgrust_memory_pool_global_build",
+    "pgrust_memory_pool_claimed_bytes",
+    "pgrust_memory_pool_warm_free_bytes",
+    "pgrust_memory_pool_lazy_committed_bytes",
+    "pgrust_memory_pool_in_use_total_bytes",
+    "pgrust_memory_pool_moved_vmas_bytes",
+    "pgrust_memory_pool_warm_target_bytes",
+    "pgrust_memory_pool_idle_tail_default",
+    "pgrust_memory_pool_idle_tail_switch",
+    "pgrust_memory_pool_idle_tail_active",
+    "pgrust_memory_pool_idle_tail_cuts_total",
+    "pgrust_memory_pool_idle_tail_runs_total",
+    "pgrust_memory_pool_idle_tail_bytes_total",
+    "pgrust_memory_pool_idle_tail_defers_total",
+    "pgrust_memory_pool_idle_tail_splits_total",
+    "pgrust_memory_pool_idle_tail_stops_total",
+    "pgrust_memory_pool_idle_tail_ns_total",
+    "pgrust_memory_pool_idle_tail_max_ns",
+    "pgrust_memory_pool_resident_bytes",
+    "pgrust_memory_pool_resident_age_ms",
+    "pgrust_memory_pool_warm_bytes",
+    "pgrust_memory_pool_in_use_bytes",
+    "pgrust_memory_pool_allocator_info",
+}
+
+EXPECTED_SQL_ALERT_METRICS = {
+    # The 10 original alert-contract SQL metrics must remain referenced by
+    # alerts.yml. The W229 pgrust_memory_pool_* diagnostics are dashboard/export
+    # only (no new alert rule or threshold is shipped).
     "pgrust_connections_current",
     "pgrust_connections_max",
     "pgrust_admission_gate_waiters",
@@ -306,6 +352,11 @@ def build_contract(monitoring: Path = MONITORING, root: Path = ROOT) -> dict:
             "postgres_exporter.yml SQL metric set drifted: missing=%s extra=%s"
             % (sorted(EXPECTED_SQL_METRICS - sql), sorted(sql - EXPECTED_SQL_METRICS))
         )
+    if not EXPECTED_SQL_ALERT_METRICS <= sql:
+        raise ContractError(
+            "alert-contract SQL metrics missing from exporter: %s"
+            % sorted(EXPECTED_SQL_ALERT_METRICS - sql)
+        )
     sql_doc = _read(monitoring / "metrics_queries.sql")
     missing_doc = sorted(name for name in sql if name not in sql_doc)
     if missing_doc:
@@ -313,6 +364,11 @@ def build_contract(monitoring: Path = MONITORING, root: Path = ROOT) -> dict:
     queries_sql = _read(monitoring / "queries.sql")
     if "pg_stat_activity" not in queries_sql or "pg_stat_replication" not in queries_sql:
         raise ContractError("queries.sql no longer contains expected observability queries")
+    if "pgrust_memory_pool" not in queries_sql:
+        raise ContractError("queries.sql no longer contains the W223/W229 pgrust_memory_pool query")
+    exporter_yaml = _read(monitoring / "postgres_exporter.yml")
+    if "FROM pgrust_memory_pool" not in exporter_yaml:
+        raise ContractError("postgres_exporter.yml no longer queries pgrust_memory_pool")
 
     alert_metrics, alert_exprs = parse_alert_metrics(monitoring / "alerts.yml")
     missing_node = sorted(EXPECTED_NODE_METRICS - alert_metrics)
@@ -320,8 +376,9 @@ def build_contract(monitoring: Path = MONITORING, root: Path = ROOT) -> dict:
         raise ContractError("alerts.yml no longer references expected node metrics: %s" % missing_node)
     if "up" not in alert_metrics:
         raise ContractError("alerts.yml no longer references up metric")
-    # Every SQL contract metric should be referenced by alerts.yml.
-    missing_alert_sql = sorted(sql - alert_metrics)
+    # Every alert-contract SQL metric should be referenced by alerts.yml.
+    # W229 diagnostic memory-pool gauges are intentionally export/dashboard only.
+    missing_alert_sql = sorted(EXPECTED_SQL_ALERT_METRICS - alert_metrics)
     if missing_alert_sql:
         raise ContractError("alerts.yml no longer references SQL metrics: %s" % missing_alert_sql)
 
@@ -630,7 +687,8 @@ def validate_dashboard(
                     % (pid, ref, unknown, expr)
                 )
 
-    # Required dashboard coverage: SQL (10), native aux (29), watcher (26).
+    # Required dashboard coverage: SQL (36: 10 alert + 26 W229 pool diagnostic),
+    # native aux (29), watcher (26).
     for label, required in (
         ("postgres_exporter SQL", contract["sql"]),
         ("native instance_aux /metrics", contract["native"]),
@@ -766,6 +824,16 @@ def run_self_test() -> int:
         out.write_text(json.dumps(base), encoding="utf-8")
 
     expect_failure("missing required native metric", missing_metrics)
+
+    # Missing W229 memory pool metric coverage: drop the pool bytes panel.
+    def missing_pool_metrics(base, out: Path):
+        base["panels"] = [
+            p for p in base["panels"]
+            if p.get("title") != "Memory pool bytes"
+        ]
+        out.write_text(json.dumps(base), encoding="utf-8")
+
+    expect_failure("missing required memory pool metric", missing_pool_metrics)
 
     print("monitoring dashboards self-test: %d passed, %d failed" % (passed, len(failures)))
     for fail in failures:

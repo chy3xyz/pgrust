@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "pgrust observability overview (W217): SQL contract via postgres_exporter, watcher textfile via node_exporter, optional opt-in instance_aux mTLS /metrics, host capacity, replication and TLS/backup/drill health. Static-validated dashboard; see deploy/monitoring/dashboards/README.md and docs/runbooks/observability.md. Contains no secrets and no hardcoded datasource credentials.",
+  "description": "pgrust observability overview (W217/W229): SQL contract via postgres_exporter (including W229 optional Hearth memory pool gauges from pgrust_memory_pool), watcher textfile via node_exporter, optional opt-in instance_aux mTLS /metrics, host capacity, replication and TLS/backup/drill health. Static-validated dashboard; see deploy/monitoring/dashboards/README.md and docs/runbooks/observability.md. Contains no secrets and no hardcoded datasource credentials.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -4497,6 +4497,1014 @@
         "textMode": "auto",
         "wideLayout": true
       }
+    },
+    {
+      "id": 54,
+      "type": "row",
+      "title": "Hearth memory pool (W229, optional pgrust_memory_pool view)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 151
+      },
+      "panels": []
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Memory pool bytes",
+      "description": "Diagnostic Hearth page-pool accounting from postgres_exporter query pgrust_memory_pool (optional view scripts/memory-broker-views.sql, OID 9082, W223). claimed_bytes is RAM claimed from the OS and not yet released; warm_free_bytes is the free pool kept warm (see warm split panel); in_use_total_bytes is live bytes summed over per-tag pgrust_memory_pool_in_use_bytes; lazy_committed_bytes is committed live lazy-span bytes; resident_bytes is present-less-metadata from the last purger sweep (series absent before the first sweep or when pool is off); warm_target_bytes is the claimer's current target; moved_vmas_bytes are pool superpages moved into the frame zone. No alert rule consumes these gauges.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 152
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_claimed_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "claimed {{instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_warm_free_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "warm free {{instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_in_use_total_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "in use total {{instance}}",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_lazy_committed_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "lazy committed {{instance}}",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_resident_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "resident (last sweep) {{instance}}",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_warm_target_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "warm target {{instance}}",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_moved_vmas_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "moved vmas {{instance}}",
+          "refId": "G"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 56,
+      "type": "timeseries",
+      "title": "Memory pool warm free split",
+      "description": "pgrust_memory_pool_warm_bytes{part} from postgres_exporter query pgrust_memory_pool_warm: zero + dirty + central + shelved + dead + stranded + parked + waste equals warm_free_bytes; dead includes warm lazy spans' pages and stranded covers free runs in partly used superpages. High warm retention is the steady RSS/MB-per-conn signal described in docs/production/connection-memory-analysis.md.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 152
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_warm_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{part}} {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 57,
+      "type": "timeseries",
+      "title": "Memory pool in-use by tag (top 10)",
+      "description": "pgrust_memory_pool_in_use_bytes{tag} from postgres_exporter query pgrust_memory_pool_in_use: live pool bytes for the 16 bounded Hearth tags (other, mcx, region, program, op, claim, build, part, dict, cond, l2, small, frame, buffer, heap, cache). Sum over tags equals pgrust_memory_pool_in_use_total_bytes. Panel shows the top 10 series for readability.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 160
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, pgrust_memory_pool_in_use_bytes{job=~\"$job\", instance=~\"$instance\"})",
+          "legendFormat": "{{tag}} {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 58,
+      "type": "timeseries",
+      "title": "Memory pool state & build flags",
+      "description": "pgrust_memory_pool_pool_allocates (PoolAlloc/Hearth serving the process), pgrust_memory_pool_pool_on (pool reservation initialized and on), pgrust_memory_pool_hearth_default (per-architecture Hearth default) and pgrust_memory_pool_global_build (binary compiled pagepool-global). 1 = on/true, 0 = off/false; the pool off reports zeros/off rows.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 160
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_pool_allocates{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "pool allocates {{instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_pool_on{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "pool on {{instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_hearth_default{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "hearth default {{instance}}",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_global_build{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "global build {{instance}}",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 59,
+      "type": "timeseries",
+      "title": "Idle-tail flags",
+      "description": "pgrust_memory_pool_idle_tail_default (Linux Hearth default for PGRUST_POOL_IDLE_TAIL), pgrust_memory_pool_idle_tail_switch (PGRUST_POOL_IDLE_TAIL as read by the pool) and pgrust_memory_pool_idle_tail_active (pool on and switch on). 1 = on/true. When active, idle tail cuts return resident pool bytes to the OS, reducing the per-connection retained pool (~1 MB/conn observation in W64/W128).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 168
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_default{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "default {{instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_switch{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "switch {{instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_active{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "active {{instance}}",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 60,
+      "type": "timeseries",
+      "title": "Idle-tail bytes, runs & cuts (cumulative)",
+      "description": "Cumulative idle-tail counters from postgres_exporter query pgrust_memory_pool: idle_tail_bytes_total is resident bytes returned to the OS by idle tail cuts, idle_tail_runs_total is small runs whose tail pages cuts gave back, and idle_tail_cuts_total is tail-cut passes. Exported as gauges with _total names; values are cumulative since server start and reset only on restart. A flat line while idle_tail_active=1 can be normal when no pool tails are idle.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 168
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_bytes_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "bytes returned {{instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_runs_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "runs {{instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_cuts_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "cuts {{instance}}",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 61,
+      "type": "timeseries",
+      "title": "Idle-tail work counters & time",
+      "description": "Cumulative idle-tail work from postgres_exporter query pgrust_memory_pool: idle_tail_defers_total (cuts deferred while purger splits a huge folio), idle_tail_splits_total (purger splits made for idle cuts), idle_tail_stops_total (cuts stopped at their time budget with runs left), idle_tail_ns_total (total nanoseconds in idle cuts) and idle_tail_max_ns (longest single cut). Cumulative since server start; exported as gauges.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 168
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_defers_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "defers {{instance}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_splits_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "splits {{instance}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_stops_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "stops {{instance}}",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_ns_total{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "ns total {{instance}}",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_idle_tail_max_ns{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "max ns {{instance}}",
+          "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 62,
+      "type": "stat",
+      "title": "Memory pool allocator",
+      "description": "pgrust_memory_pool_allocator_info from postgres_exporter query pgrust_memory_pool_allocator; the allocator label is hearth (the page pool) or mimalloc (hatch). Text allocator_env/allocator_env_unknown rows stay in pgrust_memory_pool for psql/queries.sql and are not exported as labels.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 176
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_allocator_info{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{allocator}} {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 63,
+      "type": "timeseries",
+      "title": "Resident sweep age",
+      "description": "pgrust_memory_pool_resident_age_ms from postgres_exporter query pgrust_memory_pool_resident: age in milliseconds of the last published present sweep used for resident_bytes. The series is absent before the first sweep and when the pool is off (NULL rows are not emitted).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 176
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "pgrust_memory_pool_resident_age_ms{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "resident sweep age {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 64,
+      "type": "stat",
+      "title": "Warm free share of claimed bytes",
+      "description": "100 * pgrust_memory_pool_warm_free_bytes / pgrust_memory_pool_claimed_bytes (clamped denominator). A high share means most claimed pool RAM is free but kept warm; pair with resident_bytes and pgrust_memory_pool_idle_tail_active to interpret retention per connection. Diagnostic only; no alert rule or threshold contract.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 176
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "100 * pgrust_memory_pool_warm_free_bytes{job=~\"$job\", instance=~\"$instance\"} / clamp_min(pgrust_memory_pool_claimed_bytes{job=~\"$job\", instance=~\"$instance\"}, 1)",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      }
     }
   ],
   "refresh": "30s",
@@ -4756,6 +5764,6 @@
   "timezone": "browser",
   "title": "pgrust Observability Overview",
   "uid": "pgrust-overview",
-  "version": 1,
+  "version": 2,
   "weekStart": ""
 }

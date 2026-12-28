@@ -821,3 +821,93 @@ artifacts under `deploy/monitoring/dashboards/`:
   deployment concerns. Dashboard panels intentionally show "No data" when an
   optional source (aux mTLS, standbys, admission-stats NOTICE schedule, drill
   reports) is not deployed.
+
+## W229 Hearth memory-pool metrics + dashboard row: static validation (2026-12-28)
+
+Status: **static validation PASS; no live postgres_exporter/Prometheus/Grafana
+scrape or render**. W229 surfaces the W223 `pgrust_memory_pool` SQL accounting
+through the W217 monitoring contract:
+
+- **postgres_exporter custom queries:** `deploy/monitoring/postgres_exporter.yml`
+  / `deploy/monitoring/metrics_queries.sql` add five diagnostic query keys
+  (`pgrust_memory_pool`, `pgrust_memory_pool_resident`,
+  `pgrust_memory_pool_warm`, `pgrust_memory_pool_in_use`,
+  `pgrust_memory_pool_allocator`) producing 26 gauges:
+  `pgrust_memory_pool_{pool_allocates,pool_on,hearth_default,global_build,
+  claimed_bytes,warm_free_bytes,lazy_committed_bytes,in_use_total_bytes,
+  moved_vmas_bytes,warm_target_bytes,idle_tail_default,idle_tail_switch,
+  idle_tail_active,idle_tail_cuts_total,idle_tail_runs_total,
+  idle_tail_bytes_total,idle_tail_defers_total,idle_tail_splits_total,
+  idle_tail_stops_total,idle_tail_ns_total,idle_tail_max_ns,resident_bytes,
+  resident_age_ms,warm_bytes{part},in_use_bytes{tag},allocator_info{allocator}}`.
+  Values are pivoted from view rows `kind/name/value/source/note` with
+  non-numeric allocator rows excluded; resident metrics are emitted only when
+  non-NULL (`HAVING COUNT(*) > 0`), so they are absent before the first present
+  sweep/pool-off rather than fabricated zero. **Requires** a superuser to apply
+  `scripts/memory-broker-views.sql` (`pgrust_memory_pool` view, OID 9082) before
+  the queries can return samples. The 10 existing alert-contract SQL metrics
+  are unchanged and no new alert rule/threshold was added; the validator's
+  alert-reference gate still requires those 10 in `alerts.yml` and treats the
+  26 W229 gauges as dashboard/export diagnostics.
+- **Grafana dashboard:** `deploy/monitoring/dashboards/pgrust-overview.json`
+  (`version` 2, `schemaVersion` 39) now has 64 panel entries (6 rows + 58
+  stat/timeseries panels, 105 PromQL targets, 8 template variables, 101 metric
+  tokens = all allowed contract metrics). New row id 54 "Hearth memory pool
+  (W229, optional pgrust_memory_pool view)" adds panels 55-64: memory pool
+  bytes (claimed/warm_free/in_use_total/lazy_committed/resident/warm_target/
+  moved_vmas), warm-free split by `part`, in-use top-10 tags, pool state/build
+  flags, idle-tail flags, cumulative idle-tail bytes/runs/cuts, idle-tail work
+  counters/time, allocator info, resident sweep age, and warm-free share of
+  claimed bytes (diagnostic visual only). Descriptions explain claimed vs warm/
+  in-use/resident and the ~1 MB/conn retained-pool / idle-tail interpretation.
+- **Validator/contract updates:** `scripts/ops/test_monitoring_dashboards.py`
+  expects 36 SQL metrics (10 alert + 26 W229 diagnostics), requires the 10
+  alert-contract SQL metrics in `alerts.yml`, requires `pgrust_memory_pool` in
+  `queries.sql` and `FROM pgrust_memory_pool` in the exporter YAML, covers all
+  36 SQL + 29 native aux + 26 watcher + 2 bridge-only metrics, adds a 10th
+  fail-closed self-test mutation (missing memory-pool metric coverage), and
+  still reports explicit `promtool: SKIP (promtool not available locally)`.
+  `deploy/monitoring/tests/test_dashboards.py` asserts `sql_metrics=36`,
+  `panel_count>=64`, `target_count>=105`, `metrics_used=101`, all 12 key pool
+  metrics covered, and exporter/manual/`queries.sql` mirror content.
+- **Validation commands (W229 run):**
+  - `python3 scripts/ops/test_monitoring_dashboards.py --json` — **PASS**,
+    contract `sql=36 native_aux=29 bridge_only=2 watcher=26 alert_exprs=39
+    allowed=101`, dashboard `panels=64 targets=105 metrics=101`,
+    `promtool: SKIP (promtool not available locally)`.
+  - `python3 scripts/ops/test_monitoring_dashboards.py --self-test` —
+    **10 passed, 0 failed**.
+  - Cached digest-pinned `prom/prometheus@sha256:a6f2ddb4...` `promtool check
+    rules` on the generated 105-expression dashboard rule file —
+    **`SUCCESS: 105 rules found`** (container-only additional check).
+  - `python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v`
+    — **16 tests OK** (includes new W229 exporter/mirror test).
+  - `bash scripts/ops/test_observability_live_drill.sh` — **13 passed, 0
+    failed** (alerts.yml remains 39 rules; offline drill contract unchanged).
+  - `python3 scripts/ops/test_memory_views.py` — **OK (89 checks; 13 functions,
+    13 views, 19 settings switches)** (W223 SQL/Rust contract unchanged).
+  - Native PostgreSQL 18 disposable SQL smoke (`postgres:18` cached digest,
+    `--network none`, mock `pgrust_memory_pool` table with the W223
+    `kind/name/value/source/note` shape and pool-on/off fixtures): all five
+    exported queries execute; pool-on asserts scalar/subquery values, warm
+    split 8 parts summing to warm_free, 16 in-use tags summing to in_use_total,
+    resident rows present; pool-off/mimalloc asserts zeros/off, resident absent
+    when NULL, allocator=mimalloc. **SQL_SMOKE_ON_OK / SQL_SMOKE_OFF_OK**
+    (`sql-smoke-pg18.log`; native PG18 maturity check only — not live pgrust).
+  - `scripts/ci/verify-all.sh --lane doc-paths`, `--lane script-lint`,
+    `--lane security-ratchet` — **PASS** (no `verify-all.sh`/workflow edits).
+- **Evidence:**
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w229-memory-pool-metrics/`
+  (`README.md`, validator logs/JSON, `--self-test` log, unittest log, shell
+  test log, W223 memory-views log, promtool container log, metric inventory,
+  gate logs, `sha256sums.txt`).
+- **Remaining gaps after W229:** static validation only — no live
+  `postgres_exporter`/Prometheus/Grafana scrape or dashboard render, no live
+  Linux SQL execution of the new pool queries; the optional
+  `pgrust_memory_pool` view must be applied by a superuser before pool metrics
+  appear; no new alert rule/threshold was added (pool panels are diagnostic);
+  observability only — no ≤1 MB/conn reduction (W123/W128 still ~1.08–1.26
+  MB/conn), no per-connection live/stack reduction; mimalloc-specific fields
+  remain limited (Hearth fields zero/off under mimalloc); non-pool memory views
+  (budget/broker/ladder/settings) are still not dashboarded; multi-host/
+  clean-host/x86_64/hosted CI remain open.

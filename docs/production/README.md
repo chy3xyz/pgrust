@@ -1720,3 +1720,35 @@ evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w223-hearth-memory-observ
 Remaining: ≤1 MB/conn still unmet (W123/W128 ~1.08–1.26 MB/conn), no
 per-connection live/stack reduction, mimalloc fields still mimalloc-specific,
 no live Linux SQL/memctx execution in W223, no exporter metric/dashboard panel.
+
+## W229 Hearth memory-pool metrics + dashboard (2026-12-28)
+
+Surfaced the W223 `pgrust_memory_pool` SQL accounting through the monitoring
+stack: `deploy/monitoring/postgres_exporter.yml`/`metrics_queries.sql` export
+26 diagnostic `pgrust_memory_pool_*` gauges (claimed/warm_free/lazy_committed/
+in_use_total/resident/warm_target/moved_vmas bytes, warm split by `part`,
+in-use by `tag`, pool/build/idle-tail flags, cumulative idle-tail counters,
+allocator info, resident age) from the optional view (superuser applies
+`scripts/memory-broker-views.sql` first; resident series absent before the
+first sweep; 10 original alert-contract SQL metrics unchanged and no new alert
+rule); `deploy/monitoring/dashboards/pgrust-overview.json` gains the Hearth
+memory-pool row (10 panels, ids 55-64; 64 entries / 6 rows / 58 panels / 105
+targets / 101 metric tokens) with claimed/warm/in-use/resident and idle-tail
+interpretation; validator covers 36 SQL names (10 alert + 26 diagnostics) plus
+`pgrust_memory_pool` query checks and a 10th self-test mutation; dashboard
+README/runbook/connection-memory-analysis/live-results and
+`deploy/monitoring/README.md` updated; tests in
+`deploy/monitoring/tests/test_dashboards.py` updated. Validation: validator
+PASS (`sql=36 allowed=101`), self-test 10/0, 16 unittest tests OK, offline
+live-drill self-test 13/13, `test_memory_views.py` 89 checks OK, cached
+digest-pinned `promtool check rules` 105/105 `SUCCESS: 105 rules found`,
+native PG18 disposable SQL smoke over the extracted queries/mock W223 table
+`SQL_SMOKE_ON_OK`/`SQL_SMOKE_OFF_OK`, doc-paths/script-lint/security-ratchet
+PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w229-memory-pool-metrics/`.
+Remaining gaps: static validation only (no live exporter/Prometheus/Grafana
+scrape/render or SQL view run); optional view must be applied; pool panels are
+diagnostic with no alert rule; no ≤1 MB/conn reduction (W123/W128 ~1.08–1.26
+MB/conn) and no per-connection live/stack reduction; mimalloc-specific fields
+remain limited; non-pool memory views not dashboarded; multi-host/clean-host/
+x86_64/hosted CI open.

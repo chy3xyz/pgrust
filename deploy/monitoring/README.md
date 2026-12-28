@@ -25,11 +25,11 @@ not yet run):
 | `alertmanager_webhook_receiver.py` | Stdlib loopback webhook receiver used **only** by the live drill to capture Alertmanager payloads to a JSONL evidence file. Not a production receiver. |
 | `pgrust-watcher.service`, `pgrust-watcher.timer` | Example systemd oneshot service + 30s timer for the watcher. |
 | `pgrust-aux-bridge.service`, `pgrust-aux-bridge.timer` | Example systemd oneshot service + 15s timer for the mTLS aux bridge. |
-| `dashboards/pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39; W217): 53 panel entries (5 rows + 48 stat/timeseries panels, 78 PromQL targets), 8 template variables, covering all 10 SQL contract metrics, all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, host capacity, and `up`. No secrets/hardcoded datasource uid. |
+| `dashboards/pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39; W217, W229 memory-pool row): 64 panel entries (6 rows + 58 stat/timeseries panels, 105 PromQL targets), 8 template variables, covering all 36 SQL metrics (10 alert contract + 26 W229 diagnostic `pgrust_memory_pool_*`), all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, host capacity, and `up`. No secrets/hardcoded datasource uid. |
 | `dashboards/dashboards-provisioning.yaml` | Example Grafana file-provisioning provider (path `/var/lib/grafana/dashboards/pgrust`; no credentials). |
 | `dashboards/README.md` | Dashboard scrape/job label assumptions, variables, metric-to-panel/alert mapping, provisioning/import steps, validation, limits. |
 | `tests/test_monitoring.py` | Stdlib unittest regression suite (fixture + local mTLS mock HTTPS server + watcher fixture/log + healthcheck process-selection tests). |
-| `tests/test_dashboards.py` | Stdlib unittest wrapper invoking the W217 dashboard validator and its fail-closed self-tests. |
+| `tests/test_dashboards.py` | Stdlib unittest wrapper invoking the W217 dashboard validator and its fail-closed self-tests, plus W229 memory-pool metric/query mirror checks. |
 | `tests/alerts_unit_tests.yml` | `promtool test rules` cases for all 39 alert expressions/labels/severities/annotations plus a healthy no-alert baseline (W178). |
 | `alerts.yml` | Prometheus alert rules with source/availability comments. |
 | `queries.sql` | Broader read-only observability SQL for `psql` / evidence capture. |
@@ -58,12 +58,14 @@ filesystem/memory/systemd alert rules).
 > under `dashboards/` with a deterministic stdlib validator
 > (`scripts/ops/test_monitoring_dashboards.py`) that checks JSON/schema/layout,
 > datasource and template-variable references, every metric/expression against
-> the parsed source contracts (10 SQL, 29 native aux, 26 watcher + bridge
-> timestamps, `node_*`/`up` from alerts), full contract coverage, secret-like
-> content, and optional `promtool check rules`; it was validated statically
-> only (no live Grafana server/render). Run the same checks on your scratch
-> server before depending on deployment-specific privileges, replication, or
-> optional views.
+> the parsed source contracts (36 SQL = 10 alert + 26 W229 diagnostic pool
+> metrics, 29 native aux, 26 watcher + bridge timestamps, `node_*`/`up` from
+> alerts), full contract coverage, secret-like content, and optional
+> `promtool check rules`. W229 added the Hearth memory-pool row to the
+> dashboard and the `pgrust_memory_pool_*` exporter queries (static validation
+> only; no live `postgres_exporter`/Prometheus/Grafana scrape in W229). Run
+> the same checks on your scratch server before depending on
+> deployment-specific privileges, replication, or optional views.
 
 ---
 
@@ -86,6 +88,7 @@ the default prefix the exposed names match `alerts.yml` exactly:
 | `PgrustReplicationBroken` | `pgrust_replication_streaming_standbys`, `pgrust_replication_expected_standbys` | `pgrust_replication`: streaming standby count, literal expected count |
 | `PgrustWalReceiverDown` | `pgrust_wal_receiver_connected` | `pgrust_wal_receiver`: only emitted on a standby |
 | `PgrustWalArchiverFailing` | `pgrust_wal_archiver_failing` | `pgrust_wal_archiver`: `pg_stat_archiver` vs `archive_mode` |
+| *none (diagnostic, W229)* | `pgrust_memory_pool_{pool_allocates,pool_on,hearth_default,global_build,claimed_bytes,warm_free_bytes,lazy_committed_bytes,in_use_total_bytes,moved_vmas_bytes,warm_target_bytes,idle_tail_default,idle_tail_switch,idle_tail_active,idle_tail_cuts_total,idle_tail_runs_total,idle_tail_bytes_total,idle_tail_defers_total,idle_tail_splits_total,idle_tail_stops_total,idle_tail_ns_total,idle_tail_max_ns}` | `pgrust_memory_pool`: pivoted from optional view rows (`kind/name/value/source/note`; pool/warm/idle_tail/allocator flags) |
 
 Notes:
 
@@ -113,14 +116,30 @@ Notes:
 - `pgrust_wal_receiver_connected` emits no row on a primary (the SQL is gated
   on `pg_is_in_recovery()`), so `PgrustWalReceiverDown` does not false-fire on
   a primary. `conninfo` is never selected.
-- Optional memory/pool SQL views are not exporter metrics and have no alert
-  or dashboard panel: after a superuser applies `scripts/memory-broker-views.sql`
-  once per database, query `pgrust_memory_settings` (now including
-  `pool_idle_tail` / `pool_peak_release`), `pgrust_memory_pool` (W223 Hearth
-  page-pool allocator/warm/claimed/in-use/resident/idle-tail rows) and the
-  other broker/ladder views from `deploy/monitoring/queries.sql` §11 (psql or
-  incident evidence). `postgres_exporter.yml`/`metrics_queries.sql` and the
-  W217 dashboard contracts are unchanged; `pgrust: memctx` also appends bounded
+- **W229 Hearth pool metrics are diagnostic and require the optional view.**
+  A superuser must apply `scripts/memory-broker-views.sql` once per database
+  (it drops/recreates the views, including `pgrust_memory_pool`, W223 OID
+  9082) before the `pgrust_memory_pool*` exporter queries return samples; if
+  the view is absent those queries error and their metrics are absent (apply
+  the script first, or remove the `pgrust_memory_pool*` keys from a copy of
+  `postgres_exporter.yml`). The 26 exported diagnostic metric names are:
+  `pgrust_memory_pool_claimed_bytes`, `_warm_free_bytes`,
+  `_lazy_committed_bytes`, `_in_use_total_bytes`, `_moved_vmas_bytes`,
+  `_warm_target_bytes`, `_pool_allocates`, `_pool_on`, `_hearth_default`,
+  `_global_build`, `_idle_tail_default`, `_idle_tail_switch`,
+  `_idle_tail_active`, `_idle_tail_cuts_total`, `_idle_tail_runs_total`,
+  `_idle_tail_bytes_total`, `_idle_tail_defers_total`, `_idle_tail_splits_total`,
+  `_idle_tail_stops_total`, `_idle_tail_ns_total`, `_idle_tail_max_ns`,
+  `_resident_bytes`, `_resident_age_ms`, `_warm_bytes{part}`,
+  `_in_use_bytes{tag}`, and `_allocator_info{allocator}` (all prefixed
+  `pgrust_memory_pool`). `resident_bytes`/`resident_age_ms` are absent before
+  the first present sweep and when the pool is off (NULL rows are filtered, not
+  emitted as zero). Idle-tail `_total` gauges are cumulative since server
+  start; there are no new alert rules/thresholds for these diagnostics (the 10
+  original alert-contract SQL metrics are unchanged). Other optional
+  memory views (`pgrust_memory_budget`, `..._broker`, `..._accounts`,
+  `..._ladder`, `pgrust_memory_settings`) remain psql/evidence queries in
+  `deploy/monitoring/queries.sql` §11; `pgrust: memctx` also appends bounded
   `memctx: pool ...` NOTICE lines for direct psql checks.
 
 ### 1.2 Watcher (`pgrust_metrics_watcher.sh` / `.py`)
@@ -284,7 +303,9 @@ secrets). There are no remaining `CONTRACT-UNAVAILABLE` alert rules in
    `pgrust_admission_gate_waiters`, `pgrust_active_queries_over_60s`,
    `pgrust_checksum_failures_total`, `pgrust_replication_*`,
    `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing` (subject to
-   privileges/standby/checksum availability). To confirm the custom query file
+   privileges/standby/checksum availability), plus the W229
+   `pgrust_memory_pool_*` diagnostics only after `scripts/memory-broker-views.sql`
+   is applied. To confirm the custom query file
    loaded without errors, check
    `pg_exporter_user_queries_load_error{filename="..."} 0` (v0.21.1 name; 1
    means parse/load error). `promtool check metrics` lints all emulated `pg_*`
@@ -717,14 +738,38 @@ metric/alert mapping, thresholds, provisioning, limits) are in
   `postgres_exporter.yml`/`metrics_queries.sql`,
   `crates/backend/postmaster/instaux/src/metrics.rs`,
   `pgrust_aux_bridge.py`, and `pgrust_metrics_watcher.py`, and requires all
-  10 SQL, 29 native aux, 26 watcher, and 2 bridge timestamp metrics to be
-  covered. `tests/test_dashboards.py` runs it in the existing
-  `deploy/monitoring/tests` unittest discovery.
-- **Limits:** static validation only in W217; no live Grafana server,
-  datasource provisioning, rendering/screenshot, or browser run; no recording
-  rules; optional `queries.sql` extension/memory-broker panels not included;
-  metrics stay absent (panels show No data) until the corresponding exporter,
-  textfile/aux/mTLS source and report wiring are deployed.
+  **36 SQL** (10 alert contract + 26 W229 diagnostic pool metrics), 29 native
+  aux, 26 watcher, and 2 bridge timestamp metrics to be covered.
+  `tests/test_dashboards.py` runs it in the existing
+  `deploy/monitoring/tests` unittest discovery and checks the W229
+  exporter/mirror SQL contract.
+- **W229 memory-pool row:** `Hearth memory pool (W229, optional
+  pgrust_memory_pool view)` adds 10 panels (ids 55-64) covering claimed/warm/
+  in-use/lazy/resident/warm-target/moved-vmas bytes, warm-free split by
+  `part`, in-use top tags, pool/allocator/build/idle-tail flags, idle-tail
+  release/work counters, allocator info, resident sweep age, and warm-free
+  share of claimed bytes. Interpretation: `claimed_bytes` is OS-claimed pool
+  RAM, `warm_free_bytes` is free-but-retained pool memory (split by `part`),
+  `in_use_total_bytes` is live tagged bytes (sum of `in_use_bytes{tag}`),
+  `resident_bytes` is present-less-metadata from the most recent purger sweep
+  (age in `resident_age_ms`). The ~1 MB/conn retention discussed in
+  `docs/production/connection-memory-analysis.md` shows up as high
+  `warm_free_bytes`/`claimed_bytes` and `resident_bytes` with
+  `idle_tail_active` 1; idle-tail cuts increment `idle_tail_*_total` and
+  return resident bytes (W64/W128: `PGRUST_POOL_IDLE_TAIL=1` cut ~0.94 MB/conn
+  at 500 connections; ≤1 MB/conn target is still unmet). Under mimalloc
+  (`allocator="mimalloc"`, `pool_allocates=0`) Hearth fields are zeros/off and
+  resident series are absent; remaining mimalloc-specific fields are not
+  covered by this row.
+- **Limits:** static validation only in W217/W229; no live Grafana server,
+  datasource provisioning, rendering/screenshot, or browser run; no live
+  `postgres_exporter`/Prometheus scrape of the W229 metrics; no recording
+  rules; optional extension/non-pool memory-broker panels (budget/broker/
+  ladder/settings) still not dashboarded; metrics stay absent (panels show No
+  data) until the corresponding exporter, textfile/aux/mTLS source, report
+  wiring, and (for the pool row) `scripts/memory-broker-views.sql` are
+  deployed. Pool gauges are diagnostic only (no alert rule/severity/threshold
+  contract); mimalloc-specific fields remain limited.
 
 ---
 
@@ -911,3 +956,12 @@ commands are in `docs/production/observability-live-results.md`.
   `--no-collector.*` or `--disable-default-metrics` if you want only custom
   queries (note `pg_exporter_user_queries_load_error` then still reports load
   errors).
+- **W229 pool metrics need the optional view and were statically validated
+  only.** Apply `scripts/memory-broker-views.sql` as superuser before the
+  `pgrust_memory_pool*` queries can return samples; no live
+  `postgres_exporter`/Prometheus/Grafana scrape or dashboard render was run in
+  W229. No new alert rules were added for the pool gauges. The dashboard
+  covers Hearth pool fields only; mimalloc-specific fields remain
+  mimalloc-specific/limited, and the ≤1 MB/conn target is not reduced or
+  claimed by this observability work. Multi-host, clean-host, x86_64, and
+  hosted CI validation remain open.

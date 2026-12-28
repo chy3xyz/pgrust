@@ -4222,3 +4222,36 @@ mimalloc-specific; no live Linux server run / live SQL view execution in W223.
   reports/history local files; timer firing not exercised on a systemd host;
   no x86_64/hosted CI/scale RTO-RPO SLA; existing
   `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` unchanged.
+
+## W229 Hearth memory-pool metrics + dashboard (2026-12-28)
+
+Added production observability for the W223 Hearth page-pool SQL accounting
+without Rust behavior changes: `deploy/monitoring/postgres_exporter.yml` and
+`metrics_queries.sql` now export 26 diagnostic `pgrust_memory_pool_*` gauges
+from the optional `pgrust_memory_pool` view (pool bytes/flags, warm split by
+`part`, in-use bytes by `tag`, idle-tail active/counters/times, resident
+bytes/age via non-NULL-guarded query, allocator info label; 10 existing
+alert-contract SQL metrics preserved, no new alert rule/threshold);
+`deploy/monitoring/dashboards/pgrust-overview.json` adds a Hearth memory-pool
+row (10 panels, ids 55-64; dashboard now 64 entries / 6 rows / 58 panels / 105
+targets / 101 metrics) with interpretation notes; `scripts/ops/test_monitoring_dashboards.py` covers 36 SQL (10 alert + 26 diagnostic),
+requires `pgrust_memory_pool` in queries.sql/exporter YAML, and has a 10th
+self-test mutation; `deploy/monitoring/tests/test_dashboards.py` asserts the new
+counts/coverage/mirror; `deploy/monitoring/queries.sql`/READMEs,
+`docs/runbooks/observability.md`, connection-memory-analysis, and W229 live
+results updated. Validation: dashboard validator PASS (`contract sql=36
+allowed=101`, `panels=64 targets=105 metrics=101`), self-test 10/0, unittest
+discovery 16 OK, offline live-drill self-test 13/13, `test_memory_views.py`
+89 checks OK, cached digest-pinned `promtool check rules` on 105 generated
+dashboard expressions `SUCCESS: 105 rules found`, native PostgreSQL 18
+disposable SQL smoke over the five extracted queries with a mock W223-shaped
+table (pool-on/off fixtures, resident NULL absence) `SQL_SMOKE_ON_OK`/
+`SQL_SMOKE_OFF_OK`, doc-paths/script-lint/security-ratchet PASS. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w229-memory-pool-metrics/`.
+**Honest gaps:** static validation only (no live `postgres_exporter`/
+Prometheus/Grafana scrape or render, no live SQL view execution); view is
+optional and must be applied by superuser; pool metrics are diagnostic (no
+alert rule); no ≤1 MB/conn reduction (~1.08–1.26 MB/conn W123/W128 unchanged),
+no per-connection live/stack reduction; mimalloc-specific fields remain
+limited (Hearth fields zero/off under mimalloc); multi-host/clean-host/x86_64/
+hosted CI remain open.
