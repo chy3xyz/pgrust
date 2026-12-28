@@ -1320,6 +1320,27 @@ assert_mode "pgrust-full-history-mode" "$PGF_HIST" 600
 assert_no_secret "pgrust-full-no-secret-report" "$PGF_JSON"
 assert_no_secret "pgrust-full-no-secret-history" "$PGF_HIST"
 
+# Gated experimental pgrust-source mode must likewise tolerate inherited
+# source TLS/libpq env without leaking PGPASSWORD/PGPASSFILE into the
+# disposable pgrust target process or output artifacts.
+clear_state
+OUTF_PG_ENV="$TMPROOT/out/full-pgrust-inherited-tls-env"
+mkdir -p "$OUTF_PG_ENV"
+run_cadence_env PGHOST=localhost PGPORT=1 PGUSER=sourceuser PGPASSWORD="$INHERITED_SECRET" \
+    PGPASSFILE="$TMPROOT/source.pgpass" PGSSLMODE=verify-full PGSSLROOTCERT="$TMPROOT/ca.crt" -- \
+    "${PGRUST_FULL_COMMON[@]}" --report-json "$OUTF_PG_ENV/report.json" \
+    --report-markdown "$OUTF_PG_ENV/report.md" --history-file "$OUTF_PG_ENV/history.jsonl"
+expect_ok "pgrust-full-inherited-tls-env-ok"
+json_check "pgrust-full-inherited-tls-env-report" "$OUTF_PG_ENV/report.json" 'd["status"] == "PASS" and d["experimental"] is True and d["production_supported"] is False and d["source_flavor"] == "pgrust" and d["drill"]["performed"] is True and d["drill"]["verified"] is True and d["pgrust"]["checksum_verified"] is True'
+if grep -Fq "postgres-env-secret-leak" "$STUB_ARGV_LOG"; then
+    fail "pgrust-full-inherited-tls-env-cleared" "pgrust target postgres inherited PGPASSWORD/PGPASSFILE" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-full-inherited-tls-env-postgres-env-cleared"
+if grep -Fq -- "$INHERITED_SECRET" "$STUB_ARGV_LOG" "$ALL_LOG" "$OUTF_PG_ENV/report.json" "$OUTF_PG_ENV/history.jsonl"; then
+    fail "pgrust-full-inherited-tls-env-secret" "inherited source password leaked into pgrust output/logs"
+fi
+pass "pgrust-full-inherited-tls-env-no-secret"
+
 # Pgrust LSN target + generic verification mode.
 clear_state
 PGF_LSN_JSON="$PGF_OUT/lsn-generic.json"

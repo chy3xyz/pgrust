@@ -3196,3 +3196,80 @@ production PITR path). Existing `wal_archive_crypt.sh`/`basebackup_crypt.sh`/
   RTO/RPO SLA, or promoted-target `--wal-dir` checksum binding; existing
   `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` unchanged; no pgrust
   Rust change.
+
+
+## W232 pgrust 0.4 TLS/SCRAM source encrypted basebackup / gated PITR cadence (2026-12-28)
+
+Live validation in a disposable `postgres:18 --network none --user postgres`
+arm64 container (official PG18.7, OpenSSL 3.5.10, W199 pgrust 0.4-beta
+artifact `f1f6ea6`), scripts mounted read-only from main, no containers remain.
+Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w232-pgrust-tls-followup/`.
+
+- **Topology/source:** pgrust 0.4 source on port 55821 with ephemeral
+  CA/server cert (CN=localhost, SAN DNS:localhost/IP:127.0.0.1), `ssl=on`,
+  `hostssl ... scram-sha-256`, `hostnossl ... reject`, SCRAM hashes for
+  `migrator`/`repl`, `wal_level=logical`, `archive_mode=on`,
+  `pgrust.pgrc_parts_in_wal=reference`, `pgrust.pgrc_archive_parts=on`,
+  `pgrust.pgrc_ref_min_bytes=1`, encrypted `archive_command`
+  (`wal_archive_crypt.sh push --offsite-immutable`); `psql` TLS check
+  `migrator|true|TLSv1.3`; wrong CA/wrong password/`sslmode=disable` probes
+  rejected.
+- **Encrypted basebackup:** `basebackup_crypt.sh backup --offsite-immutable
+  --offsite-chattr` using libpq TLS env only (`PGHOST/PGPORT/PGUSER=repl/
+  PGPASSFILE/PGSSLMODE=verify-full/PGSSLROOTCERT`, no password argv) produced
+  32,778,272 B ciphertext (local 0600, offsite immutable 0444, honest chattr
+  unavailable warning), `pgrust-basebackup-manifest-v2` +
+  `pgrust-basebackup-immutable-manifest-v2` with `mac_alg=hmac-sha256`/
+  `ciphertext_mac`, no plaintext tar/workdir; local+offsite immutable verify
+  PASS with inherited TLS env; wrong-passphrase verify failed at ciphertext
+  MAC verification; wrong-CA/wrong-password/`sslmode=disable` backups rc=1
+  with no published label.
+- **Encrypted WAL archive:** 27 encrypted entries (4 WAL segments + 1
+  `.backup` history file + 22 pgrust `.pgrc` by-reference parts) in
+  `pgrust-wal-archive-manifest-v2` + immutable v2 with HMAC-SHA256; local,
+  offsite, and immutable verify PASS with inherited TLS env; wrong-passphrase
+  verify failed at ciphertext MAC verification.
+- **Gated encrypted PITR cadence:** `pitr_encrypted_cadence.sh --mode pgrust
+  --experimental-pgrust-pitr --pgrust-bin /art/bin --pg-bin
+  /usr/lib/postgresql/18/bin` with source TLS env inherited. No-gate negative
+  exit 3 (`gated/experimental`). `--verify-only` PASS (report/markdown/history
+  mode 0600, `experimental=true`, `production_supported=false`,
+  `source_flavor=pgrust`, `target_flavor=pgrust`, `pgrc_archive_parts=22`,
+  `mac_alg=hmac-sha256`, `authenticated=true`, `age_ok`/`rpo_ok`/`verified`
+  true, `drill.performed=false`). Full **T1** PASS
+  (`2026-12-28 11:38:55.674388+00`): markers
+  `before_backup,before_target` (2), `items=20`, `pgrcolumnar` events=4000
+  checksum `c4f656c7b44cb47244c316e5a32f3dcd` match, promoted timeline 2,
+  pgrust identity/`pgrcolumnar` AM, stopped pgrust `pg_checksums --check`
+  PASS, RTO 3s/recovery 1s. Full **T2** PASS
+  (`2026-12-28 11:38:57.775145+00`): markers including `after_target` (3),
+  events=5000 checksum `06c0f02997ae4f777eed0bb440485268` match, timeline 2,
+  pgrust `pg_checksums --check` PASS, RTO 3s/recovery 2s. History 3 lines all
+  PASS with `experimental=true`/`production_supported=false`/
+  `source_flavor=pgrust`; reports/history mode 0600; no secrets.
+- **Offsite fallback/cleanup/secret sweep:** `basebackup_crypt.sh restore
+  --backup-dir <absent> --offsite-dir ... --offsite-immutable` with inherited
+  TLS env + explicit `pg_verifybackup` PASS; no plaintext
+  basebackup/tar/workdir; secret sweep PASS for DB passwords and encryption
+  passphrase across logs/reports/manifests/objects/public server log (raw
+  container log ephemeral and public copy redacted).
+- **Offline tests:** `scripts/ops/test_pitr_encrypted_cadence.sh` **304
+  passed, 0 failed** (was 300; W232 adds gated pgrust full drill with inherited
+  source TLS env, pgrust target process strips `PGPASSWORD`/`PGPASSFILE`, no
+  secret in report/history/logs); `scripts/ops/test_basebackup_crypt.sh`
+  **278** (was 274; backup TLS env forwarding), `test_apply_replication_plan.sh`
+  **151** (was 148), `test_wal_archive_crypt.sh` 146 unchanged; `bash -n`,
+  shellcheck, doc-paths, script-lint, security-ratchet clean. No Rust or
+  script behavior changes; docs updated.
+- **Honest limits/non-claims:** single-container loopback small fixture only;
+  pgrust remains beta and gated pgrust-source encrypted PITR remains
+  experimental (`experimental=true`, `production_supported=false`; native PG18
+  remains production); passphrase-only AES-256-CBC/PBKDF2 with W226
+  encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields
+  (no AEAD/GCM, no separate KMS/HSM MAC key/hook, no automatic rotation; shared
+  basebackup+WAL passphrase); local 0444/append-only offsite is not cloud
+  WORM/remote transport; restore target remains private Unix-socket trust
+  auth; no multi-host/DNS/service switch/cutover certification/large
+  scale/x86_64/hosted CI/external PKI/CRL/mTLS/cert rotation; timer not
+  installed/fired; no promoted-target `--wal-dir` checksum binding.
