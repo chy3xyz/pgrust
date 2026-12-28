@@ -2774,11 +2774,58 @@ Remaining: W192-style NBD power-loss rerun with the fixed binary (the
 artifact drill used a delete-the-segment workaround) is not re-run here;
 x86_64/hosted CI and scale remain open as elsewhere in this document.
 
+## W196 by-reference `.pgrc` live self-PITR cadence (2026-12-24)
+
+W196 closes the W190 by-reference live-cadence gap (W190 live run had
+`pgrc_archive_parts=0`, inline WAL `.pgrc` parts only).
+
+- **Validator fix (`pitr_cadence.sh`):** `validate_pgrc_part` previously
+  accepted only `PGRC2FMT`/`PRC2` part files. A real by-reference flush also
+  archives its `PRCS` sidecars (payload length at offset 24, kind 1..8 at
+  offset 36, version 1 at offset 40, `48+payload+4 == size`) and `PRCB`
+  bankstats plane (version 1 at offset 4, `meta_len` u64 at offset 32,
+  `48 <= meta_len <= size`); those were rejected as corrupt. Structural
+  validation now covers all three kinds per `pgrc_format`; byte-level
+  CRC/content binding stays `pg_checksums`'/the loader's job.
+- **Count assertion:** new `--expect-pgrc-archive-parts N` (env
+  `PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`, `--mode pgrust` only, rejected
+  with native mode) fails closed exit 1 on any exact-count mismatch in
+  check/verify-only/full modes and is recorded in JSON/Markdown/history
+  (`pgrc_archive_parts_expected`, `pgrc_archive_parts_ok`) and the dry-run
+  plan line (`pgrc_parts_expected=`).
+- **Live fixture** (`postgres:18 --network none`, non-root `postgres`, W168
+  arm64 `main_main/full` artifact, source GUCs `pgrc_parts_in_wal=reference`,
+  `pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`; 3000 pre-backup events /
+  3 spool parts in PGDATA; official `pg_basebackup -X none` with WALGEN
+  `2 756 / 3 756`): 26 by-reference `.pgrc` archive parts (26 `FILE_REF`,
+  22 `TABLE_DIR_GEN` records via bundled `pg_waldump`), 7 WAL segments,
+  34 archive files. **9 checks PASS / 0 failed, 8 negatives PASS / 0
+  failed:** `--check`/`--verify-only --expect-pgrc-archive-parts 26` PASS
+  (RPO 1 s), full target-time drill PASS (`pgrc_parts=26`, `marker=2`,
+  `events=3`, RTO 2 s/recovery 2 s), direct `pitr_drill.sh` keep PASS,
+  restored PGDATA `pg_checksums --check --pgrc-archive --wal-dir` PASS,
+  history pre-existing line preserved (`lines=4`, mode 0600); negatives:
+  missing gate exit 3, corrupt archive part (`...0001.00802690.pgrc`),
+  removed archive part count mismatch (`expected=26 found=25`), removed
+  part full-drill typed `FILE_REF` failure, WALGEN publisher mismatch
+  (757 vs manifest), `pg_checksums` corrupt/missing archive part exit 1.
+  Reports/history keep `experimental=true`, `production_supported=false`;
+  this remains gated experimental evidence, not production PITR.
+- **Offline:** `test_pitr_cadence.sh` **141 passed** (was 130; adds
+  PRCB/PRCS structural accept/reject, exact/mismatch/no-expect-count, and
+  gate/native-rejection cases); `test_pitr_drill.sh` 89 cases unchanged.
+  Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`
+  (`live_validation.sh`, `live-run.log`, `live/`, `artifacts/`).
+- **Remaining:** production-scale/large-archive RTO/RPO SLA, external
+  immutable offsite + encryption/HSM/KMS, archive retention cadence,
+  x86_64/hosted CI and scheduled pgrust-mode timer firing. Native PG18
+  remains the production PITR path.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
 - `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases; W190 offline pgrust self-restore cases bring it to 89)
-- `scripts/ops/pitr_cadence.sh` + `scripts/ops/test_pitr_cadence.sh` (W185 native cadence, 100 cases; W190 gated pgrust self-PITR mode, 130 cases)
+- `scripts/ops/pitr_cadence.sh` + `scripts/ops/test_pitr_cadence.sh` (W185 native cadence, 100 cases; W190 gated pgrust self-PITR mode, 130 cases; W196 by-reference validation + count assertion, 141 cases)
 - `scripts/replication/walgen_lifecycle_drill.sh` (W152 WALGEN lifecycle/hot-standby/failover/recovery-negative drill with `--check`)
 - `scripts/replication/test_replication_drills.sh` (W152 adds 15 WALGEN drill offline cases; 49 total)
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)

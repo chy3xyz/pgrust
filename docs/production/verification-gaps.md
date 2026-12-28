@@ -3098,3 +3098,27 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   offsite + encryption/HSM/KMS, archive retention automation, x86_64/
   hosted CI and scheduled pgrust-mode timer firing; pgrust self-PITR
   cadence remains gated/experimental and is not production evidence.
+
+- W196 update: by-reference `.pgrc` live self-PITR cadence closure.
+  `pitr_cadence.sh` `validate_pgrc_part` structurally validates `PRCB`
+  bankstats and `PRCS` sidecars in addition to `PGRC2FMT`/`PRC2` parts
+  (real by-reference flushes archive sidecars/bankstats that W190 rejected
+  as corrupt); new `--expect-pgrc-archive-parts N` (`--mode pgrust` only,
+  env `PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`, exact-count fail-closed,
+  recorded in JSON/Markdown/history/dry-run). Offline `test_pitr_cadence.sh`
+  141 pass (was 130), drill tests 89 unchanged. Live Linux arm64 Docker
+  (`postgres:18 --network none`, W168 full artifact, by-reference source
+  `pgrc_parts_in_wal=reference`/`pgrc_archive_parts=on`/
+  `pgrc_ref_min_bytes=1`, 3000 pre-backup events, official
+  `pg_basebackup -X none`, WALGEN `2 756 / 3 756`): 26 archived `.pgrc`
+  parts (26 `FILE_REF`, 22 `TABLE_DIR_GEN`), 7 WAL segments; 9 checks and
+  8 negatives PASS (verify-only RPO 1 s, full drill RTO/recovery 2 s,
+  restored `pg_checksums --pgrc-archive --wal-dir` PASS, history 0600;
+  negatives: missing gate rc=3, corrupt/removed part, typed `FILE_REF`
+  drill failure, WALGEN mismatch, checksums corrupt/missing archive).
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`.
+  Still open: production-scale/large-archive RTO/RPO SLA, external
+  immutable offsite + encryption/HSM/KMS, archive retention automation,
+  x86_64/hosted CI and scheduled pgrust-mode timer firing; pgrust self-PITR
+  remains gated experimental (`production_supported=false`), not production
+  PITR evidence.

@@ -45,6 +45,7 @@ unset PITR_CADENCE_MODE PITR_CADENCE_MAX_AGE_SECONDS PITR_CADENCE_MAX_RPO_SECOND
 unset PITR_CADENCE_MAX_RTO_SECONDS PITR_CADENCE_MAX_WAL_SCAN PITR_CADENCE_WAL_SEGMENT_SIZE
 unset PITR_CADENCE_PORT PITR_CADENCE_TIMEOUT PITR_CADENCE_ARCHIVE_WAIT PITR_CADENCE_NOW_EPOCH
 unset PITR_CADENCE_PGRUST_BIN PITR_CADENCE_PGRUST_SHAREDIR PGRUST_PGSHAREDIR
+unset PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS
 unset STUB_VERIFYBACKUP_FAIL STUB_VERIFY_DELAY STUB_LEAK_TMP STUB_WALDUMP_FAIL_SEG
 unset STUB_SQL_FAIL STUB_ITEMS_ROWS STUB_ITEMS_CHECKSUM STUB_POSTGRES_SLEEP
 
@@ -316,6 +317,26 @@ def cmd_pgrc_part(path, mode, size=256):
         data[-4:] = b"XXXX"
     elif mode == "truncated":
         data = data[:96]
+    elif mode == "bankstats":
+        # PRCB plane: magic, version=1, meta_len (offset 32) == file size.
+        data = bytearray(size)
+        data[0:4] = b"PRCB"
+        data[4:8] = struct.pack("<I", 1)
+        data[32:40] = struct.pack("<Q", size)
+    elif mode == "sidecar":
+        # PRCS sidecar: payload_len (offset 24) with 48+payload+4 == size,
+        # magic at 32, kind=5 (Stats) at 36, version=1 at 40.
+        data = bytearray(size)
+        data[24:32] = struct.pack("<Q", size - 52)
+        data[32:36] = b"PRCS"
+        data[36:38] = struct.pack("<H", 5)
+        data[40:44] = struct.pack("<I", 1)
+    elif mode == "sidecar-badlen":
+        data = bytearray(size)
+        data[24:32] = struct.pack("<Q", size)
+        data[32:36] = b"PRCS"
+        data[36:38] = struct.pack("<H", 5)
+        data[40:44] = struct.pack("<I", 1)
     elif mode != "valid":
         raise SystemExit("unknown pgrc mode")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1262,7 +1283,7 @@ assert_file_contains pgrust-verify-history-flavor "$PG_HIST" '"flavor":"pgrust"'
 assert_file_contains pgrust-verify-history-experimental "$PG_HIST" '"experimental":true'
 assert_file_contains pgrust-verify-history-production "$PG_HIST" '"production_supported":false'
 assert_file_contains pgrust-verify-history-walgen "$PG_HIST" '"walgen_stamps":1'
-json_check pgrust-verify-fields "$PG_REPORT" 'd["schema"] == "pgrust-pitr-cadence-report-v1" and d["status"] == "PASS" and d["mode"] == "verify-only" and d["flavor"] == "pgrust" and d["cadence_mode"] == "pgrust" and d["requested_mode"] == "pgrust" and d["experimental"] is True and d["production_supported"] is False and d["gate"]["required_flag"] == "--experimental-pgrust-pitr" and d["gate"]["acknowledged"] is True and d["gate"]["requirements"] and d["pgrust"]["mode"] == "pgrust" and d["pgrust"]["enabled"] is True and d["pgrust"]["experimental"] is True and d["pgrust"]["production_supported"] is False and d["pgrust"]["artifact_valid"] is True and d["pgrust"]["require_library_extensions"] is True and d["pgrust"]["library_extensions"] == ["pgcrypto", "hstore", "uuid-ossp"] and d["pgrust"]["walgen_required"] is True and d["pgrust"]["walgen_stamps"] == 1 and d["pgrust"]["walgen_manifest_dirs"] == 1 and d["pgrust"]["walgen_stamped_dirs"] == 1 and len(d["pgrust"]["walgen_files"]) == 1 and d["pgrust"]["walgen_sha256"] and d["pgrust"]["pgrc_archive_parts"] == 1 and d["pgrust"]["pgrc_archive_bytes"] == 256 and d["pgrust"]["pgrc_parts_sha256"] and d["wal_archive"]["pgrc_part_count"] == 1 and d["wal_archive"]["pgrc_part_bytes"] == 256 and d["wal_archive"]["pgrc_part_files"] == ["000000010000000000000002.00000028.pgrc"] and d["drill"]["performed"] is False'
+json_check pgrust-verify-fields "$PG_REPORT" 'd["schema"] == "pgrust-pitr-cadence-report-v1" and d["status"] == "PASS" and d["mode"] == "verify-only" and d["flavor"] == "pgrust" and d["cadence_mode"] == "pgrust" and d["requested_mode"] == "pgrust" and d["experimental"] is True and d["production_supported"] is False and d["gate"]["required_flag"] == "--experimental-pgrust-pitr" and d["gate"]["acknowledged"] is True and d["gate"]["requirements"] and d["pgrust"]["mode"] == "pgrust" and d["pgrust"]["enabled"] is True and d["pgrust"]["experimental"] is True and d["pgrust"]["production_supported"] is False and d["pgrust"]["artifact_valid"] is True and d["pgrust"]["require_library_extensions"] is True and d["pgrust"]["library_extensions"] == ["pgcrypto", "hstore", "uuid-ossp"] and d["pgrust"]["walgen_required"] is True and d["pgrust"]["walgen_stamps"] == 1 and d["pgrust"]["walgen_manifest_dirs"] == 1 and d["pgrust"]["walgen_stamped_dirs"] == 1 and len(d["pgrust"]["walgen_files"]) == 1 and d["pgrust"]["walgen_sha256"] and d["pgrust"]["pgrc_archive_parts"] == 1 and d["pgrust"]["pgrc_archive_bytes"] == 256 and d["pgrust"]["pgrc_parts_sha256"] and d["pgrust"]["pgrc_archive_parts_expected"] is None and d["pgrust"]["pgrc_archive_parts_ok"] is True and d["wal_archive"]["pgrc_part_count"] == 1 and d["wal_archive"]["pgrc_part_bytes"] == 256 and d["wal_archive"]["pgrc_part_files"] == ["000000010000000000000002.00000028.pgrc"] and d["drill"]["performed"] is False'
 # Native report stays non-experimental / production supported.
 NATIVE_PROD_JSON="$TMPROOT/native-prod.json"
 run_std --verify-only --report-json "$NATIVE_PROD_JSON"
@@ -1317,6 +1338,72 @@ make_pgrc_part "$CASE_DIR/wal/${SEG4}.00000028.pgrc" valid
 set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
 run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
 expect_fail_rc_substr pgrust-pgrc-missing-segment 1 "references WAL segment '$SEG4' missing"
+
+# Real by-reference spool entries also include PRCB bankstats and PRCS
+# sidecar files, not only PGRC2FMT parts (W196 live fixture).
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" bankstats
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000080.pgrc" sidecar
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only --expect-pgrc-archive-parts 2
+expect_ok pgrust-pgrc-bankstats-sidecar-valid
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" sidecar-badlen
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-pgrc-sidecar-badlen 1 "corrupt/truncated"
+
+# --expect-pgrc-archive-parts exact-count assertion (W196 by-reference cadence).
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+PG_EXPECT_JSON="$TMPROOT/pgrust-expect.json"
+PG_EXPECT_HIST="$TMPROOT/pgrust-expect.jsonl"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_BIN" --backup-dir "$CASE_DIR/backups" \
+    --wal-archive-dir "$CASE_DIR/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --verify-only --expect-pgrc-archive-parts 1 \
+    --report-json "$PG_EXPECT_JSON" --history-file "$PG_EXPECT_HIST"
+expect_ok pgrust-expect-pgrc-exact-match
+json_check pgrust-expect-pgrc-report-fields "$PG_EXPECT_JSON" 'd["status"] == "PASS" and d["pgrust"]["pgrc_archive_parts"] == 1 and d["pgrust"]["pgrc_archive_parts_expected"] == 1 and d["pgrust"]["pgrc_archive_parts_ok"] is True'
+assert_file_contains pgrust-expect-pgrc-history "$PG_EXPECT_HIST" '"pgrc_archive_parts_expected":1,"pgrc_archive_parts_ok":true'
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only --expect-pgrc-archive-parts 2
+expect_fail_rc_substr pgrust-expect-pgrc-too-high 1 "by-reference .pgrc archive part count mismatch: expected=2 found=1"
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only --expect-pgrc-archive-parts=0
+expect_fail_rc_substr pgrust-expect-pgrc-zero-with-parts 1 "by-reference .pgrc archive part count mismatch: expected=0 found=1"
+
+new_pgrust_case
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only --expect-pgrc-archive-parts 0
+expect_ok pgrust-expect-pgrc-zero-inline
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --dry-run --verify-only --expect-pgrc-archive-parts 1
+expect_ok pgrust-expect-pgrc-dry-run-match
+case "$LAST_OUT" in
+    *PITR_CADENCE_PLAN_OK*pgrc_parts=1*pgrc_parts_expected=1*) pass pgrust-expect-pgrc-dry-run-plan ;;
+    *) fail pgrust-expect-pgrc-dry-run-plan "missing expected-parts plan marker" "$LAST_OUT" ;;
+esac
+
+new_pgrust_case
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --dry-run --verify-only --expect-pgrc-archive-parts 1
+expect_fail_rc_substr pgrust-expect-pgrc-dry-run-missing 1 "by-reference .pgrc archive part count mismatch: expected=1 found=0"
+
+run_std --verify-only --expect-pgrc-archive-parts 1
+expect_fail_rc_substr pgrust-expect-pgrc-native-rejected 2 "--expect-pgrc-archive-parts requires --mode pgrust"
+
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only --expect-pgrc-archive-parts nope
+expect_fail_rc_substr pgrust-expect-pgrc-invalid 2 "--expect-pgrc-archive-parts must be a non-negative integer"
 
 # Tar pgrust basebackup is rejected closed.
 PGRUST_TAR="$TMPROOT/pgrust-tar"

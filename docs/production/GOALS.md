@@ -3195,3 +3195,34 @@ TLS client options.
   runbook backup-restore-pitr.md §5.5. Still open: by-reference `.pgrc`
   live cadence fixture, production-scale RTO/RPO, offsite/immutable +
   encryption, x86_64/hosted CI/scheduled pgrust-mode timers.
+
+### Item 6 follow-up W196 (2026-12-24)
+
+- **W196 by-reference `.pgrc` live self-PITR cadence:** closes the W190
+  by-reference live gap. `pitr_cadence.sh` `validate_pgrc_part` now validates
+  real spool/archive entries structurally: `PGRC2FMT`/`PRC2` parts, `PRCB`
+  bankstats (`version=1`, `meta_len` u64 bounds) and `PRCS` sidecars
+  (`payload_len`, kind 1..8, version 1, exact length); byte-level CRC stays
+  `pg_checksums`'/loader. New `--expect-pgrc-archive-parts N` (env
+  `PITR_CADENCE_EXPECT_PGRC_ARCHIVE_PARTS`, `--mode pgrust` only) fails
+  closed exit 1 on count mismatch in every mode and is recorded in
+  JSON/Markdown/history/dry-run (`pgrc_archive_parts_expected`/
+  `pgrc_archive_parts_ok`). Offline `test_pitr_cadence.sh` **141 passed**
+  (was 130). Live `postgres:18 --network none` on the W168 arm64 full
+  artifact, by-reference source (`pgrc_parts_in_wal=reference`,
+  `pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`, 3000 pre-backup events,
+  3 spool parts): official `pg_basebackup -X none`, WALGEN `2 756 / 3 756`,
+  **26** archived `.pgrc` parts (26 `FILE_REF`, 22 `TABLE_DIR_GEN`), 7 WAL
+  segments; **9 checks PASS / 8 negatives PASS** — verify-only with
+  `--expect-pgrc-archive-parts 26` (RPO 1 s), full drill (RTO 2 s/recovery
+  2 s, `marker=2`, `events=3`), direct offline drill, restored
+  `pg_checksums --check --pgrc-archive --wal-dir` PASS, history 0600
+  preserved; negatives: missing gate rc=3, corrupt archive part, removed
+  part count mismatch, removed part typed `FILE_REF` drill failure, WALGEN
+  mismatch, checksums corrupt/missing archive. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`; details
+  in `docs/production/pitr-pgrust-live-results.md` (W196) and runbook
+  backup-restore-pitr.md §5.5. Still gated experimental
+  (`production_supported=false`), not production PITR: scale RTO/RPO,
+  immutable offsite/encryption, retention cadence, x86_64/hosted CI and
+  scheduled timer firing open.

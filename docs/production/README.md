@@ -1377,3 +1377,25 @@ WALGEN mismatch, wrong assertion); inline `.pgrc` parts = 0. Evidence
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w190-self-pitr-cadence/`.
 Remaining: by-reference live cadence, scale RTO/RPO, offsite/encryption,
 x86_64/hosted/scheduled pgrust timers. Not production PITR evidence.
+
+## W196 by-reference `.pgrc` live self-PITR cadence (2026-12-24)
+
+`pitr_cadence.sh` (`--mode pgrust --experimental-pgrust-pitr`) now validates
+real by-reference archive entries structurally (added `PRCB` bankstats
+`version=1`/`meta_len` and `PRCS` sidecar `payload_len`/kind/version bounds
+alongside `PGRC2FMT`/`PRC2` parts; W190 accepted only parts) and supports
+`--expect-pgrc-archive-parts N` (fail-closed exact count, recorded as
+`pgrc_archive_parts_expected`/`pgrc_archive_parts_ok` in JSON/Markdown/
+history). Live disposable `postgres:18 --network none` on the W168 arm64
+artifact with a by-reference source (`pgrc_parts_in_wal=reference`,
+`pgrc_archive_parts=on`, `pgrc_ref_min_bytes=1`): 26 archived `.pgrc`
+parts (`FILE_REF` 26, `TABLE_DIR_GEN` 22), 7 WAL segments, `--verify-only
+--expect-pgrc-archive-parts 26` PASS (RPO 1 s), full drill PASS (RTO 2 s),
+restored `pg_checksums --check --pgrc-archive --wal-dir` PASS, history
+preserved 0600; 8 negatives fail closed (missing gate, corrupt/removed
+archive part, typed `FILE_REF` drill failure, WALGEN mismatch, checksums
+corrupt/missing archive). Offline `test_pitr_cadence.sh` **141 passed**;
+evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w196-pitr-byref/`.
+Still gated experimental (`production_supported=false`): scale RTO/RPO,
+immutable offsite/encryption, retention cadence, x86_64/hosted and timer
+firing open. Native PG18 stays the production PITR path.
