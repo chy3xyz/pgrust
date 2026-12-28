@@ -42,6 +42,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 unset PITR_ENCRYPTED_BACKUP_DIR PITR_ENCRYPTED_BACKUP_LABEL
+unset PITR_ENCRYPTED_PGRUST_BIN PITR_ENCRYPTED_PGRUST_SHAREDIR
 unset PITR_ENCRYPTED_WAL_ARCHIVE_DIR PITR_ENCRYPTED_WAL_MANIFEST_DIR
 unset PITR_ENCRYPTED_PASSPHRASE_FILE PITR_ENCRYPTED_OFFSITE_DIR
 unset PITR_ENCRYPTED_OFFSITE_IMMUTABLE PITR_ENCRYPTED_BASEBACKUP_CRYPT
@@ -53,6 +54,7 @@ unset STUB_BB_VERIFY_FAIL STUB_BB_RESTORE_FAIL STUB_WAL_VERIFY_FAIL
 unset STUB_NEVER_PROMOTE STUB_PROMOTE_DELAY STUB_PROMOTE_SLEEP STUB_TIMELINE
 unset STUB_ROWS STUB_CHECKSUM STUB_SQL_FALSE STUB_TABLE_QUERY_FAIL
 unset STUB_PSQL_FAIL_WALFILE STUB_NO_HISTORY STUB_GENERIC_FALSE
+unset STUB_PG_CHECKSUMS_FAIL
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-pitr-encrypted-test.XXXXXX")
 TMPROOT=$(cd -- "$TMPROOT" && pwd -P)
@@ -383,7 +385,10 @@ cat > "$TMPROOT/fakebin/psql" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "--version" ]; then
-    echo "psql (PostgreSQL) 18.0"
+    case "$0" in
+        *pgrust*) echo "psql (PostgreSQL) 18.0 (pgrust)" ;;
+        *) echo "psql (PostgreSQL) 18.0" ;;
+    esac
     exit 0
 fi
 [ -n "${STUB_ARGV_LOG:-}" ] && printf 'psql %s\n' "$*" >> "$STUB_ARGV_LOG"
@@ -417,7 +422,10 @@ case "$sql" in
         exit 0
         ;;
     "SELECT version()"*)
-        echo "PostgreSQL 18.0 (stub) on stub"
+        case "$0" in
+            *pgrust*) echo "pgrust 0.4-beta (PostgreSQL 18.0 compatible)" ;;
+            *) echo "PostgreSQL 18.0 (stub) on stub" ;;
+        esac
         exit 0
         ;;
     *"pg_walfile_name"*)
@@ -437,6 +445,10 @@ case "$sql" in
             exit 1
         fi
         echo "${STUB_ROWS:-2}"
+        exit 0
+        ;;
+    *"FROM pg_am WHERE amname"*)
+        echo 1
         exit 0
         ;;
     *"current_setting('server_version_num')"*)
@@ -484,6 +496,55 @@ done
 STUB
 chmod +x "$TMPROOT/fakebin/pg_verifybackup" "$TMPROOT/fakebin/psql" "$TMPROOT/fakebin/postgres"
 FAKE_PG_BIN="$TMPROOT/fakebin"
+
+PGRUST_FAKE_BIN="$TMPROOT/pgrust-fake"
+mkdir -p "$PGRUST_FAKE_BIN/share/timezone"
+: > "$PGRUST_FAKE_BIN/share/postgres.bki"
+cp "$TMPROOT/fakebin/psql" "$PGRUST_FAKE_BIN/psql"
+cat > "$PGRUST_FAKE_BIN/postgres" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--version" ]; then
+    echo "pgrust 0.4-beta (PostgreSQL 18.0 compatible)"
+    exit 0
+fi
+[ -n "${STUB_ARGV_LOG:-}" ] && printf 'pgrust-postgres %s\n' "$*" >> "$STUB_ARGV_LOG"
+if [ -n "${STUB_STATE_DIR:-}" ]; then
+    mkdir -p "$STUB_STATE_DIR"
+    printf '%s\n' "$$" > "$STUB_STATE_DIR/postgres.pid"
+fi
+cleanup_stub() {
+    rm -f "${STUB_STATE_DIR:-/tmp}/postgres.pid" 2>/dev/null || true
+    exit 0
+}
+trap cleanup_stub TERM INT
+while :; do
+    sleep 0.2
+done
+STUB
+cat > "$PGRUST_FAKE_BIN/pg_checksums" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--version" ]; then
+    echo "pg_checksums (PostgreSQL) 18.0 (pgrust)"
+    exit 0
+fi
+[ -n "${STUB_ARGV_LOG:-}" ] && printf 'pg_checksums %s\n' "$*" >> "$STUB_ARGV_LOG"
+if [ "${STUB_PG_CHECKSUMS_FAIL:-0}" = 1 ]; then
+    echo "pg_checksums: error: checksum failure in block 1" >&2
+    exit 1
+fi
+echo "Checksum operation completed"
+echo "Files scanned: 2"
+echo "Blocks scanned: 1"
+echo "Bad checksums: 0"
+exit 0
+STUB
+chmod +x "$PGRUST_FAKE_BIN/postgres" "$PGRUST_FAKE_BIN/psql" "$PGRUST_FAKE_BIN/pg_checksums"
+
+PGRUST_NOSHARE_BIN="$TMPROOT/pgrust-noshare"
+mkdir -p "$PGRUST_NOSHARE_BIN"
+cp "$PGRUST_FAKE_BIN/postgres" "$PGRUST_FAKE_BIN/psql" "$PGRUST_FAKE_BIN/pg_checksums" "$PGRUST_NOSHARE_BIN/"
 
 make_fixture() {
     local root=$1 bts=$2 wts=$3
@@ -864,6 +925,16 @@ run_cadence --backup-dir "$FIX_PGRC/backup" --label "$LABEL" --wal-archive-dir "
 expect_ok "pgrc-verify-only-ok"
 json_check "pgrc-verify-only-report" "$OUT_PGRC/report.json" 'd["status"] == "PASS" and d["wal_archive"]["entry_count"] == 4 and d["wal_archive"]["segment_count"] == 2 and d["wal_archive"]["pgrc_part_count"] == 1 and d["wal_archive"]["rpo_ok"] is True'
 
+# W227 pgrust-source fixture: two by-reference .pgrc archive parts alongside
+# WAL segments and a .backup history file.
+clear_state
+FIX_PGRUST="$TMPROOT/fixtures/pgrust"
+make_fixture "$FIX_PGRUST" "$TS_BASE" "$TS_WAL"
+printf '%s\t000000010000000000000001.00802690.pgrc\t000000010000000000000001.00802690.pgrc.enc\t%s\t512\t%s\t512\topenssl-aes-256-cbc\tnone\tverified\n' \
+    "$TS_WAL" "$H64A" "$H64B" >> "$FIX_PGRUST/wal/wal-archive-manifest.tsv"
+printf '%s\t000000010000000000000002.00802691.pgrc\t000000010000000000000002.00802691.pgrc.enc\t%s\t384\t%s\t384\topenssl-aes-256-cbc\tnone\tverified\n' \
+    "$TS_WAL" "$H64A" "$H64B" >> "$FIX_PGRUST/wal/wal-archive-manifest.tsv"
+
 # --- Full drill orchestration ----------------------------------------------
 
 FULL_COMMON=(
@@ -1032,6 +1103,227 @@ json_check "full-workdir-report" "$OUTF_WORK/report.json" 'd["status"] == "FAIL"
 assert_file_contains "full-workdir-preserved" "$WORK_BAD/existing.txt" "keep-me"
 assert_no_stub_server "full-workdir-server-stopped"
 
+# --- Gated experimental pgrust-source encrypted PITR cadence ---------------
+
+clear_state
+run_cadence --mode pgrust --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-mode-without-gate" 3 "gated/experimental"
+expect_substr "pgrust-gate-not-production" "NOT production PITR evidence"
+
+clear_state
+run_cadence --experimental-pgrust-pitr
+expect_fail_rc_substr "pgrust-gate-flag-native-rejected" 2 "requires --mode pgrust"
+
+clear_state
+run_cadence --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-bin-native-rejected" 2 "--pgrust-bin requires --mode pgrust"
+
+clear_state
+run_cadence --pgrust-sharedir "$PGRUST_FAKE_BIN/share" --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-sharedir-native-rejected" 2 "--pgrust-sharedir requires --mode pgrust"
+
+clear_state
+run_cadence --expect-pgrc-archive-parts 1 --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-expect-pgrc-native-rejected" 2 "--expect-pgrc-archive-parts requires --mode pgrust"
+
+clear_state
+run_cadence --mode bogus --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-mode-invalid" 2 "--mode must be native or pgrust"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-mode-requires-bin" 2 "--mode pgrust requires --pgrust-bin"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --expect-pgrc-archive-parts nope --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE"
+expect_fail_rc_substr "pgrust-expect-pgrc-nonint" 2 "--expect-pgrc-archive-parts must be a non-negative integer"
+
+# Explicit --mode native remains allowed and keeps native report scope.
+clear_state
+NATIVE_EXPLICIT_JSON="$TMPROOT/out/native-explicit.json"
+run_cadence --mode native --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE" --verify-only --report-json "$NATIVE_EXPLICIT_JSON"
+expect_ok "native-explicit-mode-ok"
+json_check "native-explicit-mode-fields" "$NATIVE_EXPLICIT_JSON" 'd["status"] == "PASS" and d["experimental"] is False and d["production_supported"] is True and d["flavor"] == "native" and d["source_flavor"] == "native" and d["scope"] == "native-pg18-encrypted-pitr-cadence" and d["gate"]["required_flag"] is None and d["pgrust"]["enabled"] is False and d["pgrust"]["artifact_valid"] is False and d["wal_archive"]["pgrc_part_count"] == 0'
+
+# Pgrust artifact validation.
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$TMPROOT/no-such-pgrust" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only
+expect_fail_rc_substr "pgrust-artifact-missing" 1 "pgrust artifact directory does not exist"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$FAKE_PG_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only
+expect_fail_rc_substr "pgrust-artifact-native-mismatch" 1 "must report pgrust"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_NOSHARE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only
+expect_fail_rc_substr "pgrust-artifact-share-missing" 1 "pgrust share tree does not exist"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --pgrust-sharedir "$TMPROOT/no-such-share" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only
+expect_fail_rc_substr "pgrust-artifact-sharedir-missing" 1 "pgrust share tree does not exist"
+
+# Pgrust dry-run/check writes nothing and prints the gated experimental plan.
+clear_state
+PG_CHK="$TMPROOT/pgrust-should-not-exist"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --expect-pgrc-archive-parts 2 --check --verify-only --report-json "$PG_CHK/report.json" --report-markdown "$PG_CHK/report.md" --history-file "$PG_CHK/history.jsonl" --work-dir "$PG_CHK/work"
+expect_ok "pgrust-check-verify-only-ok"
+expect_substr "pgrust-check-plan" "PITR_ENCRYPTED_CADENCE_PLAN_OK mode=dry-run flavor=pgrust experimental=true production_supported=false verify_only=true"
+expect_substr "pgrust-check-plan-pgrc" "pgrc_parts=2 pgrc_parts_expected=2"
+assert_no_path "pgrust-check-no-writes" "$PG_CHK" "$TMPROOT/tmp/pgrust-pitr-encrypted"
+if grep -Eq '^(basebackup_crypt restore|pgrust-postgres |pg_checksums |psql )' "$STUB_ARGV_LOG"; then
+    fail "pgrust-check-no-drill-calls" "unexpected drill invocation in pgrust check" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-check-no-drill-calls"
+
+clear_state
+PG_CHK2="$TMPROOT/pgrust-full-should-not-exist"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --target-time "2026-12-28 12:00:00+00" --table public.marker --expect-rows public.marker=2 --dry-run --report-json "$PG_CHK2/report.json" --history-file "$PG_CHK2/history.jsonl" --work-dir "$PG_CHK2/work"
+expect_ok "pgrust-dry-run-full-ok"
+expect_substr "pgrust-dry-run-plan" "PITR_ENCRYPTED_CADENCE_PLAN_OK mode=dry-run flavor=pgrust experimental=true production_supported=false verify_only=false"
+expect_substr "pgrust-dry-run-target-info" "experimental pgrust-source encrypted PITR cadence"
+assert_no_path "pgrust-dry-run-no-writes" "$PG_CHK2"
+if grep -Eq '^(basebackup_crypt restore|pgrust-postgres |pg_checksums |psql )' "$STUB_ARGV_LOG"; then
+    fail "pgrust-dry-run-no-drill-calls" "unexpected drill invocation in pgrust full dry-run" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-dry-run-no-drill-calls"
+
+# Pgrust verify-only report/history schema, .pgrc structural fields, modes.
+clear_state
+PGV_OUT="$TMPROOT/out/pgrust-verify"
+mkdir -p "$PGV_OUT"
+PGV_JSON="$PGV_OUT/report.json"
+PGV_MD="$PGV_OUT/report.md"
+PGV_HIST="$PGV_OUT/history.jsonl"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --expect-pgrc-archive-parts 2 --verify-only --report-json "$PGV_JSON" --report-markdown "$PGV_MD" --history-file "$PGV_HIST"
+expect_ok "pgrust-verify-only-ok"
+expect_substr "pgrust-verify-only-output" "PITR_ENCRYPTED_CADENCE_OK status=PASS mode=verify-only flavor=pgrust experimental=true production_supported=false source_flavor=pgrust"
+json_check "pgrust-verify-report-core" "$PGV_JSON" 'd["schema"] == "pgrust-encrypted-pitr-cadence-report-v1" and d["status"] == "PASS" and d["exit_code"] == 0 and d["mode"] == "verify-only" and d["experimental"] is True and d["production_supported"] is False and d["scope"] == "experimental-pgrust-source-encrypted-pitr-cadence" and d["flavor"] == "pgrust" and d["source_flavor"] == "pgrust" and d["target_flavor"] == "pgrust" and d["verify_only"] is True'
+json_check "pgrust-verify-report-gate" "$PGV_JSON" 'd["gate"]["required_flag"] == "--experimental-pgrust-pitr" and d["gate"]["acknowledged"] is True and d["gate"]["requirements"] and d["pgrust"]["mode"] == "pgrust" and d["pgrust"]["enabled"] is True and d["pgrust"]["experimental"] is True and d["pgrust"]["production_supported"] is False and d["pgrust"]["artifact_valid"] is True and d["pgrust"]["artifact_bin"] == "'"$PGRUST_FAKE_BIN"'" and d["pgrust"]["sharedir"] == "'"$PGRUST_FAKE_BIN/share"'" and d["pgrust"]["checksums_kind"] == "pgrust" and d["pgrust"]["pgrc_archive_parts"] == 2 and d["pgrust"]["pgrc_archive_bytes"] == 896 and d["pgrust"]["pgrc_archive_parts_expected"] == 2 and d["pgrust"]["pgrc_archive_parts_ok"] is True and d["pgrust"]["checksum_verified"] is False'
+json_check "pgrust-verify-report-pgrc" "$PGV_JSON" 'd["wal_archive"]["verified"] is True and d["wal_archive"]["pgrc_part_count"] == 2 and d["wal_archive"]["pgrc_part_bytes"] == 896 and d["wal_archive"]["pgrc_part_files"] == ["000000010000000000000001.00802690.pgrc", "000000010000000000000002.00802691.pgrc"] and d["wal_archive"]["rpo_seconds"] == 30 and d["wal_archive"]["rpo_ok"] is True and d["drill"]["performed"] is False and d["drill"]["target_flavor"] == "pgrust" and any(c["name"] == "pgrust-pgrc-parts" and c["status"] == "PASS" for c in d["checks"]) and any(c["name"] == "pgrust-pgrc-parts-expected" and c["status"] == "PASS" for c in d["checks"]) and any(c["name"] == "pg-checksums" and c["status"] == "PASS" for c in d["checks"])'
+json_check "pgrust-verify-report-limits" "$PGV_JSON" 'len(d["limitations"]) == 5 and any("production_supported=false" in x for x in d["limitations"]) and any("no AEAD" in x for x in d["limitations"])'
+history_check "pgrust-verify-history" "$PGV_HIST" 'd["schema"] == "pgrust-encrypted-pitr-cadence-history-v1" and d["status"] == "PASS" and d["exit_code"] == 0 and d["experimental"] is True and d["production_supported"] is False and d["scope"] == "experimental-pgrust-source-encrypted-pitr-cadence" and d["source_flavor"] == "pgrust" and d["target_flavor"] == "pgrust" and d["gate_acknowledged"] is True and d["pgrust_bin"] == "'"$PGRUST_FAKE_BIN"'" and d["pgrust_sharedir"] == "'"$PGRUST_FAKE_BIN/share"'" and d["wal_pgrc_part_count"] == 2 and d["pgrc_archive_parts"] == 2 and d["pgrc_archive_bytes"] == 896 and d["pgrc_archive_parts_expected"] == 2 and d["pgrc_archive_parts_ok"] is True and d["pg_checksums_verified"] is False and d["drill_performed"] is False'
+assert_file_contains "pgrust-verify-md-experimental" "$PGV_MD" "**Experimental / production supported:** true / false"
+assert_file_contains "pgrust-verify-md-not-production" "$PGV_MD" "Experimental and **not production PITR evidence**"
+assert_file_contains "pgrust-verify-md-pgrc" "$PGV_MD" ".pgrc archive parts / bytes | 2 / 896"
+assert_file_contains "pgrust-verify-md-gate" "$PGV_MD" "Gate:"
+assert_mode "pgrust-verify-report-mode" "$PGV_JSON" 600
+assert_mode "pgrust-verify-md-mode" "$PGV_MD" 600
+assert_mode "pgrust-verify-history-mode" "$PGV_HIST" 600
+if grep -Eq '^(basebackup_crypt restore|pgrust-postgres |pg_checksums |psql )' "$STUB_ARGV_LOG"; then
+    fail "pgrust-verify-only-no-drill-calls" "unexpected drill invocation in pgrust verify-only" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-verify-only-no-drill-calls"
+assert_no_secret "pgrust-verify-no-secret-report" "$PGV_JSON"
+assert_no_secret "pgrust-verify-no-secret-history" "$PGV_HIST"
+
+# .pgrc expectation/count and structural negatives.
+clear_state
+PGV_EXPECT_JSON="$PGV_OUT/expect-mismatch.json"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only --expect-pgrc-archive-parts 1 --report-json "$PGV_EXPECT_JSON"
+expect_fail_rc_substr "pgrust-expect-pgrc-too-high" 1 "by-reference .pgrc archive part count mismatch: expected=1 found=2"
+json_check "pgrust-expect-pgrc-mismatch-report" "$PGV_EXPECT_JSON" 'd["status"] == "FAIL" and d["pgrust"]["pgrc_archive_parts"] == 2 and d["pgrust"]["pgrc_archive_parts_expected"] == 1 and d["pgrust"]["pgrc_archive_parts_ok"] is False and any(c["name"] == "pgrust-pgrc-parts-expected" and c["status"] == "FAIL" for c in d["checks"])'
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --verify-only --expect-pgrc-archive-parts 0
+expect_fail_rc_substr "pgrust-expect-pgrc-zero-mismatch" 1 "by-reference .pgrc archive part count mismatch: expected=0 found=2"
+
+clear_state
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" --passphrase-file "$PASS_FILE" --verify-only --expect-pgrc-archive-parts 0
+expect_ok "pgrust-expect-pgrc-zero-no-parts-ok"
+
+clear_state
+FIX_BAD_PGRC="$TMPROOT/fixtures/bad-pgrc-name"
+make_fixture "$FIX_BAD_PGRC" "$TS_BASE" "$TS_WAL"
+printf '%s\t000000010000000000000001.0080269Z.pgrc\t000000010000000000000001.0080269Z.pgrc.enc\t%s\t512\t%s\t512\topenssl-aes-256-cbc\tnone\tverified\n' \
+    "$TS_WAL" "$H64A" "$H64B" >> "$FIX_BAD_PGRC/wal/wal-archive-manifest.tsv"
+PGV_BAD_JSON="$PGV_OUT/bad-pgrc.json"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_BAD_PGRC/backup" --label "$LABEL" --wal-archive-dir "$FIX_BAD_PGRC/wal" --passphrase-file "$PASS_FILE" --verify-only --report-json "$PGV_BAD_JSON"
+expect_fail_rc_substr "pgrust-malformed-pgrc-name" 1 "malformed pgrust .pgrc archive part name in WAL archive manifest"
+json_check "pgrust-malformed-pgrc-report" "$PGV_BAD_JSON" 'd["status"] == "FAIL" and any("malformed pgrust .pgrc" in e for e in d["errors"])'
+
+# Full gated pgrust-source encrypted PITR drill (stub pgrust target + checksums).
+clear_state
+PGF_OUT="$TMPROOT/out/pgrust-full"
+mkdir -p "$PGF_OUT"
+PGRUST_FULL_COMMON=(
+    --mode pgrust
+    --experimental-pgrust-pitr
+    --pgrust-bin "$PGRUST_FAKE_BIN"
+    --backup-dir "$FIX_PGRUST/backup"
+    --label "$LABEL"
+    --wal-archive-dir "$FIX_PGRUST/wal"
+    --passphrase-file "$PASS_FILE"
+    --offsite-dir "$OFFSITE_DIR"
+    --wal-offsite-dir "$WAL_OFFSITE_DIR"
+    --offsite-immutable
+    --expect-pgrc-archive-parts 2
+    --target-time "2026-12-28 12:00:00+00"
+    --expect-timeline 2
+    --table public.marker
+    --expect-rows public.marker=2
+    --expect-checksum "public.marker=$MARKER_CHECKSUM"
+    --verify-sql "SELECT count(*) = 2 FROM public.marker"
+    --max-rto-seconds 60
+)
+PGF_JSON="$PGF_OUT/report.json"
+PGF_MD="$PGF_OUT/report.md"
+PGF_HIST="$PGF_OUT/history.jsonl"
+run_cadence "${PGRUST_FULL_COMMON[@]}" --report-json "$PGF_JSON" --report-markdown "$PGF_MD" --history-file "$PGF_HIST"
+expect_ok "pgrust-full-drill-ok"
+expect_substr "pgrust-full-drill-output" "PITR_ENCRYPTED_CADENCE_OK status=PASS mode=full flavor=pgrust experimental=true production_supported=false source_flavor=pgrust"
+json_check "pgrust-full-report" "$PGF_JSON" 'd["status"] == "PASS" and d["mode"] == "full" and d["experimental"] is True and d["production_supported"] is False and d["source_flavor"] == "pgrust" and d["gate"]["acknowledged"] is True and d["pgrust"]["checksum_verified"] is True and d["pgrust"]["pgrc_archive_parts_ok"] is True and d["wal_archive"]["pgrc_part_count"] == 2 and d["drill"]["requested"] is True and d["drill"]["performed"] is True and d["drill"]["verified"] is True and d["drill"]["target_flavor"] == "pgrust" and d["drill"]["target_mode"] == "time" and d["drill"]["target_time"] == "2026-12-28 12:00:00+00" and d["drill"]["verification_mode"] == "explicit" and d["drill"]["timeline"] == 2 and isinstance(d["drill"]["rto_seconds"], int) and d["drill"]["rto_ok"] is True and d["drill"]["temp_clean"] is True and d["drill"]["error"] is None and d["drill"]["log"] is None'
+json_check "pgrust-full-report-checks" "$PGF_JSON" 'all(any(c["name"] == n and c["status"] == "PASS" for c in d["checks"]) for n in ["basebackup-restore","recovery-config","recovery-promote","recovered-identity","pgrust-target","timeline","drill-assertions","pg-checksums","drill-pitr","drill-temp-clean","drill-rto-budget"]) and d["errors"] == []'
+history_check "pgrust-full-history" "$PGF_HIST" 'd["status"] == "PASS" and d["experimental"] is True and d["production_supported"] is False and d["source_flavor"] == "pgrust" and d["target_flavor"] == "pgrust" and d["gate_acknowledged"] is True and d["pgrc_archive_parts"] == 2 and d["pgrc_archive_bytes"] == 896 and d["pgrc_archive_parts_ok"] is True and d["pg_checksums_verified"] is True and d["drill_verified"] is True and d["timeline"] == 2 and d["rto_ok"] is True and d["temp_clean"] is True and d["errors"] == 0'
+assert_file_contains "pgrust-full-md-experimental" "$PGF_MD" "**Experimental / production supported:** true / false"
+assert_file_contains "pgrust-full-md-checksums" "$PGF_MD" "pg_checksums"
+if ! grep -Fq "basebackup_crypt restore --backup-dir $FIX_PGRUST/backup --label $LABEL --target " "$STUB_ARGV_LOG" || ! grep -Fq -- "--passphrase-file $PASS_FILE --pg-bin $FAKE_PG_BIN --offsite-dir $OFFSITE_DIR --offsite-immutable" "$STUB_ARGV_LOG"; then
+    fail "pgrust-full-restore-args" "expected pgrust restore invocation with offsite immutable args" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-full-restore-args"
+if ! grep -Fq "pgrust-postgres -D $TMPROOT/tmp/pgrust-pitr-encrypted" "$STUB_ARGV_LOG" || ! grep -Fq -- "-c io_method=sync -c max_stack_depth=60000" "$STUB_ARGV_LOG"; then
+    fail "pgrust-full-pgrust-postgres-invoked" "expected pgrust target postgres invocation" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-full-pgrust-postgres-invoked"
+if ! grep -Eq '^pg_checksums -D .*/pgdata --check$' "$STUB_ARGV_LOG"; then
+    fail "pgrust-full-checksums-invoked" "expected pgrust pg_checksums --check on stopped target" "$(cat "$STUB_ARGV_LOG")"
+fi
+pass "pgrust-full-checksums-invoked"
+if [ -n "$(find "$TMPROOT/tmp" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" ]; then
+    fail "pgrust-full-temp-clean" "auto workdir left under TMPDIR" "$(find "$TMPROOT/tmp" -mindepth 1 -maxdepth 1 -print)"
+fi
+pass "pgrust-full-temp-clean"
+assert_no_stub_server "pgrust-full-server-stopped"
+assert_mode "pgrust-full-report-mode" "$PGF_JSON" 600
+assert_mode "pgrust-full-md-mode" "$PGF_MD" 600
+assert_mode "pgrust-full-history-mode" "$PGF_HIST" 600
+assert_no_secret "pgrust-full-no-secret-report" "$PGF_JSON"
+assert_no_secret "pgrust-full-no-secret-history" "$PGF_HIST"
+
+# Pgrust LSN target + generic verification mode.
+clear_state
+PGF_LSN_JSON="$PGF_OUT/lsn-generic.json"
+run_cadence --mode pgrust --experimental-pgrust-pitr --pgrust-bin "$PGRUST_FAKE_BIN" --backup-dir "$FIX_PGRUST/backup" --label "$LABEL" --wal-archive-dir "$FIX_PGRUST/wal" --passphrase-file "$PASS_FILE" --target-lsn "0/1000000" --report-json "$PGF_LSN_JSON"
+expect_ok "pgrust-lsn-generic-ok"
+json_check "pgrust-lsn-generic-report" "$PGF_LSN_JSON" 'd["status"] == "PASS" and d["drill"]["target_mode"] == "lsn" and d["drill"]["target_lsn"] == "0/1000000" and d["drill"]["target_time"] is None and d["drill"]["verification_mode"] == "generic" and d["drill"]["verified"] is True and d["pgrust"]["checksum_verified"] is True'
+assert_no_stub_server "pgrust-lsn-server-stopped"
+
+# Pgrust full-drill negatives: checksum failure and assertion/row mismatch.
+clear_state
+PGF_CRC_JSON="$PGF_OUT/checksum-fail.json"
+PGF_CRC_HIST="$PGF_OUT/checksum-fail-history.jsonl"
+run_cadence_env STUB_PG_CHECKSUMS_FAIL=1 -- "${PGRUST_FULL_COMMON[@]}" --report-json "$PGF_CRC_JSON" --history-file "$PGF_CRC_HIST"
+expect_fail_rc_substr "pgrust-checksum-fail" 1 "pg_checksums --check failed"
+json_check "pgrust-checksum-fail-report" "$PGF_CRC_JSON" 'd["status"] == "FAIL" and d["exit_code"] == 1 and d["experimental"] is True and d["production_supported"] is False and d["pgrust"]["checksum_verified"] is False and d["drill"]["performed"] is True and d["drill"]["verified"] is False and d["drill"]["temp_clean"] is True and any(c["name"] == "pg-checksums" and c["status"] == "FAIL" for c in d["checks"]) and "pg_checksums --check failed" in (d["drill"]["error"] or "")'
+history_check "pgrust-checksum-fail-history" "$PGF_CRC_HIST" 'd["status"] == "FAIL" and d["experimental"] is True and d["production_supported"] is False and d["pg_checksums_verified"] is False and d["drill_verified"] is False and d["temp_clean"] is True and d["errors"] >= 1'
+assert_no_stub_server "pgrust-checksum-fail-server-stopped"
+
+clear_state
+PGF_ROWS_JSON="$PGF_OUT/rows-mismatch.json"
+run_cadence_env STUB_ROWS=1 -- "${PGRUST_FULL_COMMON[@]}" --report-json "$PGF_ROWS_JSON"
+expect_fail_rc_substr "pgrust-row-mismatch-fail" 1 "row count mismatch for table 'public.marker': expected 2, recovered 1"
+json_check "pgrust-row-mismatch-report" "$PGF_ROWS_JSON" 'd["status"] == "FAIL" and d["drill"]["verified"] is False and d["drill"]["temp_clean"] is True and any(c["name"] == "drill-assertions" and c["status"] == "FAIL" for c in d["checks"])'
+assert_no_stub_server "pgrust-row-mismatch-server-stopped"
+
 # --- Static deploy unit / env markers --------------------------------------
 
 SERVICE="$REPO_ROOT/deploy/backup/pgrust-pitr-encrypted-verify.service"
@@ -1081,9 +1373,34 @@ for needle in \
     "PITR_ENCRYPTED_MAX_RTO_SECONDS=" \
     "PITR_ENCRYPTED_PORT=" \
     "PITR_ENCRYPTED_TIMEOUT=" \
-    "PITR_ENCRYPTED_ARGS="
+    "PITR_ENCRYPTED_ARGS=" \
+    "PITR_ENCRYPTED_PGRUST_BIN=" \
+    "PITR_ENCRYPTED_PGRUST_SHAREDIR="
 do
     assert_file_contains "env-$needle" "$ENVFILE" "$needle"
+done
+for needle in \
+    "--mode pgrust" \
+    "--experimental-pgrust-pitr" \
+    "--pgrust-bin DIR" \
+    "production_supported=false"
+do
+    assert_file_contains "service-pgrust-$needle" "$SERVICE" "$needle"
+done
+for needle in \
+    "--mode pgrust" \
+    "--experimental-pgrust-pitr" \
+    "production_supported=false"
+do
+    assert_file_contains "timer-pgrust-$needle" "$TIMER" "$needle"
+done
+for needle in \
+    "--mode pgrust" \
+    "--experimental-pgrust-pitr" \
+    "PITR_ENCRYPTED_PGRUST_BIN=" \
+    "production_supported=false"
+do
+    assert_file_contains "env-pgrust-$needle" "$ENVFILE" "$needle"
 done
 if grep -Fq -- "$SECRET" "$SERVICE" "$TIMER" "$ENVFILE" "$CADENCE"; then
     fail "static-no-secret" "secret literal found in deploy/script files"

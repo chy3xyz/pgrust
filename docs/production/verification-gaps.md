@@ -1405,6 +1405,34 @@ verify. It is not a verification pass.
   installed/enabled/fired on a host, no x86_64/hosted CI/large-scale RTO/RPO
   SLA, existing `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh`
   unchanged; no pgrust Rust change.
+- W227 update: extended `scripts/ops/pitr_encrypted_cadence.sh` with gated
+  experimental pgrust-source encrypted PITR cadence (`--mode pgrust
+  --experimental-pgrust-pitr --pgrust-bin DIR`; exit 3 without gate; native
+  default/explicit native preserved) validating pgrust artifact/share and
+  `pg_checksums`, W219 `.pgrc` archive part counts/bytes/names
+  (`--expect-pgrc-archive-parts`), restoring encrypted basebackup and
+  recovering via encrypted `restore_command` fetch into a disposable pgrust
+  target with pgrust identity/`pgrcolumnar`/marker/row/checksum/SQL/timeline
+  assertions and stopped `pg_checksums --check`; reports/history carry
+  `experimental=true`/`production_supported=false`/gate/`source_flavor=pgrust`;
+  deploy unit/timer/env docs note gated experimental opt-in. Offline
+  `scripts/ops/test_pitr_encrypted_cadence.sh` **297/297** (209 native cases
+  preserved; bash -n/shellcheck clean). Disposable `postgres:18 --network none`
+  arm64 live on W199 pgrust 0.4 source + W210/W214 helpers: 27 encrypted WAL
+  entries (4 segments + `.backup` + 22 `.pgrc`), 24.85 MB encrypted basebackup
+  + immutable 0444 offsites, verify-only PASS (age 12s/RPO 4s), T1/T2 pgrust
+  target PASS (events 4000/5000 checksums, markers, timeline 2, pgrust
+  `pg_checksums` PASS, RTO 2s/2s), history 10 lines (3 PASS/7 FAIL), no-gate
+  exit 3 + wrong passphrase/corrupt/missing/tampered basebackup/tampered WAL
+  manifest/missing marker/timeout fail-closed with cleanup, secret sweep PASS;
+  evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w227-pgrust-encrypted-cadence/`.
+  Remaining: small-scale arm64 experimental only (`production_supported=false`,
+  native PG18 remains production path), passphrase-only AES-CBC/PBKDF2 no
+  AEAD/KMS/rotation, local 0444 not cloud WORM/remote transport, timer not
+  fired, no x86_64/hosted CI/large-scale RTO-RPO SLA or promoted-target
+  `--wal-dir` checksum binding; existing `pitr_drill.sh`/`pitr_cadence.sh`/
+  `backup_cadence.sh` unchanged; no pgrust Rust change.
 - W175 update: reran the unmodified 112-test SQL selection in Linux Docker on
   current main binary code (reused W168 arm64 `main_main/full` dist artifact
   from `f1f6ea6c2e`; no crate changes to `c1b403aa53`): **99 PASS / 13 FAIL /
