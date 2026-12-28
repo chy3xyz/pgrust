@@ -99,6 +99,12 @@ TCP witness simulation, not consensus/production HA). W170 added the gated
 automatic failover state machine characterization
 (`ha_auto_failover_drill.sh`; bounded STABLE->SUSPECT->FENCING->PROMOTING->
 REJOIN with local process-stop fencing only, not production HA/STONITH).
+W206 adds an operator-supplied external fencing provider hook
+(`--fencing-command`/`--fencing-timeout`) plus bounded failure-detector
+settings and report-only/enforce-fail RTO/RPO SLA evaluation to the
+experimental multi-container drill; it remains single-Docker-host
+experimental (no built-in IPMI/cloud STONITH provider, no consensus
+implementation, no multi-host validation, no production SLA).
 W167 added the gated
 real-kernel network-partition drill (`network_partition_drill.sh
 --experimental-netns-partition`; Linux network namespaces + veth + `tc netem`
@@ -711,6 +717,67 @@ lease fencing (`multi_host=false`, `stonith_proof=false`,
 `production_fencing=false`, `consensus_simulation=true`), and lab RTO/RPO are
 not production SLA. Keep promotion gated and native PostgreSQL 18 as source of
 truth.
+
+**W206 — external fencing provider hook and lab RTO/RPO SLA checks (still
+experimental single-host).** `ha_multicontainer_drill.sh` accepts an optional
+operator-supplied fencing command used **instead of** built-in `docker stop`
+in both the positive fence and negative-C injected-fence-failure phases:
+
+```bash
+scripts/replication/ha_multicontainer_drill.sh --experimental-ha-multicontainer \
+  --pgrust-artifact-tar /path/to/pgrust-linux-aarch64.tar.gz --pgrust-sha256 <sha256> \
+  --pg-image postgres:18 --lease-ms 2000 --renew-ms 200 --failure-timeout-ms 500 \
+  --probe-interval-ms 100 --failure-threshold 2 --promote-timeout-ms 15000 \
+  --fencing-command '/path/to/operator-fence-wrapper.sh' --fencing-timeout 5 \
+  --sla-rto-ms 30000 --sla-rpo-rows 0 [--enforce-sla] \
+  --work-dir /tmp --report /tmp/pgrust-ha-fencing-sla-report.json
+```
+
+External fencing contract (`--fencing-command CMD`, executed via `bash -c CMD`
+in the host shell): the command receives only validated safe identifiers in
+environment variables — `PGRUST_FENCE_NODE` (logical node, e.g. `primary`),
+`PGRUST_FENCE_EPOCH` (lease epoch), `PGRUST_FENCE_TARGET` (container/host
+target), `PGRUST_FENCE_TARGET_IP`, `PGRUST_FENCE_ROLE=old_primary`, and
+`PGRUST_FENCE_REASON`. Identifier values must match `[A-Za-z0-9._:-]+`.
+Exit `0` within `--fencing-timeout S` (default 10, bounds 1..120) means a
+confirmed fence (the drill still checks the bounded post-fence write probe);
+nonzero exit, timeout (`124`), missing/unexecutable command, or spawn failure
+=> `FENCE_UNCONFIRMED` fail-closed with **no promotion**. The drill runs the
+command in its own process group and captures stdout/stderr into a bounded
+(<=1024 bytes + truncation marker) redacted excerpt (`password`/`passwd`/
+`secret`/`token`/`api_key`/`credential`/`authorization` labels and URL
+credentials redacted); the raw command string is never written to logs or the
+report, only `fencing_command_configured=true`. Do not embed secrets in
+`--fencing-command` (host argv); use a wrapper script with protected
+permissions and environment/file-based credentials. When `--fencing-command`
+is omitted, built-in `container_stop` behavior is unchanged
+(`fencing_kind=container_stop`, `fencing_provider=container_stop`,
+`fencing_command_configured=false`). The hook is an integration seam for real
+operators/providers; the repository still ships **no** built-in IPMI/cloud/
+power STONITH provider, no consensus implementation, and no multi-host
+validation (`stonith_proof=false`, `production_fencing=false`,
+`multi_host=false`).
+
+Failure-detector and SLA measurement options: `--probe-interval-ms`
+(50..10000, default 200) and `--failure-threshold` (1..10 consecutive failed
+SQL probes, default 1, bounded by `--timeout`) control the bounded detection
+loop; `--promote-timeout-ms` (100..600000, default derived from `--timeout`)
+bounds `pg_promote`. The report records detection -> fence start/confirm ->
+promote -> first successful client write/read timings and computes
+`rto_rpo.rto_ms` = failure detected (`failure_detected_at_ms`) to first
+successful client write/read on the promoted primary (`client_success_at_ms`,
+row 904), alongside legacy `failover_rto_ms` (injection -> promotion).
+`rpo` records acked committed rows (`900,901`) vs acked lost `0`, excluded
+local-only row `902`, unacked row `903` not committed, and `rpo_rows_lost=0`
+under the injected gap. Optional `--sla-rto-ms N` and `--sla-rpo-rows N`
+produce a `sla` block (`PASS`/`FAIL`/`NOT_CONFIGURED`) that is **report-only**
+by default (observed lab numbers, not production SLA); `--enforce-sla` requires
+at least one threshold and aborts fail-closed (exit 1, status FAIL, no PASS
+report) when a threshold is missed. Reports keep `fencing_provider`/
+`fencing_command_configured` and fence timeout/result/evidence fields; the
+`ha-multicontainer` validator accepts legacy W193/W181 reports without W206
+fields and fails closed on malformed/missing external-provider or SLA fields
+(including enforced-FAIL PASS reports).
 
 Experimental real kernel network-namespace/netem/iptables partition drill
 (disposable privileged container, opt-in, separate gated script; NOT

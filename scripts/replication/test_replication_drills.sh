@@ -110,6 +110,8 @@ unset NETNS_DELAY_MS NETNS_COMMITS NETNS_BLOCK_HOLD_MS NETNS_PRIMARY_IP NETNS_ST
 unset NETNS_TOOLS_DIR NETNS_PG_USER
 unset HMC_WORK_DIR HMC_REPORT_FILE HMC_TIMEOUT HMC_LEASE_MS HMC_RENEW_MS HMC_FAILURE_TIMEOUT_MS
 unset HMC_PG_PORT HMC_WITNESS_PORT HMC_PG_IMAGE PGRUST_ARTIFACT_TAR PGRUST_SHA256 DOCKER_BIN
+unset HMC_PROBE_INTERVAL_MS HMC_FAILURE_THRESHOLD HMC_PROMOTE_TIMEOUT_MS
+unset HMC_FENCING_COMMAND HMC_FENCING_TIMEOUT_S HMC_SLA_RTO_MS HMC_SLA_RPO_ROWS ENFORCE_SLA
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
@@ -1561,6 +1563,130 @@ if grep -q '"syncrep_timeout": {' "$HA_MULTICONTAINER" \
     ok "ha_multicontainer_drill report emits syncrep_timeout block and validator fails closed on it"
 else
     not_ok "ha_multicontainer_drill syncrep_timeout report/validator markers"
+fi
+
+if run_expect 0 "ha_multicontainer help w206 fencing slas" bash "$HA_MULTICONTAINER" --help \
+    && grep -q -- '--fencing-command CMD' "$OUT" \
+    && grep -q -- '--fencing-timeout S' "$OUT" \
+    && grep -q 'PGRUST_FENCE_NODE' "$OUT" \
+    && grep -q 'PGRUST_FENCE_EPOCH' "$OUT" \
+    && grep -q 'PGRUST_FENCE_TARGET' "$OUT" \
+    && grep -q 'FENCE_UNCONFIRMED' "$OUT" \
+    && grep -q -- '--probe-interval-ms MS' "$OUT" \
+    && grep -q -- '--failure-threshold N' "$OUT" \
+    && grep -q -- '--promote-timeout-ms MS' "$OUT" \
+    && grep -q -- '--sla-rto-ms N' "$OUT" \
+    && grep -q -- '--sla-rpo-rows N' "$OUT" \
+    && grep -q -- '--enforce-sla' "$OUT" \
+    && grep -q 'not a production SLA' "$OUT" \
+    && grep -q 'Not STONITH proof' "$OUT"; then
+    ok "ha_multicontainer_drill --help documents external fencing hook contract, failure detector bounds and SLA options"
+else
+    not_ok "ha_multicontainer_drill --help w206 fencing/SLA" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_multicontainer --check w206 defaults" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --pg-image postgres:18 --work-dir "$WORK" \
+    && grep -q 'failure_detector: probe_interval_ms=200 failure_threshold=1 promote_timeout_ms=60000 bounded=true' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=0 rto_ms=unset rpo_rows=unset production_sla_claim=false' "$OUT" \
+    && grep -q 'fence: kind=container_stop scope=local_docker_daemon policy=automatic-container-stop command_configured=false timeout_s=5' "$OUT" \
+    && grep -q 'stonith_proof=false production_fencing=false multi_host=false' "$OUT"; then
+    ok "ha_multicontainer_drill --check reports failure-detector defaults, report-only SLA defaults and container_stop regression fields"
+else
+    not_ok "ha_multicontainer_drill --check w206 defaults" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_multicontainer --check external fence redacted" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command "echo SUPER_SECRET_TOKEN=abc123" --fencing-timeout 7 \
+    --probe-interval-ms 150 --failure-threshold 3 --promote-timeout-ms 5000 \
+    --sla-rto-ms 9000 --sla-rpo-rows 0 --enforce-sla \
+    --work-dir "$WORK" \
+    && grep -q 'fence: kind=external_command provider=external_command scope=operator_supplied_external_command command_configured=true timeout_s=7' "$OUT" \
+    && grep -q 'stonith_proof=false production_fencing=false multi_host=false' "$OUT" \
+    && grep -q 'failure_detector: probe_interval_ms=150 failure_threshold=3 promote_timeout_ms=5000 bounded=true' "$OUT" \
+    && grep -q 'sla: report_only_by_default=true enforce_sla=1 rto_ms=9000 rpo_rows=0 production_sla_claim=false' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$OUT" \
+    && ! grep -q 'SUPER_SECRET_TOKEN' "$ERR"; then
+    ok "ha_multicontainer_drill --check external fencing hook records provider/timeout without echoing raw command or secret"
+else
+    not_ok "ha_multicontainer_drill --check external fence redacted" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer probe interval bound" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --probe-interval-ms 10 --work-dir "$WORK" \
+    && grep -q -- '--probe-interval-ms must be between 50 and 10000' "$ERR" \
+    && run_expect 2 "ha_multicontainer failure threshold low" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --failure-threshold 0 --work-dir "$WORK" \
+    && grep -q -- '--failure-threshold must be between 1 and 10' "$ERR" \
+    && run_expect 2 "ha_multicontainer failure threshold high" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --failure-threshold 11 --work-dir "$WORK" \
+    && grep -q -- '--failure-threshold must be between 1 and 10' "$ERR" \
+    && run_expect 2 "ha_multicontainer promote timeout low" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --promote-timeout-ms 1 --work-dir "$WORK" \
+    && grep -q -- '--promote-timeout-ms must be between 100 and 600000' "$ERR"; then
+    ok "ha_multicontainer_drill validates --probe-interval-ms/--failure-threshold/--promote-timeout-ms bounds"
+else
+    not_ok "ha_multicontainer_drill failure detector option validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer fencing timeout low" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 0 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_multicontainer fencing timeout high" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-timeout 121 --work-dir "$WORK" \
+    && grep -q -- '--fencing-timeout must be between 1 and 120' "$ERR" \
+    && run_expect 2 "ha_multicontainer empty fencing command" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command '   ' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must not be empty or whitespace' "$ERR" \
+    && run_expect 2 "ha_multicontainer multiline fencing command" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --fencing-command $'echo one\necho two' --work-dir "$WORK" \
+    && grep -q -- '--fencing-command must be a single-line command' "$ERR"; then
+    ok "ha_multicontainer_drill validates --fencing-timeout bounds and rejects empty/multiline --fencing-command"
+else
+    not_ok "ha_multicontainer_drill fencing option validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer sla rto low" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rto-ms 0 --work-dir "$WORK" \
+    && grep -q -- '--sla-rto-ms must be between 1 and 600000' "$ERR" \
+    && run_expect 2 "ha_multicontainer sla rpo negative" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --sla-rpo-rows -1 --work-dir "$WORK" \
+    && grep -q -- '--sla-rpo-rows must be a non-negative integer' "$ERR" \
+    && run_expect 2 "ha_multicontainer enforce sla without limits" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --enforce-sla --work-dir "$WORK" \
+    && grep -q -- '--enforce-sla requires --sla-rto-ms and/or --sla-rpo-rows' "$ERR"; then
+    ok "ha_multicontainer_drill validates SLA bounds and requires a threshold with --enforce-sla"
+else
+    not_ok "ha_multicontainer_drill SLA option validation" "$(cat "$ERR")"
+fi
+
+if grep -q 'fencing_provider' "$HA_MULTICONTAINER" \
+    && grep -q 'fencing_command_configured' "$HA_MULTICONTAINER" \
+    && grep -q 'PGRUST_FENCE_NODE=' "$HA_MULTICONTAINER" \
+    && grep -q 'PGRUST_FENCE_EPOCH=' "$HA_MULTICONTAINER" \
+    && grep -q 'PGRUST_FENCE_TARGET=' "$HA_MULTICONTAINER" \
+    && grep -q 'redact_and_bound_fence_output' "$HA_MULTICONTAINER" \
+    && grep -q 'FENCE_UNCONFIRMED' "$HA_MULTICONTAINER" \
+    && grep -q 'run_external_fence_command' "$HA_MULTICONTAINER" \
+    && grep -q 'fencing_command_configured' "$HMC_REPORT_PY" \
+    && grep -q 'external_command' "$HMC_REPORT_PY" \
+    && grep -q 'sla' "$HMC_REPORT_PY" \
+    && grep -q 'rto_ms' "$HMC_REPORT_PY" \
+    && grep -q 'rpo_rows_lost' "$HMC_REPORT_PY"; then
+    ok "ha_multicontainer_drill and validator implement external fencing hook, redaction, RTO/RPO and SLA fail-closed markers"
+else
+    not_ok "ha_multicontainer_drill w206 fencing/SLA implementation markers"
+fi
+
+if run_expect 3 "ha_multicontainer w206 gated external fence default gate" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --fencing-command 'true' --sla-rto-ms 1000 --work-dir "$WORK" \
+    && grep -q 'GATED' "$ERR"; then
+    ok "ha_multicontainer_drill with external fencing/SLA options still exits 3 gated without --experimental-ha-multicontainer"
+else
+    not_ok "ha_multicontainer_drill w206 gated default" "$(cat "$ERR")"
 fi
 
 printf '\n%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"

@@ -3307,3 +3307,59 @@ frozen drill; check-time quiescence not fencing; production
 config/TLS/DNS/service switch, large-scale/x86_64/hosted CI open;
 production_supported=false (small-scale procedural evidence, not production
 certification).
+
+### W206 update (2026-12-28): external fencing provider hook + failure-detector/RTO/RPO SLA reporting (experimental single-host)
+
+- **Code seam:** `scripts/replication/ha_multicontainer_drill.sh` gains
+  optional `--fencing-command CMD` + `--fencing-timeout S` (1..120, default
+  10) replacing built-in `docker stop` in positive fencing and negative-C
+  injected failure. Safe validated env contract (`PGRUST_FENCE_NODE`,
+  `PGRUST_FENCE_EPOCH`, `PGRUST_FENCE_TARGET`, `PGRUST_FENCE_TARGET_IP`,
+  `PGRUST_FENCE_ROLE`, `PGRUST_FENCE_REASON`); exit 0 within timeout =
+  confirmed fence (still followed by bounded write probe); nonzero/timeout/
+  missing/spawn failure => fail-closed `FENCE_UNCONFIRMED` no promotion. Raw
+  command never logged/in report; stdout/stderr captured bounded (<=1024 B +
+  truncation) and redacted. Default container_stop unchanged. Adds bounded
+  `--probe-interval-ms` (50..10000, default 200), `--failure-threshold`
+  (1..10, default 1, timeout-bounded), `--promote-timeout-ms` (100..600000,
+  default derived from `--timeout`). Report records `fencing_provider`,
+  `fencing_command_configured`, fence timeout/result/timed_out/
+  evidence_captured/durations_ms/output_excerpt + negative equivalents,
+  failure detected -> fence start/confirm -> promote -> first successful client
+  write/read timestamps, `rto_rpo.rto_ms` (detected -> client success row 904),
+  legacy `failover_rto_ms`, and `rpo` (acked 2/lost 0/local-only 902 excluded/
+  unacked 903 not committed/`rpo_rows_lost=0`). Optional `--sla-rto-ms`/
+  `--sla-rpo-rows` produce PASS/FAIL/NOT_CONFIGURED report-only checks;
+  `--enforce-sla` requires a threshold and aborts fail-closed (exit 1, FAIL).
+- **Validator/tests:** `experimental_report.py ha-multicontainer` validates new
+  optional fields fail-closed (external-provider consistency/evidence/
+  redaction-bounded excerpt, failure-detector config, RTO/RPO timestamp/
+  definition/rpo consistency, SLA check/enforce/report_only consistency,
+  rejects enforced-FAIL PASS) while keeping legacy W193/W181 reports without
+  W206 fields valid. `test_ha_multicontainer_report.py` 24 tests (+7),
+  `test_replication_drills.sh` 122 passed/0 failed (+8); bash -n/shellcheck
+  clean; no workflow/verify-all/Rust edits.
+- **Live validation:** W186-fixed arm64 artifact tar
+  `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662` on
+  macOS arm64 OrbStack Docker 29.8.2 + official postgres:18: (1) external
+  fencing stub exit-1 negative PASS — positive fence confirmed before promote,
+  timeline 1->2, `rto_ms=5711`, `failover_rto_ms=7708`, `rpo_rows_lost=0`,
+  SLA 30000ms/0 rows PASS with `--enforce-sla`, fake `SUPERSECRET`/`abc123`
+  absent with `password=[REDACTED]`/`token=[REDACTED]`, negative C
+  FENCE_UNCONFIRMED no promote/timeline bump; (2) external timeout negative
+  (`--fencing-timeout 2`, rc=124 timed_out=true) FENCE_UNCONFIRMED PASS,
+  `rto_ms=5774`; (3) default container_stop regression PASS with report-only
+  SLA FAIL accepted (`rto_ms=5564`, overall=FAIL report_only=true);
+  (4) `--enforce-sla` rto limit 1ms fail-closed exit 1 status FAIL, validator
+  exit 1; cleanup 0/0/0 each run. Note `/w199-nbd-fixed/art` is W168 artifact
+  (postgres `f360a123...`) without W186 SyncRep fix; it timed out in existing
+  syncrep_timeout iteration 5 (log preserved in evidence); validation used
+  W186-fixed artifact.
+- **Remaining open:** still single Docker host/local bridge experimental
+  (`production_supported=false`, `multi_host=false`, `stonith_proof=false`,
+  `production_fencing=false`, `consensus_simulation=true`); no built-in
+  IPMI/cloud/power STONITH provider or consensus implementation; external
+  hook is operator-supplied integration seam only; no multi-host network/
+  high-load validation, production failure detector/autonomous HA manager,
+  or production multi-host RTO/RPO SLA. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w206-ha-fencing-sla/`.
