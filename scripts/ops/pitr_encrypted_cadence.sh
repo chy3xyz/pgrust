@@ -281,10 +281,13 @@ PGSSLROOTCERT, PGPASSFILE); verification/restore itself connects to no server.
 
 Limits (honest scope):
   - Passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000
-    iterations) with no AEAD/MAC authentication, no KMS/HSM hook, and no
-    automatic key rotation. Offsite immutable mode is a local mode-0444
-    directory with append-only local manifests (optional chattr +i), not cloud
-    object-lock/WORM or remote transport.
+    iterations) with encrypt-then-MAC HMAC-SHA256 authentication (mac_alg and
+    ciphertext_mac in W214/W210 manifests; MAC key derived from the same
+    passphrase file via HMAC-SHA256 domain separation); no AEAD/GCM, no
+    separate KMS/HSM MAC key hook, and no automatic key rotation. Legacy
+    unauthenticated manifests are refused. Offsite immutable mode is a local
+    mode-0444 directory with append-only local manifests (optional chattr +i),
+    not cloud object-lock/WORM or remote transport.
   - This is the native PostgreSQL 18 encrypted PITR path. pgrust-source
     encrypted PITR cadence remains gated/experimental and pgrust remains
     beta; pgrust server binaries are not accepted for the restore target.
@@ -1224,7 +1227,7 @@ validate_inputs_and_verify() {
 
     # 1. basebackup_crypt.sh verify (fail closed, read-only)
     if [ -n "$BACKUP_DIR_RESOLVED" ] && [ -f "$BASEBACKUP_CRYPT" ] && [ -r "$BASEBACKUP_CRYPT" ]; then
-        local bargs=(verify --backup-dir "$BACKUP_DIR_RESOLVED" --label "$LABEL")
+        local bargs=(verify --backup-dir "$BACKUP_DIR_RESOLVED" --label "$LABEL" --passphrase-file "$PASSPHRASE_FILE")
         if [ -n "$BASE_OFFSITE_DIR_RESOLVED" ]; then
             bargs+=(--offsite-dir "$BASE_OFFSITE_DIR_RESOLVED")
             if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
@@ -1243,7 +1246,7 @@ validate_inputs_and_verify() {
 
     # 2. wal_archive_crypt.sh verify (fail closed, read-only)
     if [ -n "$WAL_ARCHIVE_DIR_RESOLVED" ] && [ -f "$WAL_CRYPT" ] && [ -r "$WAL_CRYPT" ]; then
-        local wargs=(verify --archive-dir "$WAL_ARCHIVE_DIR_RESOLVED")
+        local wargs=(verify --archive-dir "$WAL_ARCHIVE_DIR_RESOLVED" --passphrase-file "$PASSPHRASE_FILE")
         if [ -n "$WAL_MANIFEST_DIR_RESOLVED" ]; then
             wargs+=(--manifest-dir "$WAL_MANIFEST_DIR_RESOLVED")
         fi
@@ -1330,7 +1333,7 @@ validate_inputs_and_verify() {
 }
 
 parse_basebackup_manifest() {
-    local manifest=$1 first_line line rec label stored enc key state
+    local manifest=$1 first_line line rec label stored enc key state mac_alg cmac
     local tab=$'\t' count=0 re
     if [ -L "$manifest" ]; then
         PARSE_ERROR="basebackup manifest is a symlink: $manifest"
@@ -1341,11 +1344,11 @@ parse_basebackup_manifest() {
         return 1
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=pgrust-basebackup-manifest-v1" ]; then
-        PARSE_ERROR="invalid basebackup manifest header (expected # format=pgrust-basebackup-manifest-v1): $manifest"
+    if [ "$first_line" != "# format=pgrust-basebackup-manifest-v2" ]; then
+        PARSE_ERROR="invalid basebackup manifest header (expected # format=pgrust-basebackup-manifest-v2): $manifest"
         return 1
     fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             ''|'#'*) continue ;;
@@ -1360,6 +1363,8 @@ parse_basebackup_manifest() {
         enc=${BASH_REMATCH[9]}
         key=${BASH_REMATCH[10]}
         state=${BASH_REMATCH[11]}
+        mac_alg=${BASH_REMATCH[12]}
+        cmac=${BASH_REMATCH[13]}
         count=$((count + 1))
         if [ "$count" -gt 1 ]; then
             PARSE_ERROR="basebackup manifest must contain exactly one record: $manifest"
@@ -1377,6 +1382,10 @@ parse_basebackup_manifest() {
             PARSE_ERROR="unsupported encryption/key/status in basebackup manifest (expected openssl-aes-256-cbc/none/verified)"
             return 1
         fi
+        if [ "$mac_alg" != "hmac-sha256" ] || [[ ! "$cmac" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            PARSE_ERROR="missing/unsupported mac_alg or ciphertext_mac in basebackup manifest"
+            return 1
+        fi
         if [[ ! "$rec" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
             PARSE_ERROR="invalid recorded_at_utc in basebackup manifest: $rec"
             return 1
@@ -1392,7 +1401,7 @@ parse_basebackup_manifest() {
 
 parse_wal_manifest() {
     local manifest=$1 first_line line tab=$'\t' re
-    local received name stored enc key state count=0 segs=0 pgrc=0
+    local received name stored enc key state mac_alg cmac count=0 segs=0 pgrc=0
     local epoch newest_epoch="" newest_name="" newest_received=""
     if [ -L "$manifest" ]; then
         PARSE_ERROR="WAL archive manifest is a symlink: $manifest"
@@ -1403,11 +1412,11 @@ parse_wal_manifest() {
         return 1
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=pgrust-wal-archive-manifest-v1" ]; then
-        PARSE_ERROR="invalid WAL archive manifest header (expected # format=pgrust-wal-archive-manifest-v1): $manifest"
+    if [ "$first_line" != "# format=pgrust-wal-archive-manifest-v2" ]; then
+        PARSE_ERROR="invalid WAL archive manifest header (expected # format=pgrust-wal-archive-manifest-v2): $manifest"
         return 1
     fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             ''|'#'*) continue ;;
@@ -1422,12 +1431,18 @@ parse_wal_manifest() {
         enc=${BASH_REMATCH[8]}
         key=${BASH_REMATCH[9]}
         state=${BASH_REMATCH[10]}
+        mac_alg=${BASH_REMATCH[11]}
+        cmac=${BASH_REMATCH[12]}
         if [[ ! "$received" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
             PARSE_ERROR="invalid received_at_utc in WAL archive manifest: $received"
             return 1
         fi
         if [ "$stored" != "${name}.enc" ] || [ "$enc" != "openssl-aes-256-cbc" ] || [ "$key" != "none" ] || [ "$state" != "verified" ]; then
             PARSE_ERROR="unsupported record metadata in WAL archive manifest for $name"
+            return 1
+        fi
+        if [ "$mac_alg" != "hmac-sha256" ] || [[ ! "$cmac" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            PARSE_ERROR="missing/unsupported mac_alg or ciphertext_mac in WAL archive manifest for $name"
             return 1
         fi
         if ! epoch=$(parse_iso_epoch "$received"); then
@@ -2060,12 +2075,15 @@ write_json_report() {
         printf '  "experimental": false,\n'
         printf '  "production_supported": true,\n'
         printf '  "scope": %s,\n' "$(json_q "native-pg18-encrypted-pitr-cadence")"
-        printf '  "production_supported_note": %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path with passphrase-only AES-256-CBC/PBKDF2 and local immutable-style offsite; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
+        printf '  "production_supported_note": %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path with passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 and local immutable-style offsite; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
         printf '  "encryption": {\n'
         printf '    "scheme": "openssl-aes-256-cbc",\n'
         printf '    "kdf": "pbkdf2-hmac-sha256",\n'
         printf '    "kdf_iterations": 200000,\n'
         printf '    "aead": false,\n'
+        printf '    "mac_alg": "hmac-sha256",\n'
+        printf '    "authenticated": true,\n'
+        printf '    "mac_scope": "ciphertext + authenticated manifest fields (encrypt-then-MAC; MAC key = HMAC-SHA256(passphrase, pgrust-encrypt-then-mac-v1))",\n'
         printf '    "kms": false,\n'
         printf '    "key_id": "none",\n'
         printf '    "passphrase_file_configured": true\n'
@@ -2131,7 +2149,7 @@ write_json_report() {
         printf '    "log": %s\n' "$(json_nullable_q "$DRILL_LOG")"
         printf '  },\n'
         printf '  "limitations": [\n'
-        printf '    %s,\n' "$(json_q "passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000 iterations); no AEAD/MAC authentication, no KMS/HSM hook, no automatic key rotation")"
+        printf '    %s,\n' "$(json_q "passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 (200000 iterations) with encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields; no AEAD/GCM, no separate KMS/HSM MAC key hook, no automatic key rotation")"
         printf '    %s,\n' "$(json_q "offsite immutable mode is a local mode-0444 directory with append-only local manifests (optional chattr +i); not cloud object-lock/WORM or remote transport")"
         printf '    %s,\n' "$(json_q "native PostgreSQL 18 encrypted PITR path only; pgrust-source encrypted PITR cadence remains gated/experimental and pgrust remains beta")"
         printf '    %s\n' "$(json_q "reports/history are local files unless shipped to central logging/alerting; systemd timer firing is not exercised by this script")"
@@ -2189,7 +2207,7 @@ write_markdown_report() {
         printf -- '- **Status:** %s\n' "$STATUS"
         printf -- '- **Generated (UTC):** %s\n' "$NOW_ISO"
         printf -- '- **Mode:** %s\n' "$MODE_STR"
-        printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2; local immutable-style offsite; no AEAD/KMS/cloud WORM)\n'
+        printf -- '- **Scope:** native PostgreSQL 18 encrypted PITR cadence (passphrase-only AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256; local immutable-style offsite; no AEAD/GCM/KMS/cloud WORM)\n'
         printf -- '- **Experimental / production supported:** false / true (native PG18 path only; pgrust-source encrypted PITR cadence remains gated/experimental)\n'
         printf -- '- **Exit code:** %s\n' "$EXIT_CODE"
         printf -- "- **Basebackup:** \`%s\` label \`%s\` verified=%s\n" "${BACKUP_DIR_RESOLVED:-none}" "$LABEL" "$BASE_VERIFY_OK"
@@ -2238,7 +2256,7 @@ write_markdown_report() {
             done
         fi
         printf '\n## Limits\n\n'
-        printf -- '- Passphrase-only AES-256-CBC/PBKDF2 (no AEAD/MAC, KMS/HSM, automatic key rotation).\n'
+        printf -- '- Passphrase-only AES-256-CBC/PBKDF2 with encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM, separate KMS/HSM MAC key, or automatic key rotation).\n'
         printf -- '- Local mode-0444/append-only offsite is not cloud object-lock/WORM or remote transport.\n'
         printf -- '- Native PostgreSQL 18 encrypted PITR cadence only; pgrust-source encrypted PITR cadence remains gated/experimental.\n'
     } > "$temp" || return 1
@@ -2258,7 +2276,7 @@ write_history_record() {
             need_newline=1
         fi
     fi
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"verify_only":%s,"experimental":%s,"production_supported":%s,"scope":%s,"encryption":%s,"mac":%s,"key_id":%s,"offsite":%s,"offsite_immutable":%s,"basebackup_dir":%s,"basebackup_label":%s,"basebackup_manifest":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_entry_count":%s,"wal_segment_count":%s,"wal_pgrc_part_count":%s,"wal_newest_entry":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"target_time":%s,"target_lsn":%s,"timeline":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_nullable_num "$NOW_EPOCH")" \
@@ -2270,6 +2288,7 @@ write_history_record() {
         "true" \
         "$(json_q "native-pg18-encrypted-pitr-cadence")" \
         "$(json_q "openssl-aes-256-cbc")" \
+        "$(json_q "hmac-sha256")" \
         "$(json_q "none")" \
         "$(json_b "$([ -n "$BASE_OFFSITE_DIR_RESOLVED" ] || [ -n "$WAL_OFFSITE_DIR_RESOLVED" ] && printf 1 || printf 0)")" \
         "$(json_b "$OFFSITE_IMMUTABLE")" \

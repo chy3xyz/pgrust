@@ -497,6 +497,12 @@ assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "cipher=aes-256-
 assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "kdf=pbkdf2"
 assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "kdf_iter=200000"
 assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "kdf_digest=sha256"
+assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "mac_alg=hmac-sha256"
+assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "ciphertext_mac="
+if ! grep -Eq '^ciphertext_mac=[0-9a-f]{64}$' "$ENC_FILE.meta"; then
+    fail "backup-encrypted-mac-field" "ciphertext_mac missing or malformed" "$(cat "$ENC_FILE.meta")"
+fi
+pass "backup-encrypted-mac-field"
 assert_file_contains "backup-encrypted-stream" "$ENC_FILE.meta" "compress=gzip:6"
 assert_file_not_contains "backup-encrypted-stream" "$ENC_FILE.meta" "passphrase"
 assert_file_not_contains "backup-encrypted-stream" "$ENC_FILE.meta" "$SECRET"
@@ -588,7 +594,7 @@ assert_tmp_empty "restore-encrypted-env-passphrase" "$RESTORE_TMP"
 run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
     bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$RT_REMOTE" \
     --passphrase-file "$WRONG_KEY_FILE" --dry-run
-expect_fail_substr "restore-encrypted-wrong-key" "failed to decrypt backup"
+expect_fail_substr "restore-encrypted-wrong-key" "ciphertext MAC verification failed"
 assert_tmp_empty "restore-encrypted-wrong-key" "$RESTORE_TMP"
 assert_no_secret "restore-encrypted-wrong-key" "$ALL_LOG" "$RT_DIR" "$RT_OFFSITE"
 
@@ -628,7 +634,7 @@ if [ "$LAST_RC" -eq 0 ]; then
     fail "restore-encrypted-truncated-ciphertext" "expected failure but succeeded" "$LAST_OUT"
 fi
 case "$LAST_OUT" in
-    *"failed to decrypt backup"*|*"does not look like a readable"*) ;;
+    *"failed to decrypt backup"*|*"does not look like a readable"*|*"ciphertext MAC verification failed"*) ;;
     *) fail "restore-encrypted-truncated-ciphertext" "unexpected failure output" "$LAST_OUT" ;;
 esac
 assert_tmp_empty "restore-encrypted-truncated-ciphertext" "$RESTORE_TMP"
@@ -638,7 +644,8 @@ pass "restore-encrypted-truncated-ciphertext"
 cp "$RT_REMOTE.meta" "$NEG_DIR/flipped.dump.enc.meta"
 cp "$RT_REMOTE" "$NEG_DIR/flipped.dump.enc"
 FLIP_OFFSET=20
-printf 'Z' | dd of="$NEG_DIR/flipped.dump.enc" bs=1 seek="$FLIP_OFFSET" count=1 conv=notrunc >/dev/null 2>&1
+perl -e 'open(my $f, "+<:raw", $ARGV[0]) or die "open: $!"; seek($f, $ARGV[1], 0) or die "seek: $!"; read($f, my $b, 1) == 1 or die "read"; my $v = chr(ord($b) ^ 0x01); seek($f, $ARGV[1], 0) or die "seek"; print $f $v or die "write"; close($f);' \
+    "$NEG_DIR/flipped.dump.enc" "$FLIP_OFFSET"
 printf '%s  %s\n' "$(sha256_of "$NEG_DIR/flipped.dump.enc")" "flipped.dump.enc" \
     > "$NEG_DIR/flipped.dump.enc.sha256"
 run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
@@ -649,6 +656,58 @@ if [ "$LAST_RC" -eq 0 ]; then
 fi
 assert_tmp_empty "restore-encrypted-tampered-ciphertext" "$RESTORE_TMP"
 pass "restore-encrypted-tampered-ciphertext"
+
+# Tampered stored MAC fails closed (wrong MAC, valid ciphertext/sha256).
+cp "$RT_REMOTE" "$NEG_DIR/badmac.dump.enc"
+cp "$RT_REMOTE.sha256" "$NEG_DIR/badmac.dump.enc.sha256"
+sed 's/^ciphertext_mac=.*/ciphertext_mac=0000000000000000000000000000000000000000000000000000000000000000/' \
+    "$RT_REMOTE.meta" > "$NEG_DIR/badmac.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$NEG_DIR/badmac.dump.enc" \
+    --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-encrypted-tampered-mac" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-encrypted-tampered-mac" "$RESTORE_TMP"
+
+# Tampered authenticated metadata field (database=) fails MAC closed.
+cp "$RT_REMOTE" "$NEG_DIR/badmeta.dump.enc"
+cp "$RT_REMOTE.sha256" "$NEG_DIR/badmeta.dump.enc.sha256"
+sed 's/^database=.*/database=tampered_other_db/' "$RT_REMOTE.meta" > "$NEG_DIR/badmeta.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$NEG_DIR/badmeta.dump.enc" \
+    --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-encrypted-tampered-meta-field" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-encrypted-tampered-meta-field" "$RESTORE_TMP"
+
+# Tampered sha256 metadata line (with matching checksum sidecar) fails MAC.
+cp "$RT_REMOTE" "$NEG_DIR/badmetasha.dump.enc"
+cp "$RT_REMOTE.sha256" "$NEG_DIR/badmetasha.dump.enc.sha256"
+sed "s/^sha256=.*/sha256=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/" \
+    "$RT_REMOTE.meta" > "$NEG_DIR/badmetasha.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$NEG_DIR/badmetasha.dump.enc" \
+    --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-encrypted-tampered-meta-sha" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-encrypted-tampered-meta-sha" "$RESTORE_TMP"
+
+# Legacy unauthenticated encrypted metadata (missing MAC fields) is refused.
+cp "$RT_REMOTE" "$NEG_DIR/legacy.dump.enc"
+cp "$RT_REMOTE.sha256" "$NEG_DIR/legacy.dump.enc.sha256"
+grep -v -E '^(mac_alg|ciphertext_mac)=' "$RT_REMOTE.meta" > "$NEG_DIR/legacy.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$NEG_DIR/legacy.dump.enc" \
+    --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-encrypted-legacy-no-mac" "must contain exactly one mac_alg and ciphertext_mac"
+assert_tmp_empty "restore-encrypted-legacy-no-mac" "$RESTORE_TMP"
+
+# Unsupported mac_alg fails closed.
+cp "$RT_REMOTE" "$NEG_DIR/badalg.dump.enc"
+cp "$RT_REMOTE.sha256" "$NEG_DIR/badalg.dump.enc.sha256"
+sed 's/^mac_alg=.*/mac_alg=hmac-sha1/' "$RT_REMOTE.meta" > "$NEG_DIR/badalg.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RESTORE_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$NEG_DIR/badalg.dump.enc" \
+    --passphrase-file "$KEY_FILE" --dry-run
+expect_fail_substr "restore-encrypted-bad-mac-alg" "unsupported or missing mac_alg"
+assert_tmp_empty "restore-encrypted-bad-mac-alg" "$RESTORE_TMP"
 
 # Encrypted dump without checksum sidecar must fail closed.
 cp "$RT_REMOTE" "$NEG_DIR/nock.dump.enc"

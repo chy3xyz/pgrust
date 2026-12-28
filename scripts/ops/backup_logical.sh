@@ -9,6 +9,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 REQUIRED_PG_MAJOR=18
 
 PG_BIN=${PG_BIN:-}
@@ -38,12 +40,16 @@ ENC_KDF_DIGEST=sha256
 ENCRYPT_ARG_SET=0
 PASSPHRASE_ARG_SET=0
 KMS_WRAP_COMMAND=${BACKUP_KMS_WRAP_COMMAND:-}
+KMS_UNWRAP_COMMAND=${BACKUP_KMS_UNWRAP_COMMAND:-}
 KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-default}
 KMS_WRAP_ARG_SET=0
 KMS_KEY_ARG_SET=0
+KMS_UNWRAP_ARG_SET=0
 KMS_WRAP_SCHEME=operator-command-v1
 KMS_TMP_DIR=""
-IMMUTABLE_FORMAT=pgrust-immutable-offsite-manifest-v1
+MAC_TMP_DIR=""
+IMMUTABLE_FORMAT=pgrust-immutable-offsite-manifest-v2
+MAC_ALG=hmac-sha256
 IMMUTABLE_MANIFEST_NAME=immutable-manifest.tsv
 IMMUTABLE_RECORD_EXISTS=0
 IMMUTABLE_ENTRY_COUNT=0
@@ -108,12 +114,17 @@ Encryption (optional; plain backups remain the default):
                           salted PBKDF2-HMAC-SHA256 (200000 iterations) into
                           <base>.dump.enc; no unencrypted dump is written to
                           disk. The .sha256 and .meta sidecars cover the
-                          ciphertext. kms-envelope generates a random 32-byte
-                          DEK from /dev/urandom, wraps it with an operator KMS
-                          command, encrypts the dump with OpenSSL AES-256-CBC
-                          (PBKDF2-HMAC-SHA256, 200000 iterations; DEK passed
-                          only via a private pipe, never argv/logs/meta), and
-                          stores wrapped_dek (base64) plus kms_key_id in .meta.
+                          ciphertext. Both encrypted modes add encrypt-then-MAC
+                          authentication: .meta records mac_alg=hmac-sha256 and
+                          ciphertext_mac=<64 hex> over the ciphertext plus all
+                          other .meta lines (MAC key derived from the passphrase
+                          or raw DEK via HMAC-SHA256 domain separation). kms-envelope
+                          generates a random 32-byte DEK from /dev/urandom, wraps
+                          it with an operator KMS command, encrypts the dump with
+                          OpenSSL AES-256-CBC (PBKDF2-HMAC-SHA256, 200000
+                          iterations; DEK passed only via a private pipe, never
+                          argv/logs/meta), and stores wrapped_dek (base64) plus
+                          kms_key_id in .meta.
   --passphrase-file FILE  Read the encryption passphrase (first line) from
                           FILE (or BACKUP_ENCRYPT_PASSPHRASE_FILE). Required
                           for openssl-aes-256-cbc. The passphrase is never
@@ -133,6 +144,13 @@ Encryption (optional; plain backups remain the default):
                           wrap command and recorded in .meta (or
                           BACKUP_KMS_KEY_ID; default: default). Must be a safe
                           identifier [A-Za-z0-9._:@-]+.
+  --kms-unwrap-command CMD
+                          Optional operator KMS/HSM unwrap command used only by
+                          --offsite-verify-immutable to unwrap a kms-envelope
+                          DEK from .meta and verify ciphertext_mac (or
+                          BACKUP_KMS_UNWRAP_COMMAND). Same command contract as
+                          restore_drill.sh: wrapped bytes on stdin, raw 32-byte
+                          DEK on stdout; stderr suppressed.
 
 Offsite copy (optional):
   --offsite-dir DIR       Copy the published dump and its .sha256/.meta
@@ -155,11 +173,11 @@ Offsite copy (optional):
                           After verified publication of backup + .sha256 +
                           .meta, chmods all three 0444, fsyncs the directory,
                           and appends a record to immutable-manifest.tsv
-                          (format pgrust-immutable-offsite-manifest-v1;
+                          (format pgrust-immutable-offsite-manifest-v2;
                           verified_at_utc, backup_file, sha256, bytes,
-                          encryption, key_id, mode). Existing lines are
-                          validated and conflicting hashes are refused; files
-                          are never deleted.
+                          encryption, key_id, mode, mac_alg, ciphertext_mac).
+                          Existing lines are validated and conflicting hashes
+                          are refused; files are never deleted.
   --offsite-chattr        With --offsite-immutable, also attempt chattr +i on
                           the published backup and sidecars. Warns honestly if
                           chattr is unavailable/unsupported (files still 0444);
@@ -169,13 +187,19 @@ Offsite copy (optional):
                           requires --offsite-dir; checks manifest format/entries,
                           file existence, no write bits, SHA-256/sidecar/meta
                           consistency, and that all backup sets and sidecars are
-                          accounted for. Fails closed; no database connection.
+                          accounted for. For encrypted artifacts, requires
+                          --passphrase-file (openssl-aes-256-cbc) or
+                          --kms-unwrap-command (kms-envelope) and recomputes the
+                          ciphertext HMAC-SHA256 over the authenticated
+                          metadata + ciphertext; missing/mismatched MAC fails
+                          closed. No database connection.
 
 Environment:
   PG_BIN, PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD, PGPASSFILE,
   BACKUP_DIR, BACKUP_COMPRESS, BACKUP_KEEP, BACKUP_ENCRYPT,
   BACKUP_ENCRYPT_PASSPHRASE_FILE, BACKUP_KMS_WRAP_COMMAND,
-  BACKUP_KMS_KEY_ID, BACKUP_OFFSITE_DIR, BACKUP_OFFSITE_KEEP,
+  BACKUP_KMS_UNWRAP_COMMAND, BACKUP_KMS_KEY_ID, BACKUP_OFFSITE_DIR,
+  BACKUP_OFFSITE_KEEP,
   BACKUP_OFFSITE_IMMUTABLE, BACKUP_OFFSITE_CHATTR, OPENSSL_BIN are honored.
   The connection password and encryption passphrase are never printed. Set
   PGPASSFILE (mode 0600) or PGPASSWORD, or use --password-file.
@@ -185,11 +209,16 @@ Notes:
   - Dumps one database; cluster roles/globals are not included. Use official
     PostgreSQL 18 pg_dumpall --globals-only separately if needed.
   - Dump files contain sensitive data; umask 077 makes new files 0600.
-  - Passphrase encryption uses OpenSSL pbkdf2 with a key file; kms-envelope
-    delegates wrapping to an operator-supplied KMS/HSM command (no built-in
-    KMS/HSM/cloud client). Neither is a substitute for external key management,
-    separate key storage, or cloud/object-lock offsite transport. Local
-    0444/chattr immutability is not a remote WORM guarantee.
+  - Passphrase encryption uses OpenSSL AES-256-CBC/PBKDF2 with a key file;
+    kms-envelope delegates wrapping to an operator-supplied KMS/HSM command
+    (no built-in KMS/HSM/cloud client). Both encrypted modes add
+    encrypt-then-MAC HMAC-SHA256 (mac_alg/ciphertext_mac in .meta) over the
+    ciphertext and all other .meta lines; there is no AEAD/GCM and no separate
+    MAC key management (the MAC key is derived from the same passphrase or
+    DEK), and legacy encrypted artifacts without a MAC are refused. Neither is
+    a substitute for external key management, separate key storage, or
+    cloud/object-lock offsite transport. Local 0444/chattr immutability is not
+    a remote WORM guarantee.
 EOF
 }
 
@@ -221,6 +250,9 @@ cleanup() {
     fi
     if [ -n "${KMS_TMP_DIR:-}" ] && [ -d "$KMS_TMP_DIR" ]; then
         rm -rf -- "$KMS_TMP_DIR"
+    fi
+    if [ -n "${MAC_TMP_DIR:-}" ] && [ -d "$MAC_TMP_DIR" ]; then
+        rm -rf -- "$MAC_TMP_DIR"
     fi
     exit "$status"
 }
@@ -274,6 +306,121 @@ sha256_file() {
     fi
 }
 
+resolve_hmac_helper() {
+    [ -f "$HMAC_HELPER" ] && [ -r "$HMAC_HELPER" ] || die "shared HMAC helper is missing or unreadable: $HMAC_HELPER"
+    command -v perl >/dev/null 2>&1 || die "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
+}
+
+is_mac_hex() {
+    case "$1" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
+validate_meta_mac_fields() {
+    local meta=$1 label=$2
+    local count mac_alg cmac
+    count=$(grep -c '^mac_alg=' "$meta" 2>/dev/null || true)
+    [ "$count" -eq 1 ] || die "encrypted artifact is missing or has duplicate mac_alg in metadata (${count}): $meta ($label)"
+    count=$(grep -c '^ciphertext_mac=' "$meta" 2>/dev/null || true)
+    [ "$count" -eq 1 ] || die "encrypted artifact is missing or has duplicate ciphertext_mac in metadata (${count}): $meta ($label)"
+    mac_alg=$(sed -n 's/^mac_alg=//p' "$meta" | head -n 1 | tr -d '\r')
+    cmac=$(sed -n 's/^ciphertext_mac=//p' "$meta" | head -n 1 | tr -d '\r')
+    [ "$mac_alg" = "$MAC_ALG" ] || die "unsupported mac_alg '$mac_alg' in metadata (expected $MAC_ALG): $meta ($label)"
+    is_mac_hex "$cmac" || die "invalid ciphertext_mac in metadata (expected 64 hex): $meta ($label)"
+    cmac=$(printf '%s' "$cmac" | tr 'A-F' 'a-f')
+    printf '%s\n' "$cmac"
+}
+
+compute_backup_mac_from_context() {
+    local key_file=$1 key_mode=$2 data_file=$3 label=$4
+    local mac
+    resolve_hmac_helper
+    mac=$(perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" --data "$data_file" --context-file -) \
+        || die "failed to compute ciphertext HMAC-SHA256 for $label (no artifact published)"
+    is_mac_hex "$mac" || die "HMAC helper returned invalid ciphertext MAC for $label"
+    printf '%s\n' "$mac"
+}
+
+verify_backup_artifact_mac() {
+    local meta=$1 cipher=$2 label=$3
+    local enc cmac mac_alg count key_file key_mode key_id wrapped tmpdir rc
+    enc=$(sed -n 's/^encryption=//p' "$meta" | head -n 1 | tr -d '\r')
+    if [ -z "$enc" ] || [ "$enc" = none ]; then
+        return 0
+    fi
+    resolve_hmac_helper
+    cmac=$(validate_meta_mac_fields "$meta" "$label") || exit 1
+    case "$enc" in
+        openssl-aes-256-cbc)
+            [ -n "$PASSPHRASE_FILE" ] || die "encrypted artifact requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE to verify ciphertext MAC: $label"
+            if [ -L "$PASSPHRASE_FILE" ] || [ ! -f "$PASSPHRASE_FILE" ] || [ ! -r "$PASSPHRASE_FILE" ]; then
+                die "passphrase file is missing, unreadable, or a symlink: $PASSPHRASE_FILE"
+            fi
+            IFS= read -r first_line < "$PASSPHRASE_FILE" || true
+            [ -n "${first_line:-}" ] || die "passphrase file first line is empty: $PASSPHRASE_FILE"
+            unset first_line
+            key_file=$PASSPHRASE_FILE
+            key_mode=passphrase
+            ;;
+        kms-envelope)
+            [ -n "$KMS_UNWRAP_COMMAND" ] || die "kms-envelope artifact requires --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND to verify ciphertext MAC: $label"
+            [ -n "$OPENSSL_BIN" ] || {
+                if ! OPENSSL_BIN=$(command -v openssl 2>/dev/null) || [ -z "$OPENSSL_BIN" ]; then
+                    die "openssl not found on PATH; cannot decode wrapped_dek for MAC verification"
+                fi
+            }
+            key_id=$(sed -n 's/^kms_key_id=//p' "$meta" | head -n 1 | tr -d '\r')
+            wrapped=$(sed -n 's/^wrapped_dek=//p' "$meta" | head -n 1 | tr -d '\r')
+            [ -n "$key_id" ] && [ -n "$wrapped" ] || die "kms-envelope metadata missing kms_key_id/wrapped_dek: $meta ($label)"
+            tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-backup-mac.XXXXXX") || die "cannot create private MAC verification directory"
+            chmod 700 "$tmpdir" || die "cannot secure private MAC verification directory"
+            MAC_TMP_DIR=$tmpdir
+            if ! printf '%s' "$wrapped" | "$OPENSSL_BIN" base64 -d -A > "$tmpdir/wrapped.bin" 2>/dev/null; then
+                die "failed to decode wrapped_dek for MAC verification: $meta ($label)"
+            fi
+            : > "$tmpdir/dek.bin" || die "cannot create private DEK verification file"
+            chmod 600 "$tmpdir/dek.bin" 2>/dev/null || true
+            set +e
+            ( ulimit -f 128 2>/dev/null || true; KMS_KEY_ID="$key_id" /bin/sh -c "$KMS_UNWRAP_COMMAND" ) \
+                < "$tmpdir/wrapped.bin" > "$tmpdir/dek.bin" 2> "$tmpdir/unwrap.log"
+            rc=$?
+            set -e
+            rm -f -- "$tmpdir/wrapped.bin" "$tmpdir/unwrap.log"
+            if [ "$rc" -ne 0 ]; then
+                rm -rf -- "$tmpdir"
+                MAC_TMP_DIR=""
+                die "kms unwrap command failed while verifying ciphertext MAC (key_id=$key_id): $label"
+            fi
+            [ "$(wc -c < "$tmpdir/dek.bin" | tr -d ' ')" = 32 ] || {
+                rm -rf -- "$tmpdir"
+                MAC_TMP_DIR=""
+                die "kms unwrap command returned wrong DEK size while verifying MAC: $label"
+            }
+            key_file="$tmpdir/dek.bin"
+            key_mode=raw
+            ;;
+        *)
+            die "unsupported encryption '$enc' in metadata: $meta ($label)"
+            ;;
+    esac
+    if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+        | perl "$HMAC_HELPER" --key-file "$key_file" --key-mode "$key_mode" \
+            --data "$cipher" --context-file - --check "$cmac" >/dev/null 2>&1; then
+        if [ -n "${tmpdir:-}" ] && [ -d "$tmpdir" ]; then
+            rm -rf -- "$tmpdir"
+            MAC_TMP_DIR=""
+        fi
+        die "ciphertext MAC verification failed for $label (wrong passphrase/key or tampered ciphertext/metadata)"
+    fi
+    if [ -n "${tmpdir:-}" ] && [ -d "$tmpdir" ]; then
+        rm -rf -- "$tmpdir"
+        MAC_TMP_DIR=""
+    fi
+    return 0
+}
+
 fsync_path() {
     local path=$1
     if command -v python3 >/dev/null 2>&1; then
@@ -323,12 +470,12 @@ ensure_readonly_file() {
 }
 
 immutable_manifest_validate_entries() {
-    local dir=$1
+    local dir=$1 verify_mac=${2:-0}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
     local first_line line line_no=0 tab=$'\t' re
-    local f_base f_sha f_bytes f_enc f_key f_mode
+    local f_base f_sha f_bytes f_enc f_key f_mode f_mac_alg f_cmac
     local f_sha_lc f_mode_num path actual_mode actual_sha actual_bytes
-    local sha_side meta_side sf sf_mode count side_line m_fmt m_file m_sha m_bytes m_enc m_cipher m_kdf m_iter m_digest m_key m_scheme m_wrapped m_sha_lc
+    local sha_side meta_side sf sf_mode count side_line m_fmt m_file m_sha m_bytes m_enc m_cipher m_kdf m_iter m_digest m_key m_scheme m_wrapped m_sha_lc m_mac_alg m_cmac meta_cmac
     IMMUTABLE_ENTRY_COUNT=0
     IMMUTABLE_SEEN_BASES=""
     if [ -L "$manifest" ]; then
@@ -344,7 +491,7 @@ immutable_manifest_validate_entries() {
     if [ "$first_line" != "# format=$IMMUTABLE_FORMAT" ]; then
         die "invalid immutable manifest header (expected '# format=$IMMUTABLE_FORMAT'): $manifest"
     fi
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})$"
+    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}(none|openssl-aes-256-cbc|kms-envelope)${tab}([^${tab}]+)${tab}(0?[0-7]{4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -359,6 +506,8 @@ immutable_manifest_validate_entries() {
         f_enc=${BASH_REMATCH[5]}
         f_key=${BASH_REMATCH[6]}
         f_mode=${BASH_REMATCH[7]}
+        f_mac_alg=${BASH_REMATCH[8]}
+        f_cmac=${BASH_REMATCH[9]}
         case "$f_base" in
             /*|*/*|.|..|.*)
                 die "invalid backup_file '$f_base' in immutable manifest line $line_no: $manifest"
@@ -380,6 +529,19 @@ immutable_manifest_validate_entries() {
         elif [ "$f_key" != none ]; then
             die "non-KMS immutable record must use key_id=none: $f_base"
         fi
+        case "$f_enc" in
+            none)
+                if [ "$f_mac_alg" != none ] || [ "$f_cmac" != none ]; then
+                    die "unencrypted immutable record must use mac_alg=none ciphertext_mac=none: $f_base"
+                fi
+                ;;
+            openssl-aes-256-cbc|kms-envelope)
+                if [ "$f_mac_alg" != "$MAC_ALG" ] || ! is_mac_hex "$f_cmac"; then
+                    die "encrypted immutable record has missing/invalid mac_alg or ciphertext_mac: $f_base"
+                fi
+                f_cmac=$(printf '%s' "$f_cmac" | tr 'A-F' 'a-f')
+                ;;
+        esac
         if grep -Fqx -- "$f_base" <<< "$IMMUTABLE_SEEN_BASES"; then
             die "duplicate immutable manifest record for '$f_base': $manifest"
         fi
@@ -447,6 +609,8 @@ immutable_manifest_validate_entries() {
         m_key=$(sed -n 's/^kms_key_id=//p' "$meta_side" | head -n 1 | tr -d '\r')
         m_scheme=$(sed -n 's/^kms_wrap_scheme=//p' "$meta_side" | head -n 1 | tr -d '\r')
         m_wrapped=$(sed -n 's/^wrapped_dek=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_mac_alg=$(sed -n 's/^mac_alg=//p' "$meta_side" | head -n 1 | tr -d '\r')
+        m_cmac=$(sed -n 's/^ciphertext_mac=//p' "$meta_side" | head -n 1 | tr -d '\r')
         if [ "$m_fmt" != pgrust-backup-metadata-v1 ] || [ "$m_file" != "$f_base" ]; then
             die "immutable metadata sidecar format/backup_file mismatch: $meta_side"
         fi
@@ -459,10 +623,17 @@ immutable_manifest_validate_entries() {
                 if [ -n "$m_enc" ] && [ "$m_enc" != none ]; then
                     die "immutable metadata declares encryption='$m_enc' but manifest says none: $meta_side"
                 fi
+                if [ -n "$m_mac_alg" ] || [ -n "$m_cmac" ]; then
+                    die "unencrypted immutable metadata unexpectedly declares MAC fields: $meta_side"
+                fi
                 ;;
             openssl-aes-256-cbc)
                 if [ "$m_enc" != "$f_enc" ] || [ "$m_cipher" != aes-256-cbc ] || [ "$m_kdf" != pbkdf2 ] || [ "$m_iter" != 200000 ] || [ "$m_digest" != sha256 ]; then
                     die "immutable metadata encryption fields do not match manifest: $meta_side"
+                fi
+                meta_cmac=$(validate_meta_mac_fields "$meta_side" "$f_base") || exit 1
+                if [ "$m_mac_alg" != "$MAC_ALG" ] || [ "$meta_cmac" != "$f_cmac" ]; then
+                    die "immutable metadata MAC fields do not match immutable manifest for '$f_base': $meta_side"
                 fi
                 ;;
             kms-envelope)
@@ -475,8 +646,15 @@ immutable_manifest_validate_entries() {
                 if [ "$m_scheme" != "$KMS_WRAP_SCHEME" ] || [ -z "$m_wrapped" ]; then
                     die "immutable metadata kms_wrap_scheme/wrapped_dek invalid: $meta_side"
                 fi
+                meta_cmac=$(validate_meta_mac_fields "$meta_side" "$f_base") || exit 1
+                if [ "$m_mac_alg" != "$MAC_ALG" ] || [ "$meta_cmac" != "$f_cmac" ]; then
+                    die "immutable metadata MAC fields do not match immutable manifest for '$f_base': $meta_side"
+                fi
                 ;;
         esac
+        if [ "$verify_mac" -eq 1 ] && [ "$f_enc" != none ]; then
+            verify_backup_artifact_mac "$meta_side" "$path" "$f_base"
+        fi
         IMMUTABLE_ENTRY_COUNT=$((IMMUTABLE_ENTRY_COUNT + 1))
     done < "$manifest"
     if [ "$IMMUTABLE_ENTRY_COUNT" -lt 1 ]; then
@@ -485,28 +663,30 @@ immutable_manifest_validate_entries() {
 }
 
 immutable_precheck_conflict() {
-    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mac_alg=${7:-none} cmac=${8:-none}
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME"
-    local existing e_sha e_bytes e_enc e_key e_sha_lc sha_lc
+    local existing e_sha e_bytes e_enc e_key e_mac_alg e_cmac e_sha_lc sha_lc cmac_lc
     IMMUTABLE_RECORD_EXISTS=0
     if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
         return 0
     fi
-    immutable_manifest_validate_entries "$dir"
+    immutable_manifest_validate_entries "$dir" 0
     existing=$(awk -F '\t' -v b="$base" '!/^#/ && $2 == b { print; exit }' "$manifest")
     if [ -n "$existing" ]; then
-        IFS=$'\t' read -r _ _ e_sha e_bytes e_enc e_key _ <<< "$existing"
+        IFS=$'\t' read -r _ _ e_sha e_bytes e_enc e_key _ e_mac_alg e_cmac <<< "$existing"
         e_sha_lc=$(printf '%s' "$e_sha" | tr 'A-F' 'a-f')
         sha_lc=$(printf '%s' "$sha" | tr 'A-F' 'a-f')
-        if [ "$e_sha_lc" != "$sha_lc" ] || [ "$e_bytes" != "$bytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key_id" ]; then
-            die "conflicting immutable manifest entry for '$base' (manifest sha256=$e_sha_lc bytes=$e_bytes encryption=$e_enc key_id=$e_key; new sha256=$sha_lc bytes=$bytes encryption=$enc key_id=$key_id); refusing to overwrite immutable record"
+        e_cmac=$(printf '%s' "$e_cmac" | tr 'A-F' 'a-f')
+        cmac_lc=$(printf '%s' "$cmac" | tr 'A-F' 'a-f')
+        if [ "$e_sha_lc" != "$sha_lc" ] || [ "$e_bytes" != "$bytes" ] || [ "$e_enc" != "$enc" ] || [ "$e_key" != "$key_id" ] || [ "$e_mac_alg" != "$mac_alg" ] || [ "$e_cmac" != "$cmac_lc" ]; then
+            die "conflicting immutable manifest entry for '$base' (manifest sha256=$e_sha_lc bytes=$e_bytes encryption=$e_enc key_id=$e_key mac_alg=$e_mac_alg ciphertext_mac=$e_cmac; new sha256=$sha_lc bytes=$bytes encryption=$enc key_id=$key_id mac_alg=$mac_alg ciphertext_mac=$cmac_lc); refusing to overwrite immutable record"
         fi
         IMMUTABLE_RECORD_EXISTS=1
     fi
 }
 
 immutable_append_record() {
-    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mode=$7
+    local dir=$1 base=$2 sha=$3 bytes=$4 enc=$5 key_id=$6 mode=$7 mac_alg=$8 cmac=$9
     local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at
     if [ -L "$manifest" ]; then
         die "immutable manifest is a symlink: $manifest"
@@ -516,8 +696,8 @@ immutable_append_record() {
         chmod 600 "$manifest" 2>/dev/null || true
     fi
     verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" >> "$manifest" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$verified_at" "$base" "$sha" "$bytes" "$enc" "$key_id" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
         || die "cannot append immutable manifest record: $manifest"
     fsync_path "$manifest" || die "failed to fsync immutable manifest: $manifest"
     fsync_path "$dir" || die "failed to fsync offsite directory after immutable manifest append: $dir"
@@ -570,7 +750,7 @@ verify_immutable_directory() {
     if [ ! -e "$manifest" ]; then
         die "immutable manifest not found: $manifest"
     fi
-    immutable_manifest_validate_entries "$dir"
+    immutable_manifest_validate_entries "$dir" 1
     list=$(find "$dir" -maxdepth 1 \( -name '*.dump' -o -name '*.dump.enc' \) -print 2>/dev/null | LC_ALL=C sort) || die "failed to enumerate immutable backups in $dir"
     while IFS= read -r path; do
         [ -n "$path" ] || continue
@@ -761,6 +941,17 @@ while [ $# -gt 0 ]; do
             KMS_KEY_ARG_SET=1
             shift
             ;;
+        --kms-unwrap-command)
+            need_value "$1" "$#"
+            KMS_UNWRAP_COMMAND=$2
+            KMS_UNWRAP_ARG_SET=1
+            shift 2
+            ;;
+        --kms-unwrap-command=*)
+            KMS_UNWRAP_COMMAND=${1#*=}
+            KMS_UNWRAP_ARG_SET=1
+            shift
+            ;;
         --dry-run|--check)
             DRY_RUN=1
             shift
@@ -802,6 +993,10 @@ if ! OFFSITE_IMMUTABLE=$(normalize_bool "$OFFSITE_IMMUTABLE" BACKUP_OFFSITE_IMMU
 fi
 if ! OFFSITE_CHATTR=$(normalize_bool "$OFFSITE_CHATTR" BACKUP_OFFSITE_CHATTR 2>/dev/null) || [ -z "$OFFSITE_CHATTR" ]; then
     usage_error "BACKUP_OFFSITE_CHATTR must be boolean (0/1)"
+fi
+
+if [ "$KMS_UNWRAP_ARG_SET" -eq 1 ] && [ "$VERIFY_IMMUTABLE" -ne 1 ]; then
+    usage_error "--kms-unwrap-command is only valid with --offsite-verify-immutable"
 fi
 
 if [ "$VERIFY_IMMUTABLE" -eq 1 ]; then
@@ -1148,9 +1343,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: compression=$COMPRESS"
     fi
     if [ "$RESOLVED_ENCRYPT" = openssl-aes-256-cbc ]; then
-        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (streamed to ciphertext; passphrase file configured, value not printed)"
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG (streamed to ciphertext; passphrase file configured, value not printed)"
     elif [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
-        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME (random 32-byte DEK wrapped by configured operator command; command not printed)"
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG (random 32-byte DEK wrapped by configured operator command; command not printed)"
     fi
     if [ -n "$OFFSITE_DIR" ]; then
         info "dry-run: would replicate verified backup ($BASE + .sha256, .meta) to offsite directory: $OFFSITE_OUT_DIR"
@@ -1274,20 +1469,11 @@ if [ "$SHA256" != "$SHA256_VERIFY" ] || [ -z "$SHA256" ]; then
 fi
 
 DUMP_BYTES=$(wc -c < "$PARTIAL_FILE" | tr -d ' ')
-
-mv -- "$PARTIAL_FILE" "$DUMP_PATH" || die "cannot move dump into place: $DUMP_PATH"
-PARTIAL_FILE=""
-
-printf '%s  %s\n' "$SHA256" "$BASE" > "$DUMP_PATH.sha256" || die "cannot write checksum file"
-if [ "$(sha256_file "$DUMP_PATH")" != "$SHA256" ]; then
-    die "checksum verification failed after moving dump into place"
-fi
-
 FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 END_EPOCH=$(date +%s)
 DURATION=$((END_EPOCH - START_EPOCH))
 
-{
+write_backup_meta_body() {
     printf 'format=pgrust-backup-metadata-v1\n'
     printf 'backup_file=%s\n' "$BASE"
     printf 'backup_path=%s\n' "$DUMP_PATH"
@@ -1320,6 +1506,41 @@ DURATION=$((END_EPOCH - START_EPOCH))
             printf 'wrapped_dek=%s\n' "$WRAPPED_DEK_B64"
         fi
     fi
+}
+
+CIPHERTEXT_MAC=""
+ARTIFACT_MAC_ALG=none
+ARTIFACT_MAC=none
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    resolve_hmac_helper
+    if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
+        HMAC_KEY_FILE=$KMS_DEK_FILE
+        HMAC_KEY_MODE=raw
+    else
+        HMAC_KEY_FILE=$PASSPHRASE_FILE
+        HMAC_KEY_MODE=passphrase
+    fi
+    [ -f "$HMAC_KEY_FILE" ] && [ -r "$HMAC_KEY_FILE" ] || die "MAC key material is missing or unreadable; no backup published"
+    CIPHERTEXT_MAC=$(write_backup_meta_body | compute_backup_mac_from_context "$HMAC_KEY_FILE" "$HMAC_KEY_MODE" "$PARTIAL_FILE" "$BASE")
+    is_mac_hex "$CIPHERTEXT_MAC" || die "ciphertext MAC computation failed; no backup published"
+    ARTIFACT_MAC_ALG=$MAC_ALG
+    ARTIFACT_MAC=$CIPHERTEXT_MAC
+fi
+
+mv -- "$PARTIAL_FILE" "$DUMP_PATH" || die "cannot move dump into place: $DUMP_PATH"
+PARTIAL_FILE=""
+
+printf '%s  %s\n' "$SHA256" "$BASE" > "$DUMP_PATH.sha256" || die "cannot write checksum file"
+if [ "$(sha256_file "$DUMP_PATH")" != "$SHA256" ]; then
+    die "checksum verification failed after moving dump into place"
+fi
+
+{
+    write_backup_meta_body
+    if [ "$RESOLVED_ENCRYPT" != none ]; then
+        printf 'mac_alg=%s\n' "$MAC_ALG"
+        printf 'ciphertext_mac=%s\n' "$CIPHERTEXT_MAC"
+    fi
 } > "$DUMP_PATH.meta" || die "cannot write metadata file"
 
 if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
@@ -1332,9 +1553,9 @@ fi
 
 info "backup complete: $DUMP_PATH"
 if [ "$RESOLVED_ENCRYPT" = kms-envelope ]; then
-    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME (sha256 over ciphertext; DEK not logged)"
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST kms_key_id=$KMS_KEY_ID kms_wrap_scheme=$KMS_WRAP_SCHEME mac=$MAC_ALG (sha256+hmac over ciphertext+metadata; DEK not logged)"
 elif [ "$RESOLVED_ENCRYPT" != none ]; then
-    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (sha256 over ciphertext)"
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST mac=$MAC_ALG (sha256+hmac over ciphertext+metadata)"
 fi
 info "sha256=$SHA256 bytes=$DUMP_BYTES duration=${DURATION}s"
 
@@ -1396,7 +1617,7 @@ if [ -n "$OFFSITE_DIR" ]; then
         printf '%s: warning: offsite copy is unencrypted; consider --encrypt openssl-aes-256-cbc or kms-envelope\n' "$SCRIPT_NAME" >&2
     fi
     if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
-        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE"
+        immutable_precheck_conflict "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC"
     fi
     info "replicating backup to offsite directory: $OFFSITE_OUT_DIR"
     SHA_SIDECAR_SHA=$(sha256_file "$DUMP_PATH.sha256") || die "failed to compute sha256 of checksum sidecar"
@@ -1425,7 +1646,7 @@ if [ -n "$OFFSITE_DIR" ]; then
         ensure_readonly_file "$OFFSITE_OUT_DIR/$BASE.meta"
         fsync_path "$OFFSITE_OUT_DIR" || die "failed to fsync offsite directory after chmod 0444"
         if [ "$IMMUTABLE_RECORD_EXISTS" -eq 0 ]; then
-            immutable_append_record "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "0444"
+            immutable_append_record "$OFFSITE_OUT_DIR" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$KEY_ID_IMMUTABLE" "0444" "$ARTIFACT_MAC_ALG" "$ARTIFACT_MAC"
         else
             info "immutable manifest record already present for $BASE; not appending duplicate"
         fi

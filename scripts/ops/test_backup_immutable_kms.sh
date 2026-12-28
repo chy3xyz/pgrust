@@ -542,6 +542,11 @@ assert_file_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "kms_wrap_scheme=op
 assert_file_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "kms_key_id=key1"
 assert_file_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "wrapped_dek="
 assert_file_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "compress=gzip:6"
+assert_file_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "mac_alg=hmac-sha256"
+if ! grep -Eq '^ciphertext_mac=[0-9a-f]{64}$' "$KMS_LOCAL.meta"; then
+    fail "kms-backup-envelope" "kms metadata missing valid ciphertext_mac" "$(cat "$KMS_LOCAL.meta")"
+fi
+pass "kms-backup-mac-field"
 assert_file_not_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "passphrase"
 assert_file_not_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "$SECRET"
 assert_file_not_contains "kms-backup-envelope" "$KMS_LOCAL.meta" "PGDMP-STUB"
@@ -713,6 +718,39 @@ fi
 assert_tmp_empty "restore-kms-bad-wrapped-dek" "$RUN_TMP"
 pass "restore-kms-bad-wrapped-dek"
 
+# KMS-envelope authenticated MAC negatives: tampered MAC, tampered metadata,
+# tampered kms_key_id fail closed with no temp leftovers.
+cp "$KMS_LOCAL" "$KMS_NEG/badmac.dump.enc"
+cp "$KMS_LOCAL.sha256" "$KMS_NEG/badmac.dump.enc.sha256"
+sed 's/^ciphertext_mac=.*/ciphertext_mac=0000000000000000000000000000000000000000000000000000000000000000/' \
+    "$KMS_LOCAL.meta" > "$KMS_NEG/badmac.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$KMS_NEG/badmac.dump.enc" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD" --dry-run
+expect_fail_substr "restore-kms-tampered-mac" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-kms-tampered-mac" "$RUN_TMP"
+
+cp "$KMS_LOCAL" "$KMS_NEG/badmeta.dump.enc"
+cp "$KMS_LOCAL.sha256" "$KMS_NEG/badmeta.dump.enc.sha256"
+sed 's/^database=.*/database=tampered_other_db/' "$KMS_LOCAL.meta" > "$KMS_NEG/badmeta.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$KMS_NEG/badmeta.dump.enc" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD" --dry-run
+expect_fail_substr "restore-kms-tampered-meta" "ciphertext MAC verification failed"
+assert_tmp_empty "restore-kms-tampered-meta" "$RUN_TMP"
+
+cp "$KMS_LOCAL" "$KMS_NEG/badkeyid.dump.enc"
+cp "$KMS_LOCAL.sha256" "$KMS_NEG/badkeyid.dump.enc.sha256"
+sed 's/^kms_key_id=.*/kms_key_id=key2/' "$KMS_LOCAL.meta" > "$KMS_NEG/badkeyid.dump.enc.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$KMS_NEG/badkeyid.dump.enc" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD" --dry-run
+if [ "$LAST_RC" -eq 0 ]; then
+    fail "restore-kms-tampered-key-id" "expected failure" "$LAST_OUT"
+fi
+assert_tmp_empty "restore-kms-tampered-key-id" "$RUN_TMP"
+pass "restore-kms-tampered-key-id"
+
 # --- Rekey -------------------------------------------------------------------
 
 REKEY_TARGET="$TMPROOT/rekey-local"
@@ -847,7 +885,7 @@ IMM_MANIFEST="$IMM_OFF/immutable-manifest.tsv"
 if [ ! -s "$IMM_MANIFEST" ]; then
     fail "immutable-offsite-kms-backup" "immutable manifest missing"
 fi
-assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "# format=pgrust-immutable-offsite-manifest-v1"
+assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "# format=pgrust-immutable-offsite-manifest-v2"
 assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "$IMM_BASE"
 assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "$(sha256_of "$IMM_OFF_DUMP")"
 assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "kms-envelope"
@@ -856,8 +894,8 @@ assert_file_contains "immutable-offsite-kms-backup" "$IMM_MANIFEST" "0444"
 assert_file_contains "immutable-offsite-kms-backup" "$IMM_OFF/offsite-manifest.tsv" "pgrust-offsite-manifest-v1"
 MANIFEST_LINE=$(awk '!/^#/ && NF { print; exit }' "$IMM_MANIFEST")
 TAB=$'\t'
-IFS="$TAB" read -r m_ts m_base _ _ m_enc m_key m_mode <<< "$MANIFEST_LINE"
-if [ -z "$m_ts" ] || [ "$m_base" != "$IMM_BASE" ] || [ "$m_enc" != "kms-envelope" ] || [ "$m_key" != "key1" ] || [ "$m_mode" != "0444" ]; then
+IFS="$TAB" read -r m_ts m_base _ _ m_enc m_key m_mode m_mac_alg m_cmac <<< "$MANIFEST_LINE"
+if [ -z "$m_ts" ] || [ "$m_base" != "$IMM_BASE" ] || [ "$m_enc" != "kms-envelope" ] || [ "$m_key" != "key1" ] || [ "$m_mode" != "0444" ] || [ "$m_mac_alg" != "hmac-sha256" ] || ! grep -Eq '^[0-9a-f]{64}$' <<< "$m_cmac"; then
     fail "immutable-offsite-kms-backup" "unexpected immutable manifest fields: $MANIFEST_LINE"
 fi
 assert_no_partials "immutable-offsite-kms-backup" "$IMM_OFF"
@@ -865,10 +903,24 @@ assert_tmp_empty "immutable-offsite-kms-backup" "$RUN_TMP"
 pass "immutable-offsite-manifest-fields"
 
 run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
-    bash "$BACKUP" --offsite-verify-immutable --offsite-dir "$IMM_OFF"
+    bash "$BACKUP" --offsite-verify-immutable --offsite-dir "$IMM_OFF" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD"
 expect_ok "immutable-verify-ok"
 assert_contains "immutable-verify-ok" "$LAST_OUT" "immutable verify OK: entries=1"
 assert_tmp_empty "immutable-verify-ok" "$RUN_TMP"
+
+# Tampered authenticated metadata in immutable offsite fails MAC verification.
+IMM_BADMETA="$TMPROOT/imm-verify-badmeta"
+cp -R "$IMM_OFF" "$IMM_BADMETA"
+chmod 600 "$IMM_BADMETA/$IMM_BASE.meta"
+sed 's/^database=.*/database=tampered_other_db/' "$IMM_BADMETA/$IMM_BASE.meta" > "$IMM_BADMETA/$IMM_BASE.meta.tmp"
+mv "$IMM_BADMETA/$IMM_BASE.meta.tmp" "$IMM_BADMETA/$IMM_BASE.meta"
+chmod 444 "$IMM_BADMETA/$IMM_BASE.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$BACKUP" --offsite-verify-immutable --offsite-dir "$IMM_BADMETA" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD"
+expect_fail_substr "immutable-verify-tampered-meta-mac-failed" "ciphertext MAC verification failed"
+assert_tmp_empty "immutable-verify-tampered-meta-mac-failed" "$RUN_TMP"
 
 run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
     bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$IMM_OFF_DUMP" \
@@ -881,6 +933,7 @@ assert_tmp_empty "immutable-offsite-restore-from-444" "$RUN_TMP"
 CAD_EPOCH=$(epoch_from_iso "2026-12-23T12:00:00Z") || CAD_EPOCH=1798027200
 run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
     bash "$CADENCE" --offsite-dir "$IMM_OFF" --verify-only --require-encryption \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD" \
     --max-age-seconds 99999999 --now-epoch "$CAD_EPOCH"
 expect_ok "cadence-verify-only-immutable-444"
 assert_tmp_empty "cadence-verify-only-immutable-444" "$RUN_TMP"
@@ -908,7 +961,8 @@ if [ "$(grep -c '^[^#].*appdb_' "$IMM_MANIFEST")" -ne 2 ]; then
 fi
 pass "immutable-append-second-record-count"
 run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" \
-    --offsite-verify-immutable --offsite-dir "$IMM_OFF"
+    --offsite-verify-immutable --offsite-dir "$IMM_OFF" \
+    --kms-unwrap-command "$KMS_UNWRAP_CMD"
 expect_ok "immutable-verify-two-entries"
 assert_contains "immutable-verify-two-entries" "$LAST_OUT" "entries=2"
 

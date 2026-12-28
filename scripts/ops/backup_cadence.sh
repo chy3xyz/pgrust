@@ -20,7 +20,9 @@ umask 077
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 RESTORE_SCRIPT="$SCRIPT_DIR/restore_drill.sh"
+HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
 REPORT_SCHEMA="pgrust-backup-cadence-report-v1"
+MAC_ALG=hmac-sha256
 HISTORY_SCHEMA="pgrust-backup-cadence-history-v1"
 
 LOCAL_DIR=${BACKUP_DIR:-}
@@ -138,6 +140,7 @@ GENERIC_SQL="SELECT current_setting('server_version_num')::int / 10000 = 18 AND 
 WORK_DIR_EXPLICIT=0
 TMP_REPORT_JSON=""
 TMP_REPORT_MD=""
+MAC_TMP_DIR=""
 
 usage() {
     cat <<'EOF'
@@ -695,6 +698,106 @@ sha256_file() {
     fi
 }
 
+is_mac_hex() {
+    case "$1" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
+verify_cadence_meta_mac() {
+    local dir=$1 base=$2 label=$3 enc=$4 kms_key=$5 kms_wrapped=$6 cmac=$7
+    local meta="$dir/$base.meta" data="$dir/$base"
+    local key_id wrapped tmpdir rc openssl_bin dek_file wrapped_file
+    if [ ! -f "$HMAC_HELPER" ] || [ ! -r "$HMAC_HELPER" ]; then
+        fail_check "$label-meta-mac" "shared HMAC helper is missing or unreadable: $HMAC_HELPER"
+        return 1
+    fi
+    if ! command -v perl >/dev/null 2>&1; then
+        fail_check "$label-meta-mac" "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
+        return 1
+    fi
+    case "$enc" in
+        openssl-aes-256-cbc)
+            if [ -z "$PASSPHRASE_FILE" ]; then
+                fail_check "$label-meta-mac" "encrypted backup metadata authentication requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE: $meta"
+                return 1
+            fi
+            if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+                | perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase \
+                    --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+                fail_check "$label-meta-mac" "ciphertext MAC verification failed (wrong passphrase or tampered ciphertext/metadata): $data"
+                return 1
+            fi
+            pass_check "$label-meta-mac" "ciphertext HMAC-SHA256 verified over ciphertext + authenticated metadata"
+            ;;
+        kms-envelope)
+            if [ -z "$KMS_UNWRAP_COMMAND" ]; then
+                fail_check "$label-meta-mac" "kms-envelope backup metadata authentication requires --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND: $meta"
+                return 1
+            fi
+            if [ -n "$OPENSSL_BIN" ]; then
+                openssl_bin=$OPENSSL_BIN
+            else
+                openssl_bin=$(command -v openssl 2>/dev/null || true)
+            fi
+            if [ -z "$openssl_bin" ] || [ ! -x "$openssl_bin" ]; then
+                fail_check "$label-meta-mac" "openssl is required to decode wrapped_dek for MAC verification: $meta"
+                return 1
+            fi
+            key_id=$(sed -n 's/^kms_key_id=//p' "$meta" | head -n 1 | tr -d '\r')
+            wrapped=$(sed -n 's/^wrapped_dek=//p' "$meta" | head -n 1 | tr -d '\r')
+            if [ -z "$key_id" ] || [ -z "$wrapped" ]; then
+                fail_check "$label-meta-mac" "kms-envelope metadata missing kms_key_id/wrapped_dek: $meta"
+                return 1
+            fi
+            if [ -n "$KMS_KEY_ID" ] && [ "$KMS_KEY_ID" != "$key_id" ]; then
+                fail_check "$label-meta-mac" "kms key id mismatch for MAC verification: supplied '$KMS_KEY_ID' metadata '$key_id': $meta"
+                return 1
+            fi
+            tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-backup-cadence-mac.XXXXXX") || {
+                fail_check "$label-meta-mac" "cannot create private MAC verification directory"
+                return 1
+            }
+            MAC_TMP_DIR=$tmpdir
+            wrapped_file="$tmpdir/wrapped.bin"
+            dek_file="$tmpdir/dek.bin"
+            if ! printf '%s' "$wrapped" | "$openssl_bin" base64 -d -A > "$wrapped_file" 2>/dev/null; then
+                rm -rf -- "$tmpdir"; MAC_TMP_DIR=""
+                fail_check "$label-meta-mac" "failed to decode wrapped_dek for MAC verification: $meta"
+                return 1
+            fi
+            : > "$dek_file" || { rm -rf -- "$tmpdir"; MAC_TMP_DIR=""; fail_check "$label-meta-mac" "cannot create private DEK verification file"; return 1; }
+            chmod 600 "$dek_file" 2>/dev/null || true
+            set +e
+            ( ulimit -f 128 2>/dev/null || true; KMS_KEY_ID="$key_id" /bin/sh -c "$KMS_UNWRAP_COMMAND" ) \
+                < "$wrapped_file" > "$dek_file" 2> "$tmpdir/unwrap.log"
+            rc=$?
+            set -e
+            rm -f -- "$wrapped_file" "$tmpdir/unwrap.log"
+            if [ "$rc" -ne 0 ] || [ "$(wc -c < "$dek_file" | tr -d ' ')" != 32 ]; then
+                rm -rf -- "$tmpdir"; MAC_TMP_DIR=""
+                fail_check "$label-meta-mac" "kms unwrap failed or returned wrong DEK size while verifying MAC: $meta"
+                return 1
+            fi
+            if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+                | perl "$HMAC_HELPER" --key-file "$dek_file" --key-mode raw \
+                    --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+                rm -rf -- "$tmpdir"; MAC_TMP_DIR=""
+                fail_check "$label-meta-mac" "ciphertext MAC verification failed (wrong key or tampered ciphertext/metadata): $data"
+                return 1
+            fi
+            rm -rf -- "$tmpdir"; MAC_TMP_DIR=""
+            pass_check "$label-meta-mac" "ciphertext HMAC-SHA256 verified over ciphertext + authenticated metadata (kms-envelope)"
+            ;;
+        *)
+            fail_check "$label-meta-mac" "unsupported encryption '$enc' for MAC verification: $data"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 file_mode() {
     local path=$1
     if stat -c '%a' "$path" >/dev/null 2>&1; then
@@ -829,6 +932,9 @@ cleanup() {
     fi
     if [ -n "${TMP_REPORT_MD:-}" ] && [ -e "$TMP_REPORT_MD" ]; then
         rm -f -- "$TMP_REPORT_MD"
+    fi
+    if [ -n "${MAC_TMP_DIR:-}" ] && [ -d "$MAC_TMP_DIR" ]; then
+        rm -rf -- "$MAC_TMP_DIR"
     fi
     if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         if [ "$WORK_DIR_EXPLICIT" -eq 0 ] && [ "$KEEP_WORK" -eq 0 ]; then
@@ -1125,6 +1231,7 @@ verify_meta() {
     local path="$dir/$base.meta"
     local fmt file bytes sha enc cipher kdf kdf_iter kdf_digest created db meta_set_ok sha_lc
     local kms_scheme kms_key kms_wrapped
+    local mac_alg mac_alg_count cmac cmac_count
     meta_set_ok=1
     META_SET_OK=1
     META_ENCRYPTION=""
@@ -1170,6 +1277,10 @@ verify_meta() {
     kms_scheme=$(sed -n 's/^kms_wrap_scheme=//p' "$path" | head -n 1 | tr -d '\r')
     kms_key=$(sed -n 's/^kms_key_id=//p' "$path" | head -n 1 | tr -d '\r')
     kms_wrapped=$(sed -n 's/^wrapped_dek=//p' "$path" | head -n 1 | tr -d '\r')
+    mac_alg=$(sed -n 's/^mac_alg=//p' "$path" | head -n 1 | tr -d '\r')
+    cmac=$(sed -n 's/^ciphertext_mac=//p' "$path" | head -n 1 | tr -d '\r')
+    mac_alg_count=$(grep -c '^mac_alg=' "$path" || true)
+    cmac_count=$(grep -c '^ciphertext_mac=' "$path" || true)
     META_ENCRYPTION=$enc
     META_CREATED_AT=$created
     META_DATABASE=$db
@@ -1255,10 +1366,31 @@ verify_meta() {
                 fail_check "$label-meta-kdf-digest" "encrypted dump metadata has kdf_digest='$kdf_digest' (expected sha256): $path"
                 meta_set_ok=0
             fi
+            if [ "$mac_alg_count" -ne 1 ] || [ "$cmac_count" -ne 1 ]; then
+                fail_check "$label-meta-mac" "encrypted dump metadata must contain exactly one mac_alg and ciphertext_mac line: $path"
+                meta_set_ok=0
+            elif [ "$mac_alg" != "$MAC_ALG" ]; then
+                fail_check "$label-meta-mac" "encrypted dump metadata has unsupported mac_alg='$mac_alg' (expected $MAC_ALG): $path"
+                meta_set_ok=0
+            elif ! is_mac_hex "$cmac"; then
+                fail_check "$label-meta-mac" "encrypted dump metadata has missing/invalid ciphertext_mac (expected 64 hex): $path"
+                meta_set_ok=0
+            else
+                cmac=$(printf '%s' "$cmac" | tr 'A-F' 'a-f')
+                if [ "$meta_set_ok" -eq 1 ]; then
+                    if ! verify_cadence_meta_mac "$dir" "$base" "$label" "$enc" "$kms_key" "$kms_wrapped" "$cmac"; then
+                        meta_set_ok=0
+                    fi
+                fi
+            fi
             ;;
         *.dump)
             if [ -n "$enc" ] && [ "$enc" != "none" ]; then
                 fail_check "$label-meta-encryption" "plaintext dump metadata declares encryption='$enc': $path"
+                meta_set_ok=0
+            fi
+            if [ -n "$mac_alg" ] || [ -n "$cmac" ]; then
+                fail_check "$label-meta-mac" "plaintext dump metadata unexpectedly declares MAC fields: $path"
                 meta_set_ok=0
             fi
             ;;
@@ -1954,6 +2086,7 @@ write_json_report() {
         printf '    "bytes": %s,\n' "$(json_nullable_num "$PRIMARY_BYTES")"
         printf '    "encryption": %s,\n' "$(json_nullable_q "$PRIMARY_ENCRYPTION")"
         printf '    "encrypted": %s,\n' "$(json_b "$PRIMARY_ENCRYPTED")"
+        printf '    "mac_alg": %s,\n' "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$MAC_ALG" || true)")"
         printf '    "created_at_utc": %s,\n' "$(json_nullable_q "$PRIMARY_CREATED_AT")"
         printf '    "database": %s,\n' "$(json_nullable_q "$PRIMARY_DATABASE")"
         printf '    "restore_source": %s\n' "$(json_nullable_q "$RESTORE_SOURCE")"
