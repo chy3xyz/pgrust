@@ -3390,3 +3390,50 @@ certification).
   high-load validation, production failure detector/autonomous HA manager,
   or production multi-host RTO/RPO SLA. Evidence
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w206-ha-fencing-sla/`.
+
+## W204 update (2026-12-28): CI matrix, sanitizer wrapper, live-drill matrix
+
+- Added `scripts/ci/workspace-tests-full.sh` (deterministic offline `cargo
+  metadata` enumeration, sorted round-robin `--shard N/M`, `fuzzgen` excluded
+  per AGENTS broad compile gate, `--kind check|test`, `--plan`/`--dry-run`,
+  `--check`, portable per-invocation `--timeout` exit 124) and a
+  `workspace-tests-full` lane in `scripts/ci/verify-all.sh` plus an 8-shard
+  nightly job pinned to Rust 1.96.0. Offline tests:
+  `scripts/ci/test_workspace_tests_full.sh` (wired into `script-dry-runs`).
+- Added `scripts/ci/sanitizers.sh` with `--plan`, `--check`, digest-pinned
+  Docker image validation, lanes for existing ASan/TSan/pagepool TSan and
+  Miri (pinned `nightly-2026-12-21`), and explicit fail-closed `ubsan` GAP
+  (exit 78; rustc 1.96.0 rejects `-Zsanitizer=undefined`; no fake PASS).
+  Offline tests: `scripts/ci/test_sanitizers.sh` (wired into
+  `script-dry-runs`). Wired into `quality-gates.yml` (miri + sanitizers jobs)
+  and `nightly.yml` (sanitizers job); hosted runs pending.
+- Added `scripts/ci/live-crash-fuzz-modes.sh` offline scaffold: assert
+  `verify-all.sh --lane crash-simulator` and `--lane fuzzgen` offline lanes,
+  and fail closed (exit 78) for `--live crash-simulator` / `--live fuzzgen`
+  because live-server crash-simulator/fuzzgen live modes need a DUT or two
+  live servers and the absent `scripts/sitediff-cell.sh`. `nightly.yml` keeps the
+  offline `crash-simulator`/`fuzzgen` jobs and adds an explicit
+  `crash-fuzz-live-gap` job asserting exit 78. Offline tests:
+  `scripts/ci/test_live_crash_fuzz_wiring.sh` (wired into `script-dry-runs`).
+- Added `scripts/ci/live-drill-matrix.sh` for platforms `linux/amd64` and
+  `linux/arm64` and modes `build, smoke, sql, isolation, upgrade, backup,
+  benchmark, soak, observability` with `--check`, `--plan`, `--dry-run`, and
+  fail-closed live refusals: build/smoke/sql/isolation delegate
+  `linux-full-regress.sh --platform`; benchmark/observability delegate with
+  `DOCKER_DEFAULT_PLATFORM` and require `--artifacts-dir`; upgrade, backup, and
+  soak live matrix execution are explicit GAPs (exit 78) because scripts exist
+  but matrix orchestration/artifacts are not wired. Offline tests:
+  `scripts/ci/test_live_drill_matrix.sh` (wired into `script-dry-runs`).
+  Wired as offline `live-drill-matrix-plan` in `nightly.yml` and
+  `full-matrix-plan` / opt-in `full-matrix` (`linux/amd64`+`linux/arm64`,
+  build/smoke/sql/isolation) in `experimental-live-drills.yml`.
+- Added `scripts/ci/test_workflow_matrix.py` workflow drift/guard tests
+  (YAML parse, pinned toolchains/images, legacy bare `postgres:18` allowlist,
+  required jobs/lanes/docs; actionlint runs if locally available and skips
+  explicitly otherwise), wired into `verify-all.sh --lane script-lint`.
+- New documentation: `docs/ci-matrix.md`. Local validation was offline only:
+  lanes `script-lint`, `script-dry-runs`, `doc-paths`, `security-ratchet`, new
+  test scripts, and local actionlint. **Hosted Actions remain disabled (HTTP
+  422); no hosted run is claimed.** Not run locally: real full-workspace
+  compile/test, live sanitizer/Miri execution, live drill matrix, and the
+  documented live crash/fuzz and upgrade/backup/soak GAP modes.

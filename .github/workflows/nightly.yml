@@ -4,6 +4,18 @@ name: Nightly verification
 # Assets with no runnable entry point are surfaced as explicit known-gap
 # warnings and in docs/production/verification-gaps.md; they do not silently
 # pass. PR-time build lanes stay in ci.yml (not duplicated here).
+#
+# W204 additions (code-completable CI matrix coverage; hosted Actions remain
+# disabled HTTP 422, so these jobs are locally dry-run/actionlint-validated only):
+#   - workspace-tests-full: 8-shard full-workspace cargo check excluding
+#     fuzzgen (pinned 1.96.0 toolchain, cache, 240 min timeout).
+#   - sanitizers: ASan/TSan/pagepool TSan via scripts/ci/sanitizers.sh in
+#     digest-pinned rust:1.96 image (60 min timeout); Miri stays in
+#     quality-gates.yml on its pinned nightly.
+#   - crash-fuzz-live-gap: explicit fail-closed GAP job (exit 78 assertion)
+#     for unwired crash-simulator/fuzzgen live modes; offline lanes stay below.
+#   - live-drill-matrix-plan: offline plan/dry-run validation of the
+#     linux/amd64+linux/arm64 x mode matrix (no Docker).
 
 on:
   schedule:
@@ -58,7 +70,8 @@ jobs:
             echo "- Full \`proofs/run-suite.sh\` tiers: not wired (mandatory serial 6 GiB protocol; per-commit rows alone have 15,695.7s documented known solve time + 95 unknown rows). Only one Kani per-commit harness runs in \`proofs-smoke\`."
             echo "- Live-server crash-simulator / fuzzgen modes: not wired (need a DUT or two servers and missing cell scripts). Offline tests, profile validation, and \`sitediff smoke --dry-run\` are wired."
             echo "- Live pgrust drills: not wired; nightly \`native-pg18-drills\` runs native PostgreSQL 18 reference drills in the \`postgres:18\` container only."
-            echo "- Full workspace tests and sanitizers: not wired; nightly re-runs the ci.yml 8-crate core test subset and xtask hygiene."
+            echo "- Full workspace tests/sanitizers (W204): now wired as sharded \`workspace-tests-full\` (cargo check, fuzzgen excluded) and \`sanitizers\` (ASan/TSan/pagepool TSan in digest-pinned Docker) jobs plus \`quality-gates\` Miri; local script/dry-run/actionlint validation only, hosted runs pending (Actions disabled). UBSan remains explicit GAP; full workspace Miri/sanitizers remain open."
+            echo "- Live drill matrix (W204): \`live-drill-matrix.sh\` supports linux/amd64+linux/arm64 and build/smoke/sql/isolation orchestration; upgrade/backup/soak live matrix execution and crash-simulator/fuzzgen live modes are explicit fail-closed GAPs (exit 78), not fake passes."
             echo "- Missing referenced docs/scripts and stale statistics: see \`docs/production/verification-gaps.md\`; doc-path drift is gated by the \`doc-paths\` lane."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -160,6 +173,50 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: scripts/ci/verify-all.sh --lane workspace-tests
 
+  workspace-tests-full:
+    name: full workspace check shard ${{ matrix.shard }}/8 (fuzzgen excluded)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-workspace-tests-full
+      - name: System dependencies (openssl-sys links system OpenSSL in default features)
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - name: Validate sharded workspace lane (offline metadata enumeration)
+        run: scripts/ci/workspace-tests-full.sh --check
+      - name: Run full-workspace cargo check shard ${{ matrix.shard }}/8 (fuzzgen excluded)
+        run: scripts/ci/workspace-tests-full.sh --kind check --shard "${{ matrix.shard }}/8" --timeout 7200
+
+  sanitizers:
+    name: sanitizer matrix (ASan/TSan/pagepool TSan, digest-pinned Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PGRUST_SANITIZER_DOCKER_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+      PGRUST_PAGEPOOL_TSAN_TIMEOUT: "300"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate sanitizer matrix offline (bash -n + --check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/sanitizers.sh
+          scripts/ci/sanitizers.sh --check --lanes asan,tsan,pagepool-tsan \
+            --docker-image "$PGRUST_SANITIZER_DOCKER_IMAGE"
+      - name: Run ASan/TSan/pagepool TSan lanes in disposable Docker containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/ci/sanitizers.sh --lanes asan,tsan,pagepool-tsan \
+            --docker-image "$PGRUST_SANITIZER_DOCKER_IMAGE"
+
   crash-simulator:
     name: crash-simulator (standalone workspace tests + profile CLI)
     runs-on: ubuntu-24.04
@@ -186,6 +243,53 @@ jobs:
       - name: System dependencies (openssl-sys links system OpenSSL in default features)
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: scripts/ci/verify-all.sh --lane fuzzgen
+
+  crash-fuzz-live-gap:
+    name: crash-simulator/fuzzgen live modes (explicit GAP, offline scaffold)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline scaffold validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/live-crash-fuzz-modes.sh
+          scripts/ci/live-crash-fuzz-modes.sh --check
+      - name: Plan offline lanes and assert live modes fail closed (exit 78)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/ci/live-crash-fuzz-modes.sh --plan
+          set +e
+          scripts/ci/live-crash-fuzz-modes.sh --live crash-simulator
+          rc_crash=$?
+          scripts/ci/live-crash-fuzz-modes.sh --live fuzzgen
+          rc_fuzz=$?
+          set -e
+          if [ "$rc_crash" -ne 78 ] || [ "$rc_fuzz" -ne 78 ]; then
+            echo "::error title=Live crash/fuzz gap contract::expected exit 78, got crash=$rc_crash fuzz=$rc_fuzz"
+            exit 1
+          fi
+          echo "::warning title=Known verification gap::crash-simulator/fuzzgen live-server modes are not wired (need a DUT or two servers and absent scripts/sitediff-cell.sh); offline tests/profile CLI/sitediff dry-run are covered by jobs crash-simulator and fuzzgen."
+          echo "GAP: crash-simulator/fuzzgen live modes not wired (exit 78); offline lanes run in crash-simulator and fuzzgen jobs." >> "$GITHUB_STEP_SUMMARY"
+
+  live-drill-matrix-plan:
+    name: live drill matrix (offline check/plan/dry-run, amd64+arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline matrix tests, check, plan, and supported dry-runs (no Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/live-drill-matrix.sh scripts/ci/test_live_drill_matrix.sh
+          bash scripts/ci/test_live_drill_matrix.sh
+          scripts/ci/live-drill-matrix.sh --check
+          scripts/ci/live-drill-matrix.sh --plan
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/amd64 --modes build,smoke,sql,isolation
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/arm64 --modes upgrade,backup,soak
 
   proofs-smoke:
     name: proofs smoke (Kani 0.67.0, one per-commit harness)
