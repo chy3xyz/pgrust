@@ -341,6 +341,23 @@ for the full-feature Linux SQL/isolation lane; hosted Actions remain disabled
 (battery/clamshell preflight). See
 `docs/production/isolation-linux-results.md`.
 
+W203 strengthens logical backup data safety in `scripts/ops/backup_logical.sh`,
+`restore_drill.sh`, `backup_cadence.sh`, and new `rekey_backup_envelope.sh`
+(details in [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md)):
+an operator-command `--encrypt kms-envelope` mode wraps a random 32-byte DEK
+(DEK only on stdin/private pipe, wrapped DEK in `.meta`, passphrase AES-CBC
+path preserved), atomic local DEK rekeying leaves ciphertext `.sha256`
+unchanged, and `--offsite-immutable` publishes verified offsite backup/sidecars
+as mode-0444 with an append-only `immutable-manifest.tsv`
+(`--offsite-verify-immutable`, optional `--offsite-chattr`, prune refusal).
+68 offline cases pass; a disposable native PG18 `postgres:18 --network none`
+live run validated KMS+immutable backup, immutable verify, restore from 0444
+offsite, rekey/restore, and 12 fail-closed negatives
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w203-backup-immutable-kms/`).
+This remains a local operator hook/filesystem mode, not an external
+KMS/HSM/AEAD or cloud object-lock/WORM transport; scheduled cadence is
+unchanged and WAL/basebackup/globals encryption/offsite remain open.
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),

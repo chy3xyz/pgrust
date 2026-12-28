@@ -26,8 +26,16 @@ DUMP_FILE=""
 CHECKSUM_FILE=""
 REQUIRE_CHECKSUM=0
 PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
+KMS_UNWRAP_COMMAND=${BACKUP_KMS_UNWRAP_COMMAND:-}
+KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-}
 OPENSSL_BIN=${OPENSSL_BIN:-}
 IS_ENCRYPTED=0
+ENCRYPTION_MODE=""
+META_KMS_KEY_ID=""
+META_KMS_WRAP_SCHEME=""
+META_WRAPPED_DEK=""
+EFFECTIVE_KMS_KEY_ID=""
+KMS_WRAP_SCHEME=operator-command-v1
 DECRYPT_DIR=""
 DECRYPT_FILE=""
 RESTORE_DUMP=""
@@ -83,6 +91,20 @@ Dump integrity:
                           verified before decryption, and the decrypted dump
                           is written only to a private 0700 temporary directory
                           that is removed on exit even with --keep.
+  --kms-unwrap-command CMD
+                          Operator KMS/HSM unwrap command for kms-envelope
+                          dumps (or BACKUP_KMS_UNWRAP_COMMAND). Executed
+                          intentionally via /bin/sh -c CMD. Contract: receives
+                          the wrapped key bytes from metadata on stdin, writes
+                          the raw 32-byte DEK to stdout, exits 0; environment
+                          KMS_KEY_ID is set to metadata kms_key_id. Output must
+                          be exactly 32 bytes or restore fails closed. stderr is
+                          captured and never printed; the DEK is passed to
+                          OpenSSL only through a private pipe, never argv/logs.
+  --kms-key-id ID         Optional expected key id (or BACKUP_KMS_KEY_ID). If
+                          supplied it must match .meta kms_key_id, otherwise the
+                          restore fails closed. The metadata key id is used for
+                          KMS_KEY_ID when this option is omitted.
 
 Target / mode:
   --mode local|docker     local (default): initdb + postgres on a non-default
@@ -271,6 +293,24 @@ while [ $# -gt 0 ]; do
             ;;
         --passphrase-file=*)
             PASSPHRASE_FILE=${1#*=}
+            shift
+            ;;
+        --kms-unwrap-command)
+            need_value "$1" "$#"
+            KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --kms-unwrap-command=*)
+            KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --kms-key-id)
+            need_value "$1" "$#"
+            KMS_KEY_ID=$2
+            shift 2
+            ;;
+        --kms-key-id=*)
+            KMS_KEY_ID=${1#*=}
             shift
             ;;
         --mode)
@@ -697,11 +737,19 @@ if [ -n "$META_ENCRYPTION" ]; then
             ;;
         openssl-aes-256-cbc)
             IS_ENCRYPTED=1
+            ENCRYPTION_MODE=openssl-aes-256-cbc
+            ;;
+        kms-envelope)
+            IS_ENCRYPTED=1
+            ENCRYPTION_MODE=kms-envelope
             ;;
         *)
             die "unsupported dump encryption '$META_ENCRYPTION' in $META_FILE"
             ;;
     esac
+fi
+if [ "$IS_ENCRYPTED" -eq 1 ] && [ -z "$ENCRYPTION_MODE" ]; then
+    ENCRYPTION_MODE=openssl-aes-256-cbc
 fi
 if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
     META_CIPHER=$(sed -n 's/^cipher=//p' "$META_FILE" | head -n 1 | tr -d '\r')
@@ -720,20 +768,54 @@ if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
     if [ -n "$META_KDF_DIGEST" ] && [ "$META_KDF_DIGEST" != sha256 ]; then
         die "unsupported dump kdf_digest '$META_KDF_DIGEST' in $META_FILE (expected sha256)"
     fi
+    if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
+        META_KMS_KEY_ID=$(sed -n 's/^kms_key_id=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+        META_KMS_WRAP_SCHEME=$(sed -n 's/^kms_wrap_scheme=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+        META_WRAPPED_DEK=$(sed -n 's/^wrapped_dek=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+        case "$META_KMS_KEY_ID" in
+            ''|*[!A-Za-z0-9._:@-]*)
+                die "missing or invalid kms_key_id in metadata: $META_FILE"
+                ;;
+        esac
+        if [ "$META_KMS_WRAP_SCHEME" != "$KMS_WRAP_SCHEME" ]; then
+            die "unsupported kms_wrap_scheme '$META_KMS_WRAP_SCHEME' in $META_FILE (expected $KMS_WRAP_SCHEME)"
+        fi
+        case "$META_WRAPPED_DEK" in
+            ''|*[!A-Za-z0-9+/=]*)
+                die "missing or invalid wrapped_dek in metadata: $META_FILE"
+                ;;
+        esac
+        if [ "${#META_WRAPPED_DEK}" -gt 32768 ]; then
+            die "wrapped_dek in metadata is too large: $META_FILE"
+        fi
+    fi
 fi
 
 if [ "$IS_ENCRYPTED" -eq 1 ]; then
-    if [ -z "$PASSPHRASE_FILE" ]; then
-        die "encrypted dump requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE: $DUMP_FILE"
+    if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
+        if [ -n "$PASSPHRASE_FILE" ]; then
+            die "--passphrase-file is not valid for kms-envelope dump; use --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND: $DUMP_FILE"
+        fi
+        if [ -z "$KMS_UNWRAP_COMMAND" ]; then
+            die "kms-envelope dump requires --kms-unwrap-command CMD or BACKUP_KMS_UNWRAP_COMMAND: $DUMP_FILE"
+        fi
+        if [ -n "$KMS_KEY_ID" ] && [ "$KMS_KEY_ID" != "$META_KMS_KEY_ID" ]; then
+            die "kms key id mismatch: supplied '$KMS_KEY_ID' does not match metadata kms_key_id '$META_KMS_KEY_ID': $DUMP_FILE"
+        fi
+        EFFECTIVE_KMS_KEY_ID=$META_KMS_KEY_ID
+    else
+        if [ -z "$PASSPHRASE_FILE" ]; then
+            die "encrypted dump requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE: $DUMP_FILE"
+        fi
+        [ -e "$PASSPHRASE_FILE" ] || die "passphrase file does not exist: $PASSPHRASE_FILE"
+        [ -f "$PASSPHRASE_FILE" ] || die "passphrase file is not a regular file: $PASSPHRASE_FILE"
+        [ -r "$PASSPHRASE_FILE" ] || die "passphrase file is not readable: $PASSPHRASE_FILE"
+        IFS= read -r PASSPHRASE_FIRST_LINE < "$PASSPHRASE_FILE" || true
+        if [ -z "${PASSPHRASE_FIRST_LINE:-}" ]; then
+            die "passphrase file first line is empty: $PASSPHRASE_FILE"
+        fi
+        unset PASSPHRASE_FIRST_LINE
     fi
-    [ -e "$PASSPHRASE_FILE" ] || die "passphrase file does not exist: $PASSPHRASE_FILE"
-    [ -f "$PASSPHRASE_FILE" ] || die "passphrase file is not a regular file: $PASSPHRASE_FILE"
-    [ -r "$PASSPHRASE_FILE" ] || die "passphrase file is not readable: $PASSPHRASE_FILE"
-    IFS= read -r PASSPHRASE_FIRST_LINE < "$PASSPHRASE_FILE" || true
-    if [ -z "${PASSPHRASE_FIRST_LINE:-}" ]; then
-        die "passphrase file first line is empty: $PASSPHRASE_FILE"
-    fi
-    unset PASSPHRASE_FIRST_LINE
     if [ -n "$OPENSSL_BIN" ]; then
         [ -x "$OPENSSL_BIN" ] || die "OPENSSL_BIN is not executable: $OPENSSL_BIN"
     else
@@ -752,10 +834,57 @@ if [ "$IS_ENCRYPTED" -eq 1 ]; then
     DECRYPT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-restore-decrypt.XXXXXX") || die "cannot create temporary decryption directory"
     chmod 700 "$DECRYPT_DIR" || die "cannot secure temporary decryption directory"
     DECRYPT_FILE="$DECRYPT_DIR/decrypted.dump"
-    if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
-            -pass "file:$PASSPHRASE_FILE" -in "$DUMP_FILE" -out "$DECRYPT_FILE" \
-            >/dev/null 2>"$DECRYPT_DIR/openssl.log"; then
-        die "failed to decrypt backup (wrong passphrase or corrupt ciphertext): $DUMP_FILE"
+    if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
+        WRAPPED_FILE="$DECRYPT_DIR/wrapped_dek.bin"
+        UNWRAPPED_FILE="$DECRYPT_DIR/dek.bin"
+        if ! printf '%s' "$META_WRAPPED_DEK" | "$OPENSSL_BIN" base64 -d -A > "$WRAPPED_FILE" 2>"$DECRYPT_DIR/base64.log"; then
+            die "failed to decode wrapped_dek from metadata: $META_FILE"
+        fi
+        chmod 600 "$WRAPPED_FILE" 2>/dev/null || true
+        WRAPPED_BYTES=$(wc -c < "$WRAPPED_FILE" | tr -d ' ')
+        if [ -z "$WRAPPED_BYTES" ] || [ "$WRAPPED_BYTES" -lt 1 ] || [ "$WRAPPED_BYTES" -gt 16384 ]; then
+            die "invalid wrapped_dek size '$WRAPPED_BYTES' in metadata: $META_FILE"
+        fi
+        : > "$UNWRAPPED_FILE" || die "cannot create private unwrap output file"
+        chmod 600 "$UNWRAPPED_FILE" 2>/dev/null || true
+        set +e
+        ( ulimit -f 128 2>/dev/null || true; KMS_KEY_ID="$EFFECTIVE_KMS_KEY_ID" /bin/sh -c "$KMS_UNWRAP_COMMAND" ) \
+            < "$WRAPPED_FILE" > "$UNWRAPPED_FILE" 2> "$DECRYPT_DIR/kms-unwrap.log"
+        UNWRAP_RC=$?
+        set -e
+        rm -f -- "$DECRYPT_DIR/kms-unwrap.log" "$WRAPPED_FILE"
+        if [ "$UNWRAP_RC" -ne 0 ]; then
+            die "failed to unwrap backup data encryption key (kms unwrap command failed; wrong key or key_id): $DUMP_FILE"
+        fi
+        UNWRAPPED_BYTES=$(wc -c < "$UNWRAPPED_FILE" | tr -d ' ')
+        if [ "$UNWRAPPED_BYTES" != 32 ]; then
+            die "kms unwrap command returned $UNWRAPPED_BYTES bytes (expected exactly 32): $DUMP_FILE"
+        fi
+        DEK_HEX=$(od -An -tx1 -v "$UNWRAPPED_FILE" | tr -d ' \n')
+        rm -f -- "$UNWRAPPED_FILE"
+        case "$DEK_HEX" in
+            ''|*[!0-9a-f]*) die "failed to encode unwrapped DEK" ;;
+        esac
+        if [ "${#DEK_HEX}" -ne 64 ]; then
+            die "unwrapped DEK encoding has unexpected length ${#DEK_HEX}"
+        fi
+        set +e
+        "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -pass fd:3 -in "$DUMP_FILE" -out "$DECRYPT_FILE" \
+            >/dev/null 2>"$DECRYPT_DIR/openssl.log" \
+            3< <(printf '%s\n' "$DEK_HEX")
+        DECRYPT_RC=$?
+        set -e
+        unset DEK_HEX
+        if [ "$DECRYPT_RC" -ne 0 ]; then
+            die "failed to decrypt backup (wrong key or corrupt ciphertext): $DUMP_FILE"
+        fi
+    else
+        if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+                -pass "file:$PASSPHRASE_FILE" -in "$DUMP_FILE" -out "$DECRYPT_FILE" \
+                >/dev/null 2>"$DECRYPT_DIR/openssl.log"; then
+            die "failed to decrypt backup (wrong passphrase or corrupt ciphertext): $DUMP_FILE"
+        fi
     fi
     chmod 600 "$DECRYPT_FILE" 2>/dev/null || true
     if [ ! -s "$DECRYPT_FILE" ]; then
@@ -783,7 +912,11 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
     if [ "$IS_ENCRYPTED" -eq 1 ]; then
-        info "dry-run: encrypted=yes (ciphertext sha256 verified before decryption)"
+        if [ "$ENCRYPTION_MODE" = kms-envelope ]; then
+            info "dry-run: encrypted=yes encryption=kms-envelope kms_key_id=$META_KMS_KEY_ID (ciphertext sha256 verified before unwrap/decryption)"
+        else
+            info "dry-run: encrypted=yes (ciphertext sha256 verified before decryption)"
+        fi
     fi
     if [ "$MODE" = local ]; then
         info "dry-run: would initdb a checksummed UTF8 cluster on port $PORT and restore into disposable target"

@@ -102,8 +102,9 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 
 | Script | Purpose | Dry-run/check | Exit codes |
 |---|---|---|---|
-| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`), verified offsite directory replication/manifest, and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
-| `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file`; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
+| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command, verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv`, `--offsite-verify-immutable`, optional `--offsite-chattr`), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
+| `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
+| `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
 | `pitr_cadence.sh` | Scheduled/recorded PITR cadence: discovers newest plain/tar basebackup set, verifies `backup_manifest` (official `pg_verifybackup` or built-in JSON/checksum helper), checks backup age/RPO and manifest WAL-Ranges, validates WAL archive names/continuity/timeline history/unique segments/freshness with `pg_waldump`, then optionally runs `pitr_drill.sh --offline` to restore into a disposable PG18 target, verify assertions, measure wall-clock RTO, check temp cleanup, and emit JSON/Markdown reports plus append-only JSONL history. Gated experimental `--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR` (W190, §5.5) validates a pgrust artifact, WALGEN stamps and `.pgrc` parts, then runs the offline pgrust->pgrust self-restore; never production evidence | `--check` / `--dry-run`: validates artifacts/archive/RPO and prints the plan; no server, reports, history, or work dir; `--verify-only` skips the drill | `0` PASS, `1` verification/drill failure, `2` usage error, `3` gated (`--mode pgrust` without `--experimental-pgrust-pitr`) |
 | `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection (skipped with `--offline --basebackup`), WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
@@ -172,8 +173,10 @@ one database. It writes:
   database, host/port/user, server version, `pg_dump` version/path, compression,
   byte count, SHA-256; encrypted backups also record `encryption=`,
   `cipher=aes-256-cbc`, `kdf=pbkdf2`, `kdf_iter=200000`,
-  `kdf_digest=sha256`, `salted=yes`, `plaintext_format=pg_dump-custom`). It
-  never contains a password or the encryption passphrase.
+  `kdf_digest=sha256`, `salted=yes`, `plaintext_format=pg_dump-custom`;
+  `kms-envelope` additionally records `kms_wrap_scheme=operator-command-v1`,
+  `kms_key_id`, and `wrapped_dek=<base64>`). It never contains a password, the
+  encryption passphrase, plaintext dump bytes, or the raw DEK.
 
 The dump is written to a temporary partial file in the output directory, its
 SHA-256 is computed and self-checked, and only then is it moved into place. A
@@ -255,15 +258,31 @@ Notes on options and retention:
 - Run one invocation per database. For example, a scheduler loop over database
   names should call the script once per database with its own output directory
   or retention policy; do not concatenate multiple databases into one dump.
-- `--encrypt none|openssl-aes-256-cbc|auto` (or `BACKUP_ENCRYPT`) selects
-  encryption; the default is `none`, preserving plain backups. `auto` resolves
-  to `openssl-aes-256-cbc` when a passphrase file is configured and fails if
-  none is. `--passphrase-file FILE` (or
-  `BACKUP_ENCRYPT_PASSPHRASE_FILE`) is required for encryption; only the first
-  line is used. OpenSSL reads the file via `-pass file:<path>`, so the
-  passphrase never appears in argv, logs, or metadata. Keep the key file mode
-  `0600`, outside backup/output directories, and store it separately from the
-  backups (the script warns if group/other permission bits are set).
+- `--encrypt none|openssl-aes-256-cbc|kms-envelope|auto` (or
+  `BACKUP_ENCRYPT`) selects encryption; the default is `none`, preserving plain
+  backups. `auto` resolves to `kms-envelope` when `--kms-wrap-command` (or
+  `BACKUP_KMS_WRAP_COMMAND`) is configured (KMS takes precedence), otherwise to
+  `openssl-aes-256-cbc` when a passphrase file is configured, and fails if
+  neither is. `--passphrase-file FILE` (or
+  `BACKUP_ENCRYPT_PASSPHRASE_FILE`) is required for `openssl-aes-256-cbc`; only
+  the first line is used. OpenSSL reads the file via `-pass file:<path>`, so
+  the passphrase never appears in argv, logs, or metadata. Keep the key file
+  mode `0600`, outside backup/output directories, and store it separately from
+  the backups (the script warns if group/other permission bits are set).
+- `kms-envelope` generates a random 32-byte DEK from `/dev/urandom` (fail
+  closed) and delegates wrapping to an operator command:
+  `--kms-wrap-command CMD` / `BACKUP_KMS_WRAP_COMMAND CMD`, executed
+  intentionally via `/bin/sh -c CMD` (never interpolate secrets into CMD). The
+  command receives the raw 32-byte DEK on **stdin**, writes wrapped-key bytes
+  (1..16384) to stdout, exits 0, and gets `KMS_KEY_ID=<id>` in its environment
+  from `--kms-key-id` / `BACKUP_KMS_KEY_ID` (default `default`, identifier
+  `[A-Za-z0-9._:@-]+`). The DEK is never in argv, logs, or `.meta`; OpenSSL
+  receives a hex DEK only via a private pipe (`-pass fd:3`) and the wrapped DEK
+  is stored base64 in `.meta` (`kms_wrap_scheme=operator-command-v1`). stderr is
+  captured and suppressed; bad exit/empty/oversize output fails closed with no
+  published artifacts; private temp files are 0600 and cleaned on failure.
+  There is no built-in KMS/HSM client — the hook is only as good as the
+  operator-supplied command/key policy.
 - `--offsite-dir DIR` (or `BACKUP_OFFSITE_DIR`) copies the published dump and
   its `.sha256`/`.meta` sidecars into a second directory after the local
   artifact is complete: each file is staged in `DIR`, fsynced, SHA-256
@@ -277,7 +296,32 @@ Notes on options and retention:
   names plus sidecars) and prunes older ones after successful verified
   replication. It requires `--offsite-dir`. Local and offsite pruning both
   count `.dump` and `.dump.enc` backups and remove the matching sidecars;
-  unrelated files are untouched.
+  unrelated files are untouched. `--offsite-prune` explicitly enables offsite
+  pruning and requires `--offsite-keep N`; pruning skips read-only backup sets
+  (for example a mode-0444 dump or sidecar) instead of deleting immutable
+  objects.
+- `--offsite-immutable` (or `BACKUP_OFFSITE_IMMUTABLE=1`) enables local
+  WORM-style offsite mode. It requires `--offsite-dir` and is incompatible with
+  `--offsite-prune`/`--offsite-keep` (fails closed; immutable objects are never
+  deleted). After the backup, `.sha256`, and `.meta` are published and
+  verified, the three offsite files are `chmod 0444`, the directory is fsynced,
+  and a record is appended to `DIR/immutable-manifest.tsv` with format
+  `pgrust-immutable-offsite-manifest-v1` and fields `verified_at_utc`,
+  `backup_file`, `sha256`, `bytes`, `encryption`, `key_id` (`none` for non-KMS),
+  and `mode` (`0444`); the manifest and directory are fsynced. Existing
+  manifest lines are validated before append; a conflicting hash/record for an
+  existing backup name fails closed, while identical idempotent republish does
+  not duplicate a record. `--offsite-chattr` additionally attempts `chattr +i`
+  on the three files (only when explicitly requested; warns honestly if chattr
+  is unavailable or unsupported, leaving files 0444; never applied to the
+  append-only manifest).
+- `--offsite-verify-immutable --offsite-dir DIR` runs standalone verification
+  without a database connection: validates the manifest header/records,
+  existence and non-write mode of each backup and sidecar, SHA-256/bytes/meta
+  consistency, and that every `*.dump`/`*.dump.enc` and sidecar in DIR is
+  accounted for in `immutable-manifest.tsv`; exits 1 on any mismatch/tamper.
+  This is local filesystem immutability (0444 plus optional `chattr +i`), not
+  cloud object-lock/WORM storage.
 
 Encrypted backup with verified offsite copy and retention:
 
@@ -306,11 +350,52 @@ BACKUP_KEEP=14 BACKUP_OFFSITE_KEEP=14 \
 scripts/ops/backup_logical.sh --pg-bin "$PG_BIN"
 ```
 
-`--dry-run` prints the planned encryption/offsite/prune actions without creating
-directories, dumping, or pruning. `--offsite-dir` is a verified second directory
-(typically a separate volume/host staging point), **not** an upload client:
-external replication to versioned/immutable object storage, key management, and
-WAL archive encryption/offsite remain operator responsibilities (see §3.4).
+Immutable offsite copy with KMS-envelope encryption, standalone verification,
+restore, and DEK rotation (W203):
+
+```bash
+# Backup with operator KMS wrap command; immutable 0444 offsite copy + manifest.
+umask 077
+scripts/ops/backup_logical.sh \
+  --pg-bin "$PG_BIN" --db appdb \
+  --output-dir /var/backups/pgrust/logical \
+  --offsite-dir /var/backups/pgrust/offsite-immutable \
+  --encrypt kms-envelope \
+  --kms-wrap-command '/usr/local/libexec/pgrust-kms-wrap --key-env KMS_KEY_ID' \
+  --kms-key-id prod-key-1 \
+  --offsite-immutable --compress gzip:6
+
+# Verify immutable offsite directory (no DB connection needed)
+scripts/ops/backup_logical.sh --offsite-verify-immutable \
+  --offsite-dir /var/backups/pgrust/offsite-immutable
+
+# Restore from the readonly offsite copy; unwrap command receives wrapped DEK
+# on stdin, writes raw 32-byte DEK to stdout, gets KMS_KEY_ID from metadata.
+scripts/ops/restore_drill.sh \
+  --dump /var/backups/pgrust/offsite-immutable/appdb_20261223T120000Z.dump.enc \
+  --kms-unwrap-command /usr/local/libexec/pgrust-kms-unwrap \
+  --kms-key-id prod-key-1 --require-checksum \
+  --table public.my_table --expect-rows public.my_table=42
+
+# Rewrap DEK of a local backup .meta (ciphertext/.sha256 unchanged) before
+# immutable publication; refuses targets recorded in immutable-manifest.tsv.
+scripts/ops/rekey_backup_envelope.sh \
+  --backup /var/backups/pgrust/logical/appdb_20261223T120000Z.dump.enc \
+  --old-unwrap-command /usr/local/libexec/pgrust-kms-unwrap \
+  --new-wrap-command /usr/local/libexec/pgrust-kms-wrap \
+  --new-key-id prod-key-2
+```
+
+KMS unwrap contract: wrapped key bytes on stdin, exactly 32 DEK bytes on
+stdout, exit 0, `KMS_KEY_ID` from `.meta` (`--kms-key-id` on restore, if given,
+must match metadata); wrong/short command output, wrong key id, missing
+command, tampered wrapped DEK/ciphertext, or checksum mismatch fail closed.
+`--dry-run` prints the planned encryption/offsite/prune/immutable actions
+without creating directories, dumping, or pruning. `--offsite-dir` is a
+verified second directory (typically a separate volume/host staging point),
+**not** an upload client: external replication to versioned/object-lock
+storage, external HSM/KMS key policy, and WAL archive encryption/offsite remain
+operator responsibilities (see §3.4).
 
 Verify the published files before copying them offsite:
 
@@ -339,17 +424,24 @@ them like dumps, and include them in the same offsite retention policy.
 ### 3.4 Offsite, encryption, and retention policy
 
 `backup_logical.sh` can encrypt dumps locally while streaming `pg_dump` through
-OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations), so no
-plaintext dump is written to the backup/offsite output directories. It can also
-copy the dump plus `.sha256`/`.meta` to `--offsite-dir` with fsync, hash
-verification, atomic rename, no-overwrite protection, a replication manifest
-(`offsite-manifest.tsv`, `status=verified`), and matching `--offsite-keep`
-retention. The scripts still do **not** upload to remote object storage or
-provide immutability, key management/rotation, HSM/KMS, authenticated
-encryption (OpenSSL `enc` CBC + checksums is not AEAD), or WAL archive
-encryption/offsite; operators must add those layers. A recommended baseline
-policy (adjust to business/regulatory requirements and record the approved
-values):
+OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations), using
+either a passphrase file or a randomly generated 32-byte DEK wrapped by an
+operator KMS command (`kms-envelope`), so no plaintext dump is written to the
+backup/offsite output directories. It can also copy the dump plus
+`.sha256`/`.meta` to `--offsite-dir` with fsync, hash verification, atomic
+rename, no-overwrite protection, a replication manifest
+(`offsite-manifest.tsv`, `status=verified`), matching `--offsite-keep`
+retention, and local immutable/WORM-style mode (`--offsite-immutable`: chmod
+0444 files, append-only `immutable-manifest.tsv`, standalone
+`--offsite-verify-immutable`, optional `chattr +i`). `rekey_backup_envelope.sh`
+can atomically rewrap the DEK in a local kms-envelope backup `.meta` without
+rewriting ciphertext and refuses immutable-manifest targets. The scripts still
+do **not** upload to remote object storage or provide cloud object-lock/WORM
+retention, an external KMS/HSM client (the wrap/unwrap command is an operator
+hook), authenticated encryption (OpenSSL `enc` CBC + checksums is not AEAD),
+or WAL archive encryption/offsite; operators must add those layers. A
+recommended baseline policy (adjust to business/regulatory requirements and
+record the approved values):
 
 - **3-2-1 copies:** keep at least three copies (production data plus at least
   two backups), on two media/locations, with at least one offsite and
@@ -368,18 +460,25 @@ values):
   you keep, plus the agreed PITR window. Never prune WAL that covers a retained
   base backup; keep an offsite copy of the WAL archive. `pitr_drill.sh` reads a
   local `--wal-archive` read-only and does not encrypt or replicate WAL.
-- **Encryption and key handling:** use `--encrypt openssl-aes-256-cbc` with
+- **Encryption and key handling:** use `--encrypt kms-envelope` with an
+  operator wrap/unwrap command and `--kms-key-id` for envelope separation, or
+  `--encrypt openssl-aes-256-cbc` with
   `--passphrase-file`/`BACKUP_ENCRYPT_PASSPHRASE_FILE` (or an external tool such
-  as `age`/`gpg`/KMS envelope encryption with authenticated encryption). Keep
-  passphrases/keys in a secret manager/KMS or an offline-protected file with
-  mode `0600`/`0400`, separate from backup storage. Never put passphrases in
-  argv, shell history, environment visible to other users, logs, or `.meta`.
-  Prefer systemd credentials or a root/backup-user-only key file. The built-in
-  OpenSSL passphrase mode has no key rotation/re-encryption workflow and is not
-  AEAD: a wrong key or tampered ciphertext is caught by decrypt/archive
-  validation and the ciphertext SHA-256 sidecar, so retain and verify `.sha256`
-  and use `restore_drill.sh --require-checksum`. Test decryption during restore
-  drills.
+  as `age`/`gpg` with authenticated encryption). Keep passphrases/keys in a
+  secret manager/KMS or an offline-protected file with mode `0600`/`0400`,
+  separate from backup storage. Never put passphrases or DEKs in argv, shell
+  history, environment visible to other users, logs, or `.meta`; the
+  built-in KMS hook passes the DEK on stdin/private pipe only and stores only
+  the wrapped DEK in `.meta`. Prefer systemd credentials or a
+  root/backup-user-only key file. For kms-envelope rotation, rekey the local
+  `.meta` with `rekey_backup_envelope.sh` before immutable publication, or
+  rotate the KMS key material behind a stable key id for already-published
+  immutable copies (the script refuses to rewrite backups recorded in
+  `immutable-manifest.tsv`); verify old and new keys during restore drills.
+  Neither built-in mode is AEAD: a wrong key or tampered ciphertext is caught
+  by unwrap/decrypt/archive validation and the ciphertext SHA-256 sidecar, so
+  retain and verify `.sha256` and use `restore_drill.sh --require-checksum`.
+  Test decryption during restore drills.
 
 Manual `age` example (alternative to built-in OpenSSL mode; replace
 recipients/paths and never print the identity):
@@ -542,7 +641,15 @@ Details and safety behavior:
   decryption; OpenSSL decrypts via `-pass file:<path>` into a private `0700`
   temporary directory (file mode `0600`), which is removed on exit even with
   `--keep`. A wrong passphrase, truncated/corrupt ciphertext, or checksum
-  mismatch fails closed before any server starts. `.meta` is checked for a
+  mismatch fails closed before any server starts. For `kms-envelope` dumps
+  (`.meta` `encryption=kms-envelope`), pass `--kms-unwrap-command CMD` or
+  `BACKUP_KMS_UNWRAP_COMMAND` instead of a passphrase; the command receives
+  `wrapped_dek` on stdin, must output exactly 32 raw DEK bytes, and gets
+  `KMS_KEY_ID` from metadata (an optional `--kms-key-id` must match metadata or
+  fails closed). Wrong/short unwrap output, missing command, tampered wrapped
+  DEK/ciphertext, or checksum mismatch fails closed; temp DEK/wrapped/decrypted
+  files stay inside the private `0700` decrypt dir and are removed on exit.
+  `.meta` is checked for a
   conflicting/unsupported `encryption=`, `cipher=`, `kdf=`, `kdf_iter=`, or
   `kdf_digest=`; the passphrase is never printed or logged. Plain dumps keep
   the existing behavior.
@@ -638,6 +745,7 @@ Core options (run `scripts/ops/backup_cadence.sh --help` for the full list):
 |---|---|
 | `--backup-dir DIR` / `--offsite-dir DIR` | Local and/or offsite directory (`BACKUP_DIR` / `BACKUP_OFFSITE_DIR` env). At least one is required; when both are given the offsite copy must match the newest local set and is preferred for restore. |
 | `--passphrase-file FILE` | Decryption key file pointer (`BACKUP_ENCRYPT_PASSPHRASE_FILE` env); first line read by OpenSSL/`restore_drill.sh` via `-pass file:<path>`. The file must be mode `0600`/`0400`; the value is never placed in argv, logs, reports, or history. |
+| `--kms-unwrap-command CMD`, `--kms-key-id ID` | For `kms-envelope` backups (`BACKUP_KMS_UNWRAP_COMMAND` / `BACKUP_KMS_KEY_ID`); passed to `restore_drill.sh` with the metadata key id; unwrap output must be exactly 32 DEK bytes and optional key id must match `.meta`. |
 | `--require-encryption` | Fail if the newest set is plaintext or any plaintext `*.dump` artifact exists in the configured backup directories (`BACKUP_CADENCE_REQUIRE_ENCRYPTION=1`). |
 | `--max-age-seconds N` / `--max-rpo-seconds N` | Fail if newest backup age exceeds `N` seconds (default `86400`). `age.rpo_seconds` is recorded in reports/history. |
 | `--min-keep N` / `--max-keep N` | Retention verification: require at least `N` complete sets (dump + `.sha256` + `.meta`; default `1`, `0` disables) and optionally fail if a directory has more than `N` timestamped sets. |
@@ -654,13 +762,15 @@ What fails closed (exit `1`): missing local/offsite directory or backup set,
 missing `.sha256`/`.meta`, malformed checksum sidecar (must be one line
 `<64 hex>  <basename>`), SHA-256 mismatch between dump/sidecar/meta, metadata
 format/backup_file/dump_bytes/encryption/KDF mismatch, symlinked/non-regular
-artifacts, group/other-accessible dump/sidecar/meta or group/world-writable
+artifacts, group/other-accessible dump/sidecar/meta (mode `0444` is accepted for
+immutable offsite artifacts; mode `0600`/`0400` otherwise) or group/world-writable
 manifest, unexpected file ownership, missing offsite copy, local/offsite newest
 or byte/sidecar mismatch, `offsite-manifest.tsv` row not `status=verified` or
 SHA-256/encryption mismatch, plaintext when encryption is required, missing
 passphrase for a full encrypted restore, stale backup beyond `--max-age-seconds`
-or future timestamp, retention min/max violation, restore failure/wrong key,
-row/checksum/SQL assertion mismatch, RTO budget violation, temp/decrypt
+or future timestamp, retention min/max violation, missing
+`--kms-unwrap-command` for full kms-envelope restore, restore failure/wrong
+key, row/checksum/SQL assertion mismatch, RTO budget violation, temp/decrypt
 leftovers, or passphrase value detected in metadata/logs/reports/history.
 Older incomplete sets, orphan sidecars, stray partial staging files, and an
 absent offsite manifest are reported as warnings (the newest set must still be
@@ -774,8 +884,10 @@ PGDATABASE=appdb
 ```
 
 Notes/limitations: `backup_cadence.sh` verifies logical backup sets and
-offsite staging directories only; it does not provide external immutable/object
-lock transport, HSM/KMS/key rotation, or WAL archive/PITR cadence recording
+offsite staging directories only (including mode-0444 files from
+`backup_logical.sh --offsite-immutable` and `kms-envelope` metadata); it does
+not provide external immutable/object-lock transport, an external KMS/HSM
+client or key policy, or WAL archive/PITR cadence recording
 (see §5.5 for PITR/WAL-archive cadence and §9). It measures RTO/RPO for the logical dump snapshot (not full-service PITR)
 and its `--now-epoch` override is for replay/tests; production runs use wall
 clock. History append uses O_APPEND plus fsync on a single local file — schedule
@@ -1894,15 +2006,20 @@ Rules for every branch:
   backups have an RPO up to the backup interval and do not capture changes
   after the dump snapshot.
 - **Encryption, offsite replication, immutability, and key management are
-  operator responsibilities.** `backup_logical.sh` can stream-encrypt dumps and
-  replicate a verified copy into a second local `--offsite-dir` with a
-  manifest, and `backup_cadence.sh` verifies that staging copy plus RPO/RTO and
-  retention cadence, but the scripts do not upload to remote object storage,
-  enforce immutability/object lock, manage/rotate keys or HSM/KMS enrollment,
-  or encrypt/replicate WAL archives/base backups. Add an external
-  versioned/immutable offsite transport and key-rotation policy before relying
-  on a backup for disaster recovery; `backup_cadence.sh` reports/history are
-  local files unless shipped to central alerting/logging.
+  operator responsibilities.** `backup_logical.sh` can stream-encrypt dumps
+  (passphrase or operator-command `kms-envelope`), replicate a verified copy
+  into a second local `--offsite-dir` with a manifest, and mark that offsite
+  copy immutable-style (`--offsite-immutable`, 0444 + append-only
+  `immutable-manifest.tsv`, optional `chattr +i`); `rekey_backup_envelope.sh`
+  rewraps local wrapped DEKs; and `backup_cadence.sh` verifies the staging copy
+  (including readonly 0444 immutable artifacts and kms-envelope metadata) plus
+  RPO/RTO and retention cadence. However the scripts do not upload to remote
+  object storage, enforce cloud object-lock/WORM retention, implement an
+  external KMS/HSM client or key policy, use AEAD, or encrypt/replicate WAL
+  archives/base backups. Add an external versioned/immutable offsite transport
+  and key-rotation/HSM policy before relying on a backup for disaster recovery;
+  `backup_cadence.sh` reports/history are local files unless shipped to
+  central alerting/logging. Scheduled cadence timers remain unchanged.
 - **PITR/WAL-archive cadence limits (`pitr_cadence.sh`).** Native PostgreSQL 18
   only; pgrust self-PITR remains gated/experimental (`--mode pgrust` rejected;
   see §5.3). It validates the archive directory contents and manifest as found
