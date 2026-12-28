@@ -3226,3 +3226,44 @@ data-recovery verification; official does not semantically decode pgrc/
 Storage extension payloads (headers/LSN/length/tx/prev/stats compared);
 not every RMGR/option; other PG minor versions, large scale, x86_64,
 hosted CI remain open.
+
+
+## W202 update (2026-12-28): semi-automatic replication plan apply
+
+New standalone `scripts/ops/apply_replication_plan.sh` + offline
+`scripts/ops/test_apply_replication_plan.sh` (**102 passed, 0 failed**; main
+agent wires into `verify-all.sh --lane script-dry-runs`). Applies W191
+redacted mode-0600 plan (`format=pgrust-migration-replication-plan-v1`)
+slots then subscriptions: strict plan/conninfo-file (0600/0400, non-symlink)
+parsing rejects unknown/malformed/duplicate/unexpected fields, unsafe
+identifiers, non-redacted plan conninfo, temporary slots, and
+missing/extra conninfo entries; subscription source conninfo is supplied
+only by operator mode-0600 `--conninfo-file`, sent to psql via stdin and
+redacted/no-secret in output/reports/logs; passwords refused in argv.
+Preflight checks target connectivity/databases/owner roles/existing
+slot+subscription compatibility before any mutation; compatible existing
+objects skip idempotently, mismatches/missing target objects fail closed;
+missing slots created first then subscriptions (`CREATE SUBSCRIPTION ...
+WITH (slot_name, create_slot, enabled, binary, streaming)` +
+`ALTER SUBSCRIPTION ... OWNER TO`; `create_slot=false` when plan slot name
+matches subscription slotname else true); `--check`/`--dry-run` write
+nothing (dry-run prints masked `CONNECTION 'REDACTED'` SQL), `--report-json`
+writes atomic mode-0600 counts/status no secrets. Live in disposable
+`postgres:18 --network none` (native PG18.7 publisher+target arm64, both
+`wal_level=logical`, trust): dry-run/check exit 0; apply #1 created physical
++ logical (`test_decoding`) slots and enabled `w202_sub` (owner `app_owner`,
+slot `w202_sub_slot`, publication `w202_pub`, stream parallel), active
+`pg_stat_subscription` pid, publisher `pgoutput` slot, initial 3 rows
+synced + streamed row 4 replicated; apply #2 applied 0/skipped 3 with
+reports mode 0600 PASS; negatives insecure conninfo, wrong format, existing
+slot plugin mismatch (FAIL report), missing owner all exit 1 with no
+mutation; secret scan clean. Real W191 plan fixture `--check` PASS.
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w202-replication-plan/`.
+Still open: semi-automatic apply requires operator secrets file,
+publisher-side old subscription/slot cleanup and subscriber resync (LSN
+reset); target must already have `wal_level=logical`, roles, databases and
+tables; apply does not wait for initial sync/subscription worker health (an
+ad-hoc non-superuser owner probe left the worker inactive while creation
+succeeded; grant privileges/verify `pg_stat_subscription`); live validation
+is native PG18.7 arm64 Docker small fixture only (no W168 pgrust-target live
+apply, x86_64/release/hosted CI), not production cutover/TLS certification.
