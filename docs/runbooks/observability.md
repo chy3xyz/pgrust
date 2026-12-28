@@ -172,16 +172,29 @@ logical, syncrep); end-to-end failover validation remains G3 work.
   are additional pgrust knobs.
 - `scripts/memory-broker-views.sql` defines `pgrust_memory_budget`,
   `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`,
-  `pgrust_memory_ladder_episodes`, `pgrust_memory_settings`, etc. over reserved
-  builtins (OIDs 9070–9081, `crates/gravity/hosts/src/membroker/view.rs`).
+  `pgrust_memory_ladder_episodes`, `pgrust_memory_settings`,
+  `pgrust_memory_pool`, etc. over reserved builtins (OIDs 9070–9082,
+  `crates/gravity/hosts/src/membroker/view.rs`).
   **These views are created on demand by a superuser; the shipped catalog has
   no such views** (the script header says so; it starts with `DROP IF EXISTS`).
   Apply it once per database where you want memory observability. The
   `pgrust_memory_settings` view also surfaces `pgrust.memory*` GUCs from
-  `pg_settings`.
+  `pg_settings` plus the `pool_idle_tail` (`PGRUST_POOL_IDLE_TAIL`, default on
+  for Linux Hearth) and `pool_peak_release` (`PGRUST_POOL_PEAK_RELEASE`) env
+  rows. The optional `pgrust_memory_pool` view (W223) is the SQL read-only
+  surface for process-wide Hearth page-pool state: allocator choice/env,
+  `pool_allocates`/`pool_on`, `claimed`, `warm_free` with its `warm_*` split,
+  `lazy_committed`, `in_use_total` plus per-tag rows, last-sweep `resident`
+  bytes/age (NULL before the first sweep), and idle-tail
+  default/switch/active/counters; the pool off reports zeros/off. It is not a
+  `postgres_exporter` metric/alert and has no shipped dashboard panel (query
+  it from `queries.sql` §11).
 - `pgrust: memctx` is a superuser simple-query debug command that dumps the
   current backend's memory context forest and cache-entry counts as NOTICEs
-  (`psql -c 'pgrust: memctx'`).
+  (`psql -c 'pgrust: memctx'`). W223 appends bounded `memctx: pool ...` lines
+  with the same process-wide pool fields (allocator/env, claimed/warm/resident,
+  in-use totals/per-tag, idle-tail default/switch/counters/times); pool off
+  reports zeros/off, and existing memctx lines are unchanged.
 
 ### 1.3 Admission gate and connection queue signals
 
@@ -588,7 +601,7 @@ with `queries.sql` §10 (`pg_settings`).
 | Liveness / health | `SELECT 1` over socket, `pg_stat_activity` (or instaux `/v1/probe/ready`), process/systemd state | watcher runs `healthcheck.sh --json` → `pgrust_healthcheck_exit_code`; `up{job="pgrust"}` via postgres_exporter job; instaux readiness via shipped `pgrust_aux_bridge` (`pgrust_instance_aux_*`). |
 | Crash / restart | Log patterns (§4.2), supervisor crash JSON/JSONL, instaux `crash_restart` | watcher `pgrust_crash_log_events_total{source}` from `crashes.jsonl` and supervisor/server/journal logs; instaux `crash_restart` via shipped mTLS aux bridge (`pgrust_instance_aux_crash_restart`). |
 | Disk / inodes | `df` via healthcheck; instaux `disk.data/wal`; node_exporter filesystem metrics | `node_exporter --collector.filesystem` for `node_filesystem_*` alerts; watcher also emits `pgrust_disk_*{path}` diagnostically; aux bridge emits `pgrust_instance_aux_disk_*` gauges. |
-| Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views after applying `scripts/memory-broker-views.sql`; instaux? (no memory fields) | watcher log counters (`pgrust_memory_watchdog_tier_events_total`, `pgrust_memory_governor_refused_total`, `pgrust_memory_cancel_events_total`); `node_exporter` for host memory. |
+| Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views and `pgrust_memory_pool` Hearth pool accounting after applying `scripts/memory-broker-views.sql`; `pgrust: memctx` pool lines; instaux? (no memory fields) | watcher log counters (`pgrust_memory_watchdog_tier_events_total`, `pgrust_memory_governor_refused_total`, `pgrust_memory_cancel_events_total`); `node_exporter` for host memory. |
 | Connections / admission | `pg_stat_activity` states/waits; `pgrust: admission stats`; connection queue logs; instaux `connections` | postgres_exporter for `pgrust_connections_*`, `pgrust_admission_gate_waiters`; watcher counts queue timeouts from logs and parses scheduled admission-stats NOTICE lines into `pgrust_connection_queue_depth`/`pgrust_admission_active_queries`; aux bridge emits connection gauges. |
 | Replication | `pg_stat_replication`, `pg_stat_wal_receiver`, `pg_replication_slots`, instaux `lag`/`lsn` | postgres_exporter custom queries for lag/streaming/wal receiver; only populated when replication configured; aux bridge emits lag/term/timeline gauges. |
 | WAL archive | `pg_stat_archiver`; logs `archive command ...` | postgres_exporter `pgrust_wal_archiver_failing`; archiver failure logs available via log pipeline/watcher patterns (not a separate alert contract). |
@@ -984,9 +997,11 @@ Response playbooks:
    `pgrust.memory_watchdog_threshold`, `pgrust.memory_cancel_threshold`,
    `pgrust.memory_target`, `pgrust.statement_mem_limit` values.
 2. If optional views are installed, query `pgrust_memory_budget`,
-   `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`
-   (`queries.sql` §11); otherwise inspect top statements via
-   `pg_stat_activity`/`pg_stat_statements` and `pgrust: memctx` for a backend.
+   `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`,
+   `pgrust_memory_pool` and `pgrust_memory_settings` (`queries.sql` §11);
+   otherwise inspect top statements via `pg_stat_activity`/
+   `pg_stat_statements` and `pgrust: memctx` (including its `memctx: pool`
+   lines) for a backend.
 3. Reduce concurrency/large sorts/hash loads, adjust `work_mem` or admission
    limits, and verify the container/cgroup (`memory.max` vs actual host memory)
    so the watchdog limit matches the intended budget. Capture watchdog lines

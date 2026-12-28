@@ -113,6 +113,15 @@ Notes:
 - `pgrust_wal_receiver_connected` emits no row on a primary (the SQL is gated
   on `pg_is_in_recovery()`), so `PgrustWalReceiverDown` does not false-fire on
   a primary. `conninfo` is never selected.
+- Optional memory/pool SQL views are not exporter metrics and have no alert
+  or dashboard panel: after a superuser applies `scripts/memory-broker-views.sql`
+  once per database, query `pgrust_memory_settings` (now including
+  `pool_idle_tail` / `pool_peak_release`), `pgrust_memory_pool` (W223 Hearth
+  page-pool allocator/warm/claimed/in-use/resident/idle-tail rows) and the
+  other broker/ladder views from `deploy/monitoring/queries.sql` §11 (psql or
+  incident evidence). `postgres_exporter.yml`/`metrics_queries.sql` and the
+  W217 dashboard contracts are unchanged; `pgrust: memctx` also appends bounded
+  `memctx: pool ...` NOTICE lines for direct psql checks.
 
 ### 1.2 Watcher (`pgrust_metrics_watcher.sh` / `.py`)
 

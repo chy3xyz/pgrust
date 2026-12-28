@@ -391,6 +391,25 @@ the same-base HEAD binary and opt-out numbers are in the W128 section of
 relcache/catcache roots plus ~0.44–0.56 MB/conn residual pool/allocator
 geometry and ~0.19 MB/conn thread stack/TLS blocks.
 
+## W223 follow-up: Hearth pool observability (2026-12-28)
+
+This is an observability-only change (no behavior change, no new live
+measurement): the W64/W128 recommendation 4 Hearth pool surface is now
+implemented. `pagepool::accounting()` exposes a safe read-only snapshot
+(allocator choice/env/hearth_default/pool_allocates/pool_on, `Stats`, present
+sweep resident bytes/age, idle-tail default/switch/active and counters/times),
+with `pgrust: memctx` appending four bounded `memctx: pool ...` lines and the
+optional `pgrust_memory_pool` SQL view/function (OID 9082) reporting the same
+fields as `kind/name/value/source/note` rows; `pgrust_memory_settings` adds
+`pool_idle_tail` and `pool_peak_release` env rows. Pool off reports zeros/off
+and NULL resident rows. **Honest gaps remain:** the ≤1 MB/conn target is still
+unmet (W123/W128 still measure ~1.08–1.26 MB/conn), no per-connection
+live/stack reduction was done in W223, `memctx` stack `high_water_kb` and the
+broker `thread_stacks`/`allocator_retained` gaps above remain, mimalloc fields
+remain mimalloc-specific, and no new `postgres_exporter` metric or Grafana
+dashboard panel was added (the optional view is queried from `queries.sql`
+§11).
+
 ## Conclusions
 
 1. **The per-connection floor is dominated by Hearth retained pool pages, not
@@ -460,14 +479,29 @@ geometry and ~0.19 MB/conn thread stack/TLS blocks.
    SysCacheShapeMemos 32 KB, OpClassCache 17 KB) and relcache global-heap
    entries (122 KB/conn warmed, 19 KB passivated) could be trimmed/cached
    further, but only ~0.5 MB total floor movable and requires care.
-4. **Observability follow-ups:** `pgrust: memctx` allocator fields are
-   mimalloc-centric (`current_rss` ~5 MB is not process RSS) and do not report
-   Hearth live/committed/retained pool bytes; `memctx` stack
+4. **Observability follow-ups (Hearth pool surface implemented in W223):**
+   `pgrust: memctx` allocator fields are still mimalloc-centric
+   (`current_rss` ~5 MB is not process RSS); the new Hearth fields come from
+   `pagepool::accounting()`: `pgrust: memctx` appends bounded `memctx: pool ...`
+   lines for allocator choice/env (`allocator`, `allocator_env`,
+   `allocator_env_unknown`, `hearth_default`, `pool_allocates`, `pool_on`),
+   `claimed`, `warm_free` with the `warm_zero/warm_dirty/central/shelved/dead/
+   stranded/parked/waste` split, `lazy_committed`, `in_use_total` plus all 16
+   tag rows, `resident` bytes/age from the last present sweep, and idle-tail
+   default/switch/active/cuts/runs/bytes/defers/splits/stops/ns/max_ns/hist;
+   the pool off reports zeros/off. `pgrust_memory_settings` adds
+   `pool_idle_tail` (`PGRUST_POOL_IDLE_TAIL`, default on for Linux Hearth) and
+   `pool_peak_release` (`PGRUST_POOL_PEAK_RELEASE`) rows beside the existing
+   allocator/pool tenant switches, and `scripts/memory-broker-views.sql` adds
+   the optional read-only `pgrust_memory_pool` view/function (reserved OID
+   9082) exposing the same fields (values as text; resident bytes/age NULL
+   before the first sweep). Still open: `memctx` stack
    `high_water_kb=368188` is distorted by `pagegive::pin_thread_stack`; the
    broker views' `thread_stacks` is unmeasured and `allocator_retained` is a
-   coarse ledger term. Add/surface or document a Hearth pool live/retained/
-   resident counter and default-on state in `pgrust_memory_settings` before
-   relying on these for regressions.
+   coarse ledger term; no `postgres_exporter` metric or Grafana dashboard panel
+   was added (the pool view is an optional SQL surface for `queries.sql` §11);
+   mimalloc fields remain mimalloc-specific. The ≤1 MB/conn target is still
+   unmet and no per-connection live/stack reduction is claimed here.
 5. **Retain the W45/D4 gates:** fixed 34.5 KiB/max_connections cost, startup
    cleanup ~32–35 MB, and 5 fd + 1 thread per connection should be documented
    in deployment sizing; run the 24–72h uninterrupted Linux soak after mitigation

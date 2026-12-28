@@ -6,6 +6,7 @@
     allow(dead_code, unused_imports, unused_variables)
 )]
 
+mod accounting;
 mod affinity;
 mod api;
 mod central;
@@ -40,6 +41,7 @@ use fallback as os;
 
 use crate::sync::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering::*};
 
+pub use accounting::*;
 pub use affinity::{helper_pins, set_helper_cpus, HELPER_MAX_CPUS};
 pub use api::*;
 pub use claimer::{claim_room, prefill, set_claim_room};
@@ -136,6 +138,49 @@ impl Tag {
     /// Blocks and small-tier runs built inside a cache scope (`cache_alloc`): the cache's, never a statement's.
     pub const CACHE: Tag = Tag(15);
     pub const COUNT: usize = 16;
+
+    /// Every tag, in index order (for the pool accounting views and `pgrust: memctx`).
+    pub const ALL: [Tag; Tag::COUNT] = [
+        Tag::OTHER,
+        Tag::MCX,
+        Tag::REGION,
+        Tag::PROGRAM,
+        Tag::OP,
+        Tag::CLAIM,
+        Tag::BUILD,
+        Tag::PART,
+        Tag::DICT,
+        Tag::COND,
+        Tag::L2,
+        Tag::SMALL,
+        Tag::FRAME,
+        Tag::BUFFER,
+        Tag::HEAP,
+        Tag::CACHE,
+    ];
+
+    /// The tag's lowercase name (stable label for diagnostics and SQL rows).
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            0 => "other",
+            1 => "mcx",
+            2 => "region",
+            3 => "program",
+            4 => "op",
+            5 => "claim",
+            6 => "build",
+            7 => "part",
+            8 => "dict",
+            9 => "cond",
+            10 => "l2",
+            11 => "small",
+            12 => "frame",
+            13 => "buffer",
+            14 => "heap",
+            15 => "cache",
+            _ => "unknown",
+        }
+    }
 
     #[inline]
     pub(crate) fn idx(self) -> usize {

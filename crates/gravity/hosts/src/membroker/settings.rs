@@ -57,7 +57,7 @@ fn tenant_default() -> Val {
     on(pagepool::pool_allocates())
 }
 
-const SWITCHES: [Switch; 17] = [
+const SWITCHES: [Switch; 19] = [
     Switch {
         name: "depot_fetch",
         var: "PGRUST_GRAVITY_DEPOT_FETCH",
@@ -179,6 +179,20 @@ const SWITCHES: [Switch; 17] = [
         value: || on(pagepool::switches().debug),
         default: || Val::N(0),
         doc: "Hearth: the pool's debug arm (a debug lever); =1 turns it on",
+    },
+    Switch {
+        name: "pool_idle_tail",
+        var: "PGRUST_POOL_IDLE_TAIL",
+        value: || on(pagepool::idle_tail_active()),
+        default: || on(pagepool::idle_tail_default()),
+        doc: "Hearth (W123): a session's idle release gives back the pages past each small run's last used block; default ON for Linux Hearth, explicit 0/false/off opts out; off under mimalloc",
+    },
+    Switch {
+        name: "pool_peak_release",
+        var: "PGRUST_POOL_PEAK_RELEASE",
+        value: || on(pagepool::pool_allocates() && pagepool::peak_counts().on),
+        default: || Val::N(0),
+        doc: "ppround card 14: release cold free and dead runs while the claim climbs (odd values 1..=31 also set its levers); default off",
     },
 ];
 

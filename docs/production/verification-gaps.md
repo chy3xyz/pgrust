@@ -3934,3 +3934,22 @@ into `script-dry-runs` (`verify-all.sh` not edited here).
   containers removed, build caches deleted. Remaining: GSSAPI/SSPI/OAuth and
   pass-through SCRAM keys fail-closed; real streaming-standby and multi-A DNS
   live fixtures not run; x86_64/release artifact and hosted CI not run.
+
+## W223 Hearth memory observability (2026-12-28)
+
+Read-only code path + unit/static validation only (no live Linux server run):
+added `pagepool::accounting()`/`PoolAccounting` (`crates/_support/pagepool/src/accounting.rs`,
+no allocation/syscall/mutation), `pgrust: memctx` bounded `memctx: pool ...`
+lines, `pgrust_memory_settings` `pool_idle_tail`/`pool_peak_release` rows, and
+optional `pgrust_memory_pool` SQL view/function (OID 9082 in
+`crates/gravity/hosts/src/membroker/pool.rs`, `scripts/memory-broker-views.sql`,
+§11 of `deploy/monitoring/queries.sql`). Tests: `cargo test --locked --offline
+-p pagepool --lib` (17 pass; 5 accounting off/on/tag/env tests), gravity_hosts
+c11 pool/settings rows, `python3 scripts/ops/test_memory_views.py` (89 checks),
+plus doc-paths/script-lint/security-ratchet; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w223-hearth-memory-observability/`.
+Remaining gaps: no live Linux SQL view/memctx execution or `postgres_exporter`
+metric/dashboard panel (optional SQL view only); Hearth ≤1 MB/conn target still
+unmet (~1.08–1.26 MB/conn W123/W128); no per-connection live/stack reduction;
+`memctx` stack `high_water_kb` pin distortion and broker `thread_stacks`/
+`allocator_retained` coarse term remain; mimalloc fields remain mimalloc-specific.

@@ -4058,3 +4058,30 @@ TLS client options.
   Remaining: GSSAPI/SSPI/OAuth and pass-through SCRAM keys fail-closed; real
   streaming-standby live fixture, separate multi-A DNS live fixture,
   x86_64/release artifact and hosted CI not run.
+
+## W223 Hearth memory observability (2026-12-28)
+
+Added the safe read-only Hearth page-pool accounting surface and wired it into
+`pgrust: memctx` and SQL: `pagepool::accounting()` / `PoolAccounting` (allocator
+choice/env/hearth_default/pool_allocates/pool_on, `Stats`, present-sweep
+resident bytes/age, idle-tail default/switch/active/counters/times, bounded
+formatting); `pgrust: memctx` appends four bounded `memctx: pool ...` lines
+(claimed/warm_free split/lazy_committed/in_use_total + all 16 tag rows/resident
++ idle-tail; pool off reports zeros/off) without changing existing lines;
+`pgrust_memory_settings` adds `pool_idle_tail` (`PGRUST_POOL_IDLE_TAIL`) and
+`pool_peak_release` (`PGRUST_POOL_PEAK_RELEASE`) rows; and
+`scripts/memory-broker-views.sql` adds the optional read-only
+`pgrust_memory_pool` view/function (OID 9082, kind/name/value/source/note rows)
+also queried from `deploy/monitoring/queries.sql` §11. No `postgres_exporter`
+metric or dashboard panel was added. Rust/SQL tests: `pagepool` lib accounting
+format off/on + tag/env tests; `gravity_hosts` `c11_memory_settings` pool rows
+and settings rows; `scripts/ops/test_memory_views.py` static SQL/view/Rust
+contract checks. Docs updated (`connection-memory-analysis.md` recommendation 4
++ W223 follow-up, `docs/runbooks/observability.md`,
+`deploy/monitoring/README.md`, `deploy/monitoring/queries.sql`,
+`docs/production/{GOALS,README,verification-gaps}.md`); evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w223-hearth-memory-observability/`.
+**Honest gaps:** ≤1 MB/conn target still unmet (~1.08–1.26 MB/conn W123/W128);
+no per-connection live/stack reduction; `memctx` stack high-water and broker
+`thread_stacks`/`allocator_retained` gaps remain; mimalloc fields remain
+mimalloc-specific; no live Linux server run / live SQL view execution in W223.

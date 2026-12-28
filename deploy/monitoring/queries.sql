@@ -87,7 +87,8 @@ ORDER BY xact_start ASC NULLS LAST;
 --   total_wait_ms=N | connection_queue queued=N total_queued=N served=N
 --   timeouts=N hangups=N
 --
--- Superuser-only per-backend memory context dump (also a debug command):
+-- Superuser-only per-backend memory context dump (also a debug command; W223
+-- appends bounded `memctx: pool ...` lines for process-wide Hearth pool state):
 --   psql ... -c 'pgrust: memctx'
 
 -- ---------------------------------------------------------------------------
@@ -295,7 +296,7 @@ ORDER BY name;
 --     These views are NOT in the shipped catalog. A superuser must apply
 --     scripts/memory-broker-views.sql once (DROP/CREATE statements; on demand)
 --     on the target database before querying them. Functions are reserved
---     builtins 9070-9081 in crates/gravity/hosts/src/membroker/view.rs.
+--     builtins 9070-9082 in crates/gravity/hosts/src/membroker/view.rs.
 -- ---------------------------------------------------------------------------
 SELECT mode, limit_bytes, b_bytes, free_b_bytes,
        r_low_bytes, r_high_bytes, bar_bytes, fixed_bytes,
@@ -333,4 +334,10 @@ LIMIT 20;
 
 SELECT kind, name, value, default_value, source
 FROM pgrust_memory_settings
+ORDER BY kind, name;
+
+-- Process-wide Hearth page-pool accounting (W223): allocator choice, claimed/warm/in-use/resident bytes
+-- and idle-tail default/active/counters. Values are text so counters and names share one row shape.
+SELECT kind, name, value, source, note
+FROM pgrust_memory_pool
 ORDER BY kind, name;

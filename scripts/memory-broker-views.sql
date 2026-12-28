@@ -30,6 +30,8 @@ DROP VIEW IF EXISTS pgrust_memory_cache_curves;
 DROP FUNCTION IF EXISTS pgrust_memory_cache_curves();
 DROP VIEW IF EXISTS pgrust_memory_settings;
 DROP FUNCTION IF EXISTS pgrust_memory_settings();
+DROP VIEW IF EXISTS pgrust_memory_pool;
+DROP FUNCTION IF EXISTS pgrust_memory_pool();
 CREATE OR REPLACE FUNCTION pgrust_memory_broker_stats(
     OUT consumer text, OUT current_bytes int8, OUT cap_bytes int8, OUT floor_bytes int8, OUT ceiling_bytes int8,
     OUT desired_bytes int8, OUT target_bytes int8, OUT elastic_bytes int8, OUT reused_60s int8, OUT reused_300s int8,
@@ -164,3 +166,14 @@ CREATE OR REPLACE VIEW pgrust_memory_settings AS
     SELECT 'guc', s.name, s.setting || COALESCE(' ' || s.unit, ''), s.boot_val || COALESCE(' ' || s.unit, ''), s.source, s.name,
         s.short_desc
     FROM pg_settings s WHERE s.name LIKE 'pgrust.memory%' OR s.name = 'pgrust.pgrc_part_cache_mb';
+-- W223 (9082): process-wide Hearth page-pool accounting, always available (pool off reports zeros/off rows). kind 'allocator':
+-- allocator (hearth/mimalloc), allocator_env, allocator_env_unknown, hearth_default, global_build; kind 'pool': allocates, on,
+-- claimed, warm_free, lazy_committed, in_use_total, moved_vmas, warm_target; kind 'warm': zero, dirty, central, shelved, dead,
+-- stranded, parked, waste; kind 'resident': bytes (present less metadata, NULL before the first sweep), age_ms; kind 'in_use':
+-- one row per pool tag (other, mcx, region, program, op, claim, build, part, dict, cond, l2, small, frame, buffer, heap,
+-- cache); kind 'idle_tail': default, switch, active, cuts, runs, bytes, defers, splits, stops, ns, max_ns. Values are text so
+-- one row shape covers bytes, booleans, names and counters; source says runtime, build, environment, counter or present sweep.
+CREATE OR REPLACE FUNCTION pgrust_memory_pool(
+    OUT kind text, OUT name text, OUT value text, OUT source text, OUT note text)
+RETURNS SETOF record LANGUAGE internal VOLATILE AS 'pgrust_memory_pool';
+CREATE OR REPLACE VIEW pgrust_memory_pool AS SELECT * FROM pgrust_memory_pool();

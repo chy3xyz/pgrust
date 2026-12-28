@@ -1695,3 +1695,26 @@ Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w218-psql-load-random/`.
 Remaining gaps: GSSAPI/SSPI/OAuth exchanges and pass-through SCRAM keys fail
 closed; real streaming-standby and separate multi-A DNS live fixtures not
 run; x86_64/release artifact and hosted CI not run.
+
+## W223 Hearth memory observability (2026-12-28)
+
+Added safe read-only Hearth page-pool accounting for operators:
+`pagepool::accounting()` / `PoolAccounting` (allocator/env/default/pool
+on/allocates, `Stats` claimed/warm/in-use/lazy_committed, resident
+bytes/age, idle-tail default/switch/active/counters/times) and
+`write_memctx_pool`; `pgrust: memctx` appends bounded `memctx: pool ...` lines
+(pool off reports zeros/off; existing lines intact); `pgrust_memory_settings`
+adds `pool_idle_tail` (`PGRUST_POOL_IDLE_TAIL`, default on Linux Hearth) and
+`pool_peak_release` (`PGRUST_POOL_PEAK_RELEASE`) rows; `scripts/memory-broker-views.sql`
+adds optional read-only `pgrust_memory_pool` (OID 9082, kind/name/value/source/
+note rows: allocator, pool, warm split, resident, per-tag in-use, idle-tail),
+with `deploy/monitoring/queries.sql` §11 query. No new `postgres_exporter`
+metric or dashboard panel; docs updated (`connection-memory-analysis.md`,
+`docs/runbooks/observability.md`, `deploy/monitoring/README.md`,
+`docs/production/{GOALS,README,verification-gaps}.md`). Tests:
+`pagepool` lib accounting tests, `gravity_hosts` pool/settings rows,
+`scripts/ops/test_memory_views.py`, doc-paths/script-lint/security-ratchet;
+evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w223-hearth-memory-observability/`.
+Remaining: ≤1 MB/conn still unmet (W123/W128 ~1.08–1.26 MB/conn), no
+per-connection live/stack reduction, mimalloc fields still mimalloc-specific,
+no live Linux SQL/memctx execution in W223, no exporter metric/dashboard panel.

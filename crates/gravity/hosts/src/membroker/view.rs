@@ -24,6 +24,7 @@ pub const PGRUST_MEMORY_LADDER_EPISODES_FOID: Oid = 9078;
 pub const PGRUST_MEMORY_REVOKE_STATS_FOID: Oid = 9079;
 pub const PGRUST_MEMORY_CACHE_CURVES_FOID: Oid = 9080;
 pub const PGRUST_MEMORY_SETTINGS_FOID: Oid = 9081;
+pub const PGRUST_MEMORY_POOL_FOID: Oid = 9082;
 
 pub const BROKER_BUILTINS: &[FmgrBuiltin] = &[
     FmgrBuiltin {
@@ -121,6 +122,14 @@ pub const BROKER_BUILTINS: &[FmgrBuiltin] = &[
         strict: false,
         retset: true,
         func: super::settings::fc_pgrust_memory_settings,
+    },
+    FmgrBuiltin {
+        foid: PGRUST_MEMORY_POOL_FOID,
+        name: "pgrust_memory_pool",
+        nargs: 0,
+        strict: false,
+        retset: true,
+        func: super::pool::fc_pgrust_memory_pool,
     },
 ];
 
