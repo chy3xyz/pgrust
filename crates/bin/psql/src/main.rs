@@ -573,7 +573,10 @@ pub(crate) fn connect_with_password_prompt(
 /// given params. Returns the live conn or a libpq-shaped error message.
 pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> {
     let channel_binding = conninfo::check_transport_options(&p.opts).map_err(ConnectError::new)?;
-    let sslcertmode_require = conninfo::opt(&p.opts, "sslcertmode") == Some("require");
+    let auth_policy = auth::AuthPolicy::parse(conninfo::opt(&p.opts, "require_auth"))
+        .map_err(ConnectError::new)?
+        .with_channel_binding(channel_binding)
+        .with_sslcertmode_require(conninfo::opt(&p.opts, "sslcertmode") == Some("require"));
 
     let connect_timeout: Option<Duration> = match conninfo::opt(&p.opts, "connect_timeout") {
         Some(v) => {
@@ -637,7 +640,7 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> 
                 p.host, p.port
             )
         };
-        return run_startup(conn, p, channel_binding, sslcertmode_require, &prefix);
+        return run_startup(conn, p, &auth_policy, &prefix);
     }
 
     let prefer_standby = target == "prefer-standby";
@@ -661,8 +664,7 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> 
                 passfile_path.as_deref(),
                 effective_target,
                 connect_timeout,
-                channel_binding,
-                sslcertmode_require,
+                &auth_policy,
             );
             match res {
                 Ok(mut conn) => {
@@ -703,21 +705,14 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> 
 fn run_startup(
     mut conn: Conn,
     p: &ConnParams,
-    channel_binding: conninfo::ChannelBinding,
-    sslcertmode_require: bool,
+    policy: &auth::AuthPolicy,
     prefix: &str,
 ) -> Result<Conn, ConnectError> {
     attach_notice_hook(&mut conn);
     let params = startup_params(p);
     let password = p.password.as_deref().filter(|s| !s.is_empty());
     let pw_absent = password.is_none();
-    let res = conn.startup(
-        &params,
-        &p.user,
-        password,
-        channel_binding,
-        sslcertmode_require,
-    );
+    let res = conn.startup(&params, &p.user, password, policy);
     match res {
         Ok(()) => Ok(conn),
         Err(e) => Err(ConnectError {
@@ -971,8 +966,7 @@ fn try_host(
     passfile_path: Option<&str>,
     target: &str,
     connect_timeout: Option<Duration>,
-    channel_binding: conninfo::ChannelBinding,
-    sslcertmode_require: bool,
+    policy: &auth::AuthPolicy,
 ) -> Result<Conn, HostAttemptError> {
     let disp_port = if h.port.is_empty() { "5432" } else { &h.port };
     let params = startup_params(p);
@@ -988,6 +982,12 @@ fn try_host(
                 Ok(s) => s,
                 Err(e) => return Err(HostAttemptError::msg(format!("{prefix}{e}"))),
             };
+            if let Some(want) = conninfo::opt(&p.opts, "requirepeer").filter(|s| !s.is_empty()) {
+                use std::os::fd::AsRawFd;
+                if let Err(e) = pgclient::check_requirepeer_fd(stream.as_raw_fd(), want) {
+                    return Err(HostAttemptError::msg(format!("{prefix}{e}")));
+                }
+            }
             if let Some(rem) = remaining_time(deadline) {
                 if rem.is_zero() {
                     return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
@@ -1000,13 +1000,7 @@ fn try_host(
             if let Some(rem) = remaining_time(deadline) {
                 conn.set_timeouts(Some(rem));
             }
-            match conn.startup(
-                &params,
-                &p.user,
-                password,
-                channel_binding,
-                sslcertmode_require,
-            ) {
+            match conn.startup(&params, &p.user, password, policy) {
                 Ok(()) => {}
                 Err(e) => {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1195,13 +1189,7 @@ fn try_host(
         if let Some(rem) = remaining_time(deadline) {
             conn.set_timeouts(Some(rem));
         }
-        match conn.startup(
-            &params,
-            &p.user,
-            password,
-            channel_binding,
-            sslcertmode_require,
-        ) {
+        match conn.startup(&params, &p.user, password, policy) {
             Ok(()) => {
                 if let Some(rem) = remaining_time(deadline) {
                     conn.set_timeouts(Some(rem));

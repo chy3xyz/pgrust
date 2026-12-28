@@ -456,6 +456,14 @@ fn check_requirepeer(_sock: RawFd, _want: &str) -> Result<(), String> {
     Err("requirepeer is not supported on this platform".into())
 }
 
+/// libpq `requirepeer` check for an already-connected Unix-domain socket
+/// (exposed for the standalone bundled psql client; reuses the same
+/// SO_PEERCRED/getpeereid + getpwuid_r implementation as the in-server
+/// client).
+pub fn check_requirepeer_fd(sock: RawFd, want: &str) -> Result<(), String> {
+    check_requirepeer(sock, want)
+}
+
 fn is_unixsock_path(path: &str) -> bool {
     path.starts_with('/') || path.starts_with('@')
 }

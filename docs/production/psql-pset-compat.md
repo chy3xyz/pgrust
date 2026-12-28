@@ -1241,8 +1241,9 @@ Supported connection options/env: `host`, `hostaddr`, `port`, `user`,
 `PGSSLMAXPROTOCOLVERSION`; `sslpassword` and `sslkeylogfile` via conninfo/
 service file). The wasm build keeps no-TLS behavior and rejects
 SSL-requiring modes/options cleanly. Unimplemented security/connection
-options fail closed when explicitly requested (`require_auth`, `requirepeer`,
-`scram_client_key`/`scram_server_key`, `replication`, non-default
+options fail closed when explicitly requested (`require_auth`/`requirepeer`
+implemented in W198 below; `scram_client_key`/`scram_server_key`,
+`replication`, non-default
 `load_balance_hosts`/`target_session_attrs`, multi-host comma lists, invalid
 ports).
 
@@ -1379,8 +1380,9 @@ under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`
 security ratchet passes (unsafe count 20 at baseline, psql unwrap/panic
 unchanged).
 
-Remaining W187 gaps: `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
-pass-through SCRAM keys remain fail-closed unimplemented; `load_balance_hosts`
+Remaining W187 gaps: `require_auth`/`requirepeer` (implemented in W198
+below), GSSAPI/SSPI/OAuth and pass-through SCRAM keys remain fail-closed
+unimplemented; `load_balance_hosts`
 supports only `disable` (random rejected); no real streaming-standby fixture
 was started live (two-server live fixture is primary + read-only-session
 server; `standby` positive is covered by the fake-server integration test and
@@ -1404,9 +1406,10 @@ arm64 fast-profile psql only (no x86_64/release artifact or hosted CI);
   `sslkeylogfile`, `\conninfo` TLS detail rows, multi-host lists,
   `connect_timeout`, keepalives and `target_session_attrs` are implemented
   and live-validated; remaining client gaps are listed in the W187 section
-  above (`require_auth`/`requirepeer` and GSSAPI/SSPI/OAuth/SCRAM pass-through
-  keys fail closed, `load_balance_hosts=random` unsupported, real live
-  standby fixture not run, etc.). No pager is implemented (pager options are
+  above (GSSAPI/SSPI/OAuth/SCRAM pass-through keys fail closed — both
+  `require_auth` and `requirepeer` are now implemented in W198 below —
+  `load_balance_hosts=random` unsupported, real live standby fixture not run,
+  etc.). No pager is implemented (pager options are
   stored only); terminal `$COLUMNS`/ioctl width detection is not implemented
   (only `\pset columns` drives widths; `\h` no-arg listing uses the captured
   80-column layout).
@@ -1476,7 +1479,42 @@ arm64 fast-profile psql only (no x86_64/release artifact or hosted CI);
   `crosstabview` so upstream `psql.sql` scripts run directly, then decide
   whether to implement external-editor (`\e`/`\ef`/`\ev`), large objects,
   pager integration, and the remaining client fail-closed options
-  (`require_auth`/`requirepeer`, GSSAPI/OAuth, `load_balance_hosts=random`).
+  (GSSAPI/OAuth, `load_balance_hosts=random`).
   The extended-query/pipeline family is implemented and validated in W81;
   small meta-commands are implemented and validated in W88; client TLS and
   client completeness are implemented and live-validated in W183/W187.
+
+## `require_auth` and `requirepeer` (W198)
+
+`crates/bin/psql/src/auth.rs` `AuthPolicy` implements libpq
+`connectOptions2` `require_auth` parsing/validation (methods `password`,
+`md5`, `gss`, `sspi`, `scram-sha-256`, `oauth`, meta-option `none`;
+comma-separated lists; all-negated `!method` lists; duplicate/mixed/invalid
+errors before dial; explicit empty value accepted but arms checks with an
+empty allowed set) and enforces `check_expected_areq` / SASL mechanism /
+channel-binding checks at the server AuthRequest, failing before any
+credential is sent with libpq's exact messages (`authentication method
+requirement "<policy>" failed: server requested ...` / `server did not
+complete authentication` / `server requested SCRAM-SHA-256 authentication`).
+`main.rs` checks `requirepeer` on Unix-domain sockets only via the shared
+safe helper `pgclient::check_requirepeer_fd` (`SO_PEERCRED`/`getpeereid` +
+`getpwuid_r` implementation already in pgclient; zero new `unsafe`,
+security ratchet unchanged), comparing the peer OS user name to the option (`requirepeer specifies "root", but actual peer user name
+is "postgres"`); TCP connections ignore `requirepeer` exactly like libpq.
+Both options work via conninfo/URI/env (`PGREQUIREAUTH`/`PGREQUIREPEER`).
+
+Validation (W198): `cargo test --offline --locked -p psql` — **135 unit +
+117 integration** pass (8 new unit tests in `auth.rs`, 1 new integration
+test in `tests/client.rs` covering allowed/denied policies, no-password-sent
+refusal, invalid/duplicate/mixed values pre-dial, empty value, URI/env,
+TCP requirepeer ignored). Linux arm64 fast-profile bundled psql (SHA-256
+`a6715bd46fb23928734d4f3dc770da11b624aa5f49850acc541af213796374e1`) in
+disposable `postgres:18 --network none` compared against official PG18.7
+psql with **37/37 cases identical (rc/stdout/stderr)** on both official
+PG18.7 and W168 pgrust 0.4-beta servers (SCRAM/md5/trust allow+deny,
+negated/list/none mixes, empty value, invalid tokens, duplicates, URI/env,
+Unix-socket requirepeer match/mismatch/missing/empty, TCP ignored; md5 auth
+live-verified on both servers). Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w198-psql-auth/`.
+Still fail-closed unimplemented: GSSAPI/SSPI/OAuth exchanges and SCRAM
+pass-through keys; x86_64/release artifact and hosted CI not run.
