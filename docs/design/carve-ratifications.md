@@ -1,6 +1,6 @@
 # Carve ratifications — permanently-out-of-scope boundaries
 
-Status: §1–§2 RATIFIED by Michael, 2026-08-06; §1 RETIRED 2026-09-17 (native initdb landed, see below) (recorded by the coordinator;
+Status: §1–§2 RATIFIED by Michael, 2026-08-06; §1 RETIRED 2026-09-17 (native initdb landed, see below); §12–§13 RATIFIED 2026-12-28 by repository owner directive recorded in `scripts/regress/sql_divergence_register.json` (SQL regression dispositions) (recorded by the coordinator;
 this document is the ruling of record). Prior state: these were *postures* —
 consistent tree-wide fencing with no ruling cited (unported-census
 2026-08-05 §0 flagged them `POSTURE ... pending formal ratification`; the
@@ -391,3 +391,72 @@ LATIN1 databases FATAL at connect; UTF8 unaffected; dump-restore leg). The
 e2e fixtures and scripts that created SQL_ASCII databases were cut to the
 refusal (their expected output is the 0A000) or dropped when SQL_ASCII was
 their only purpose.
+
+## §12 serial planning / no PostgreSQL Gather parallel-plan surface — RATIFIED 2026-12-28
+
+**Decision.** pgrust's planner deliberately plans serial query execution and
+never constructs PostgreSQL parallel `Gather` / `Gather Merge` / partial-final
+parallel aggregate paths. `max_parallel_workers_per_gather` remains a readable
+GUC used as the width ceiling of a Gravity section, not a PostgreSQL parallel
+plan request. Consequently PostgreSQL `EXPLAIN` parallel/Gather plan shape and
+plan-dependent parallel aggregate results are not compatibility surfaces.
+
+**Rationale.** Gravity is a vectorized push/pull engine with its own section
+width and scheduler; the PostgreSQL parallel executor (DynamicSharedMemory
+workers, partial/final aggregate combine, Gather Merge) is structurally not
+the pgrust execution model. Implementing PG parallel plans solely for
+byte-identical upstream expected output would conflict with the Gravity
+architecture and does not change SQL result semantics for ordinary queries.
+
+**Guard sites.**
+
+| site | behavior |
+|---|---|
+| `crates/backend/optimizer/plan/planner/src/lib.rs` (`plan_query`: `run.assess_parallel = false` with Gravity milestone-1b §1.1 decision 6 comment) | planner never builds Gather/parallel paths; Gravity width GUC stays independent |
+| SQL divergence register `scripts/regress/sql_divergence_register.json` (`aggregates` entry, category `parallel-gather-architecture`) | only the registered EXPLAIN shape hunks and plan-dependent `balk` (`NULL` expected vs serial `495000`) delta are allowed; ordinary aggregate values must remain exact |
+
+**User-visible behavior.** Normal aggregate/query results are unaffected.
+Plan-dependent tests such as upstream `aggregates.balk` (a custom aggregate
+whose combinefunc returns NULL under PostgreSQL parallel plan) may return the
+serial result instead. `EXPLAIN` output shows serial shapes (no Gather nodes).
+This is expected and documented for the beta/analytical-replica wedge; do not
+fabricate Gather/partial-aggregate output in `EXPLAIN`.
+
+**Re-open trigger.** Chartering a PostgreSQL-compatible parallel plan/partial
+aggregate implementation (for example if a primary/general purpose workload
+requires parallel plan compatibility), or a deliberate Gravity planner
+redesign. Then supersede §12 with the chartered design and update the register.
+
+## §13 Gravity execution memory contexts not mirrored in PostgreSQL diagnostic views — RATIFIED 2026-12-28
+
+**Decision.** Gravity execution (including named-cursor `ORDER BY` sorts) keeps
+its rows and sort state in Gravity driver/breaker/slot memory regions, not in a
+PostgreSQL `tuplesort` `Bump` memory context named `Caller tuples` under
+`ExecutorState`. PostgreSQL diagnostic memory-context rows that depend on
+`tuplesort`/`nodeSort` internals are therefore not part of pgrust's
+compatibility surface; never fabricate them. All other `sysviews` outputs and
+user query results remain strict compatibility surfaces.
+
+**Rationale.** The Gravity runner replaces the classic `nodeSort`/`tuplesort`
+execution path (`crates/gravity/exec/src/runner/{portal.rs,execute.rs}`); its
+memory accounting is managed by Gravity allocations and the pgrust memory
+manager rather than PostgreSQL `MemoryContext` children. See
+`docs/production/json-sysviews-fixes.md` for the W40 investigation.
+
+**Guard sites.**
+
+| site | role |
+|---|---|
+| `docs/production/json-sysviews-fixes.md` | root-cause analysis for the missing `Caller tuples` row |
+| `scripts/regress/sql_divergence_register.json` (`sysviews` entry, category `gravity-memory-context`) | allows only the single `sysviews-caller-tuples` hunk (1 hunk budget); every other `sysviews` output/delta fails closed |
+
+**User-visible behavior.** `SELECT ... FROM pg_backend_memory_contexts WHERE
+name = 'Caller tuples'` returns 0 rows for a Gravity-served cursor, whereas
+PostgreSQL 18 returns one `Bump` row (`total_nblocks=2`, etc.). User query
+results and error codes are unaffected. The classic `Tuplesort` API still uses
+a real `Caller tuples` context where pgrust code calls that API.
+
+**Re-open trigger.** A requirement for exact PostgreSQL `pg_backend_memory_contexts`
+diagnostic parity for Gravity execution/sorts; then charter moving Gravity
+sort/payload storage into a real named `Bump` memory context (do not emulate
+the row in the view).

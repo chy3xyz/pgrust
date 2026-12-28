@@ -3437,3 +3437,25 @@ certification).
   422); no hosted run is claimed.** Not run locally: real full-workspace
   compile/test, live sanitizer/Miri execution, live drill matrix, and the
   documented live crash/fuzz and upgrade/backup/soak GAP modes.
+
+
+## W208 update (2026-12-28): SQL divergence register + enforced hunk-level semantic gate
+
+- Added machine-readable `scripts/regress/sql_divergence_register.json`
+  (`pgrust-sql-divergence-register/v1`) recording owner dispositions for the 13
+  Linux SQL regression divergences: 4 tie/unordered baseline countersigns, 7
+  accepted result-neutral plan-shape entries (non-blocking planner-parity
+  follow-ups), `aggregates` parallel/Gather carve and `sysviews` Gravity
+  memory-context carve (`docs/design/carve-ratifications.md` §12/§13).
+- `scripts/regress/analyze_sql_divergences.py` validates register
+  schema/coverage/status/allowed labels/hunk budgets and fails closed on
+  mismatch; `scripts/ci/linux-full-regress.sh` now always enforces this
+  hunk-level semantic gate after the raw policy summary (`--semantic-report`
+  legacy no-op). Raw 99 PASS / 13 FAIL remains separately visible; expected
+  outputs/SQL unmodified.
+- Tests: analyzer **30 pass** (23 -> 30); `test_linux_full_regress.sh` **42
+  passed**; preserved W175 evidence re-analyzed with register exits 0,
+  `register_issue_count=0`, 118 classified hunks, 0 real mismatches. Not a new
+  live `pg_regress` Docker run; hosted CI remains disabled. Remaining: broader
+  upstream regression corpus beyond the 112-test selection and planner-parity
+  performance follow-ups.

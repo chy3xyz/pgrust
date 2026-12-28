@@ -1,12 +1,14 @@
 # SQL regression divergence policy (W53)
 
-Status: W53 deliverable (2026-12-22), branch `swarm/w53-linux-regress-ci`.
+Status: W53 deliverable (2026-12-22), updated by W208 (2026-12-28).
 This is the policy of record for the 13 remaining upstream PostgreSQL 18.6 SQL
 regression failures on the Linux `fast-profile` + `main_main/full` build. It
 formalizes the W41 triage and the W49 Linux result without changing any test
 SQL, expected output, or Rust source. It is not a new live run and does not
 claim production readiness. `v0.4-beta` remains not recommended for production
-use.
+use. W208 records the owner dispositions in the machine-readable register
+`scripts/regress/sql_divergence_register.json` and enforces the hunk-level
+semantic gate by default in `scripts/ci/linux-full-regress.sh`.
 
 Evidence base (all local Docker Linux aarch64 unless noted):
 
@@ -135,39 +137,54 @@ memory-context architectural divergence.
 
 | Test | Observed divergence (evidence) | Policy disposition | Owner decision status |
 |---|---|---|---|
-| `inet` | Two `ORDER BY i` hunks swap rows with equal `i = '10.1.2.3/8'` (different `c`); multiset identical (W41; W49 2 hunks). | **Accepted tie-order divergence.** Tie-normalize rows within equal `i` key groups: compare key order across groups and row multiset within each group, not within-group row order. No engine change. | **Accepted baseline policy** under ratified tie-ordering baseline; add narrow register/CI-allowlist row for maintainer countersign. |
-| `geometry` | Circle/point rows with equal distance/area/point key at `Infinity`/`NaN` swap; values/multiset identical (W41; W49 2 hunks). | **Accepted tie-order divergence.** Group by the full sort key (`distance`, `area(c1.f1)`, `p1.f1[0]`) and compare multiset per tie group; do not pin within-tie order or chase expected physical order. | **Accepted baseline policy** under tie-ordering; maintainer countersign of register row. |
-| `create_index` | `ORDER BY f1 <-> '0,1'` infinite-distance tie swaps `(Infinity,1e+300)` and `(1e+300,Infinity)`; one hunk (W41; W49 D and F4). | **Accepted tie-order divergence.** Compare rows within the equal infinite-distance group as a multiset; keep `create_index` before `brin` prerequisite ordering. No engine change. | **Accepted baseline policy** under tie-ordering; maintainer countersign of register row. |
-| `updatable_views` | `SELECT * FROM v1 WHERE b=8` has no `ORDER BY`; same four rows in a different order (W41; W49 1 hunk). | **Accepted unordered-output divergence.** Compare the entire result as a row multiset; callers may not rely on append-arm order. No engine change. | **Accepted baseline policy** under tie-ordering (results without `ORDER BY` are not a surface); maintainer countersign of register row. |
-| `select_distinct` | `EXPLAIN` shape (Incremental Sort/index-only vs Sort/seq, LIMIT optimization, parallel `Gather Merge` vs serial) plus unordered `SELECT DISTINCT four FROM tenk1` rows; result sets match (W41; W49 6 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** plus unordered-output subset. Schedule planner-parity follow-up (Incremental Sort/covering index/hash choice); EXPLAIN text must not be fabricated. Parallel subset also falls under the parallel/Gather ruling below. | **Proposed — needs maintainer ratification** for plan-shape allowance; unordered subset is baseline tie-ordering. Follow-up planner parity non-blocking. |
-| `select_distinct_on` | `EXPLAIN` for `DISTINCT ON` expected `Limit -> Index Scan using tenk1_hundred`; pgrust `Limit -> Sort -> Seq Scan` with other pathkey/Incremental Sort shapes; results match (W41; W49 1 hunk). | **Accepted result-neutral planner/EXPLAIN shape divergence.** Schedule path selection/Incremental Sort parity follow-up; no result fix required. | **Proposed — needs maintainer ratification** for plan-shape allowance. |
-| `subselect` | `EXPLAIN` scan/index/parallel/path choices and possible unordered rows; W38 fixed the real `leader_tls` error (lateral grouped query returns expected 10 rows) (W41; W49 14 hunks, no internal error). | **Accepted result-neutral planner/EXPLAIN shape divergence** (+ unordered subset if present). Keep W38 regression test; follow-up planner parity. | **Proposed — needs maintainer ratification** for plan-shape allowance. |
-| `union` | `EXPLAIN (costs off)` index-only scans, MergeAppend, parallel Append/Gather, index joins expected vs other serial scan/join shapes; set values match (W41; W49 9 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** (+ parallel subset). Follow-up planner parity; no set-operation value bug. | **Proposed — needs maintainer ratification** for plan-shape allowance; parallel subset under parallel/Gather ruling. |
-| `join` | Many `EXPLAIN` shape hunks plus unordered full-join rows without `ORDER BY`; W38/W39 fixed real `leader_tls` and D1018 refusal bugs (W41; W49 53 hunks, no internal error/refusal). | **Accepted result-neutral planner/EXPLAIN shape divergence** + unordered-output subset. Keep W38/W39 regression tests; follow-up scan/join choice parity. | **Proposed — needs maintainer ratification** for plan-shape allowance; unordered subset baseline tie-ordering. |
-| `aggregates` | `EXPLAIN` shape: min/max InitPlan selection and parallel `Finalize Aggregate -> Gather -> Partial Aggregate` vs serial; `balk` expects NULL from PG parallel combine but pgrust serial returns `495000`; ordinary aggregate values match (W41; W49 19 hunks). | **Parallel/Gather architectural decision required; charter-needed parallel aggregation.** Normal aggregate results are correct; min/max InitPlan selection is a planner-parity follow-up. `balk` is a plan-dependent upstream test and must not be described as a serial aggregate bug. Do not fake `Gather` nodes. | **Charter decision required — maintainer ruling:** either ratify the architectural carve (pgrust deliberately plans serial; `max_parallel_workers_per_gather` is Gravity width, not a PG parallel-plan request) or charter PostgreSQL-compatible partial/final aggregate/Gather planning and combine semantics. Not currently in `docs/design/carve-ratifications.md`. |
-| `portals` | `EXPLAIN (costs off) DECLARE ... CURSOR`: scan choice for `onek` cursor and scroll-cursor `Materialize -> ProjectSet/Result` expected vs pgrust omitting `Materialize`; fetch results match (W41; W49 3 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence.** Follow-up planner parity for scroll-cursor Materialize wrapper/scan choice; no cursor result bug. | **Proposed — needs maintainer ratification** for plan-shape allowance. |
-| `btree_index` | `EXPLAIN (costs off)` scan-plan hunks plus unordered rows (`IN (182,183) AND tenthous > 7550`, `SELECT DISTINCT ... IN (...)`) without `ORDER BY`; values match. Upstream comments rely on physical 8K page/high-key layout (W41; W49 6 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** + unordered-output subset. Do not chase page-layout-specific expected order; follow-up planner parity. | **Proposed — needs maintainer ratification** for plan-shape allowance; unordered subset baseline tie-ordering. |
-| `sysviews` | One hunk: `pg_backend_memory_contexts WHERE name='Caller tuples'` expected one `Bump` row (`total_nblocks=2`, etc.), pgrust returns 0 rows; rest of `sysviews` matches (W41; W49). Root cause: named cursor `ORDER BY` runs in Gravity sort slot/driver regions rather than the `tuplesort` path that creates the `Caller tuples` context (`json-sysviews-fixes.md`). | **Architectural divergence accepted for the analytical-replica wedge** (diagnostic memory-context view only; no user query results affected). Never fabricate a `Caller tuples` row; keep a narrow hunk allowance, not a blanket `sysviews` exclusion, because the rest of the test can regress. Alternate charter (only if exact view parity is demanded): move Gravity sort storage into a real named Bump context. | **Architectural divergence accepted for analytical-replica wedge (W40/W41 recommendation); requires maintainer ratification** to add a carve/divergence-register entry in `docs/design/carve-ratifications.md`. |
+| `inet` | Two `ORDER BY i` hunks swap rows with equal `i = '10.1.2.3/8'` (different `c`); multiset identical (W41; W49 2 hunks). | **Accepted tie-order divergence.** Tie-normalize rows within equal `i` key groups: compare key order across groups and row multiset within each group, not within-group row order. No engine change. | **Ratified/accepted 2026-12-28** (tie-ordering baseline; narrow register row countersigned). |
+| `geometry` | Circle/point rows with equal distance/area/point key at `Infinity`/`NaN` swap; values/multiset identical (W41; W49 2 hunks). | **Accepted tie-order divergence.** Group by the full sort key (`distance`, `area(c1.f1)`, `p1.f1[0]`) and compare multiset per tie group; do not pin within-tie order or chase expected physical order. | **Ratified/accepted 2026-12-28** (tie-ordering baseline; narrow register row countersigned). |
+| `create_index` | `ORDER BY f1 <-> '0,1'` infinite-distance tie swaps `(Infinity,1e+300)` and `(1e+300,Infinity)`; one hunk (W41; W49 D and F4). | **Accepted tie-order divergence.** Compare rows within the equal infinite-distance group as a multiset; keep `create_index` before `brin` prerequisite ordering. No engine change. | **Ratified/accepted 2026-12-28** (tie-ordering baseline; narrow register row countersigned). |
+| `updatable_views` | `SELECT * FROM v1 WHERE b=8` has no `ORDER BY`; same four rows in a different order (W41; W49 1 hunk). | **Accepted unordered-output divergence.** Compare the entire result as a row multiset; callers may not rely on append-arm order. No engine change. | **Ratified/accepted 2026-12-28** (tie-ordering baseline; results without `ORDER BY` are not a surface; narrow register row countersigned). |
+| `select_distinct` | `EXPLAIN` shape (Incremental Sort/index-only vs Sort/seq, LIMIT optimization, parallel `Gather Merge` vs serial) plus unordered `SELECT DISTINCT four FROM tenk1` rows; result sets match (W41; W49 6 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** plus unordered-output subset. Schedule planner-parity follow-up (Incremental Sort/covering index/hash choice); EXPLAIN text must not be fabricated. Parallel subset also falls under the parallel/Gather ruling below. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry; follow-up planner parity non-blocking); unordered subset is baseline tie-ordering. |
+| `select_distinct_on` | `EXPLAIN` for `DISTINCT ON` expected `Limit -> Index Scan using tenk1_hundred`; pgrust `Limit -> Sort -> Seq Scan` with other pathkey/Incremental Sort shapes; results match (W41; W49 1 hunk). | **Accepted result-neutral planner/EXPLAIN shape divergence.** Schedule path selection/Incremental Sort parity follow-up; no result fix required. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry; planner-parity follow-up non-blocking). |
+| `subselect` | `EXPLAIN` scan/index/parallel/path choices and possible unordered rows; W38 fixed the real `leader_tls` error (lateral grouped query returns expected 10 rows) (W41; W49 14 hunks, no internal error). | **Accepted result-neutral planner/EXPLAIN shape divergence** (+ unordered subset if present). Keep W38 regression test; follow-up planner parity. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry; planner-parity follow-up non-blocking). |
+| `union` | `EXPLAIN (costs off)` index-only scans, MergeAppend, parallel Append/Gather, index joins expected vs other serial scan/join shapes; set values match (W41; W49 9 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** (+ parallel subset). Follow-up planner parity; no set-operation value bug. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry); parallel subset under §12 carve. |
+| `join` | Many `EXPLAIN` shape hunks plus unordered full-join rows without `ORDER BY`; W38/W39 fixed real `leader_tls` and D1018 refusal bugs (W41; W49 53 hunks, no internal error/refusal). | **Accepted result-neutral planner/EXPLAIN shape divergence** + unordered-output subset. Keep W38/W39 regression tests; follow-up scan/join choice parity. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry); unordered subset baseline tie-ordering. |
+| `aggregates` | `EXPLAIN` shape: min/max InitPlan selection and parallel `Finalize Aggregate -> Gather -> Partial Aggregate` vs serial; `balk` expects NULL from PG parallel combine but pgrust serial returns `495000`; ordinary aggregate values match (W41; W49 19 hunks). | **Parallel/Gather architectural decision required; charter-needed parallel aggregation.** Normal aggregate results are correct; min/max InitPlan selection is a planner-parity follow-up. `balk` is a plan-dependent upstream test and must not be described as a serial aggregate bug. Do not fake `Gather` nodes. | **RATIFIED carve 2026-12-28 (`docs/design/carve-ratifications.md` §12):** pgrust deliberately plans serial; `max_parallel_workers_per_gather` is Gravity width, not a PG parallel-plan request; plan-dependent `balk` delta allowed. Re-open only by chartering PostgreSQL-compatible partial/final aggregate/Gather planning. |
+| `portals` | `EXPLAIN (costs off) DECLARE ... CURSOR`: scan choice for `onek` cursor and scroll-cursor `Materialize -> ProjectSet/Result` expected vs pgrust omitting `Materialize`; fetch results match (W41; W49 3 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence.** Follow-up planner parity for scroll-cursor Materialize wrapper/scan choice; no cursor result bug. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry; planner-parity follow-up non-blocking). |
+| `btree_index` | `EXPLAIN (costs off)` scan-plan hunks plus unordered rows (`IN (182,183) AND tenthous > 7550`, `SELECT DISTINCT ... IN (...)`) without `ORDER BY`; values match. Upstream comments rely on physical 8K page/high-key layout (W41; W49 6 hunks). | **Accepted result-neutral planner/EXPLAIN shape divergence** + unordered-output subset. Do not chase page-layout-specific expected order; follow-up planner parity. | **Accepted 2026-12-28** result-neutral plan-shape allowance (register entry); unordered subset baseline tie-ordering. |
+| `sysviews` | One hunk: `pg_backend_memory_contexts WHERE name='Caller tuples'` expected one `Bump` row (`total_nblocks=2`, etc.), pgrust returns 0 rows; rest of `sysviews` matches (W41; W49). Root cause: named cursor `ORDER BY` runs in Gravity sort slot/driver regions rather than the `tuplesort` path that creates the `Caller tuples` context (`json-sysviews-fixes.md`). | **Architectural divergence accepted for the analytical-replica wedge** (diagnostic memory-context view only; no user query results affected). Never fabricate a `Caller tuples` row; keep a narrow hunk allowance, not a blanket `sysviews` exclusion, because the rest of the test can regress. Alternate charter (only if exact view parity is demanded): move Gravity sort storage into a real named Bump context. | **RATIFIED carve 2026-12-28 (`docs/design/carve-ratifications.md` §13):** Gravity-runner cursor sort memory context; only the single `Caller tuples` row difference allowed, never fabricate it; re-open only by chartering exact PG memory-context diagnostics. |
 
-### Owner ratification summary
+### Owner ratification record (2026-12-28)
 
-- **Accepted baseline policy, narrow register row awaiting maintainer
-  countersign:** `inet`, `geometry`, `create_index`, `updatable_views`
-  (tie-ordering/unordered-output baseline; the underlying tie-ordering rule is
-  already ratified in `docs/conformance/tie-ordering.md`).
-- **Proposed — maintainer ratification required:** result-neutral
-  planner/EXPLAIN shape acceptance for `select_distinct`, `select_distinct_on`,
-  `subselect`, `union`, `join`, `portals`, `btree_index`.
-- **Charter decision required:** `aggregates` parallel/Gather and
-  partial-aggregate/combine semantics (`balk`). Either ratify the architectural
-  carve or charter the implementation.
-- **Architectural divergence accepted for the analytical-replica wedge, carve
-  entry required:** `sysviews` `Caller tuples`. Add a ratified carve or
-  divergence-register entry; do not fabricate the view row.
+Owner directive 2026-12-28: implement the recommended dispositions below.
+The machine-readable source of truth is
+`scripts/regress/sql_divergence_register.json` (schema
+`pgrust-sql-divergence-register/v1`; owner/date/basis/scope/reopen_trigger and
+per-test status/labels/hunk budget are recorded there).
 
-Ratification should record: owner, date, decision, the narrow test/hunk/query
-scope, and the re-open trigger. Until then, the 13-name CI allowance above is
-the documented interim baseline and is marked as policy-only in reports.
+- **Countersigned accepted baseline policy (4):** `inet`, `geometry`,
+  `create_index`, `updatable_views` — tie-ordering/unordered-output baseline
+  (`docs/conformance/tie-ordering.md`); no engine change. The narrow register
+  rows now record the previously pending countersign.
+- **Ratified result-neutral plan-shape divergence (7):**
+  `select_distinct`, `select_distinct_on`, `subselect`, `union`, `join`,
+  `portals`, `btree_index` — accepted as result-neutral `EXPLAIN` shape
+  differences with a narrow per-test hunk budget and re-open trigger; planner
+  parity remains a non-blocking performance/cost follow-up and is **not** a
+  permanent carve.
+- **Ratified architectural carve — parallel/Gather (1):** `aggregates` —
+  `docs/design/carve-ratifications.md` §12. Serial/Gravity-width planning is
+  the design; `EXPLAIN` parallel shape and plan-dependent `balk` result
+  (`NULL` vs serial `495000`) are allowed while ordinary aggregate values stay
+  exact. Re-open only by chartering PostgreSQL-compatible parallel
+  Gather/partial-aggregate planning.
+- **Ratified architectural carve — Gravity memory contexts (1):** `sysviews` —
+  `docs/design/carve-ratifications.md` §13. Only the single missing
+  `Caller tuples` memory-context row is allowed; all other `sysviews` output
+  stays strict. Never fabricate the row; re-open only by chartering exact
+  PostgreSQL memory-context diagnostics for Gravity.
+
+Ratification record fields: owner, date, decision, narrow test/hunk/query
+scope, reopen trigger, plus machine-readable `max_hunks` and `allowed_labels`
+per test. The 13-name raw policy allowance remains visible in the raw policy
+summary; the semantic gate is also enforced by default (see below).
 
 ## How CI treats known divergences without hiding new failures
 
@@ -200,11 +217,21 @@ to the unmodified raw `pg_regress` output:
    divergences, 0 unexpected failures") so a policy allowance is not misread as
    an upstream-clean 112/112 pass. The raw `pg_regress` failures stay visible
    in the reports and artifacts.
-5. **Future tightening (after ratification).** Only after maintainer
-   ratification should the gate switch from test-level allowance to
-   hunk/statement-aware tie-normalized or EXPLAIN-aware comparison. Such a
-   comparator must still preserve raw results, fail on unknown hunks/value
-   changes, and never edit expected files.
+5. **Hunk-level semantic gate (implemented by W208, always enforced).** The
+   raw test-level policy summary (`DIR/reports/sql-summary.md`) remains
+   separate and visible; `scripts/ci/linux-full-regress.sh` now always also runs
+   `scripts/regress/analyze_sql_divergences.py` with
+   `--register scripts/regress/sql_divergence_register.json` and
+   `--expected-total 112`. The semantic gate compares non-`EXPLAIN` results
+   semantically (tie-normalized/multiset where registered), allows only
+   registered `EXPLAIN`-shape and documented `balk`/`Caller tuples` hunks,
+   enforces `allowed_labels` and `max_hunks` per test, requires every declared
+   divergence to have a register entry, and fails closed on any value change,
+   added error/panic/refusal marker, unclassified hunk, hunk-budget overflow,
+   missing known test, or non-equivalent unregistered failure. Exact matches
+   are reported as improvements, not failures. Expected files/SQL are never
+   edited. `--semantic-report` remains accepted as a legacy no-op because the
+   semantic gate is always on.
 
 ### W175 machine-checked semantic classification (evidence, not ratification)
 
@@ -234,13 +261,11 @@ diff hunks classified and **0 real result mismatches / 0 unclassified hunks**:
 `plan-dependent-architectural`, 0 `mismatch`. `scripts/ci/linux-full-regress.sh
 --semantic-report` optionally generates the semantic Markdown/JSON report after
 the unchanged policy gate; default policy-gate exit/allowlist behavior and raw
-evidence preservation are unchanged. This classification is evidence only:
-the tie-ordering baseline is ratified, while plan-shape acceptance remains
-**proposed — needs maintainer ratification**, `aggregates` parallel/Gather
-remains a **charter decision required**, and `sysviews` `Caller tuples`
-remains an **architectural divergence requiring a carve entry**. None of the 13
-items is newly ratified by W175; expected outputs and SQL remain unmodified
-and the 13-name CI allowance remains the interim baseline.
+evidence preservation are unchanged. W175 itself recorded evidence only; W208 (2026-12-28) subsequently recorded
+the owner dispositions in the register and promoted this classifier into the
+always-on hunk-level semantic gate. Expected outputs and SQL remain unmodified;
+the raw policy summary still reports the 13 known failures separately from the
+semantic gate result.
 
 ### Tie-normalized comparison guidance
 
@@ -309,9 +334,8 @@ explicit `--tests` runs per W50.
   `union`, `join`, `portals`, `btree_index`, `aggregates` min/max InitPlan) are
   performance/cost work and do not block the policy gate; they should not be
   treated as SQL-result bugs.
-- Maintainer actions still open: countersign the narrow tie-order register
-  rows; ratify or reject result-neutral plan-shape acceptance; rule on
-  parallel/Gather (`aggregates`) either as carve or charter; ratify/carve
-  `sysviews`; and decide whether to add canonical expected outputs or a
-  variant-only policy for `pgrc-lock-multixact`/`pgrc-lock-traversal` (separate
-  from these 13).
+- Maintainer actions resolved 2026-12-28 for the 13 SQL divergences (register
+  + §12/§13; see Owner ratification record). Still open separately from these
+  13: planner-parity performance follow-ups (7 plan-shape tests), and whether
+  to add canonical expected outputs or a variant-only policy for
+  `pgrc-lock-multixact`/`pgrc-lock-traversal`.

@@ -1570,3 +1570,19 @@ gaps: hosted execution evidence; live crash-simulator/fuzzgen modes;
 upgrade/backup/soak live matrix orchestration; UBSan on pinned rustc 1.96.0;
 full workspace Miri/sanitizer coverage; real full-workspace compile/test not
 run locally. See `docs/ci-matrix.md`.
+
+
+## W208 SQL divergence register + hunk-level semantic gate (2026-12-28)
+
+Owner dispositions for all 13 remaining Linux SQL regression divergences are
+recorded in `scripts/regress/sql_divergence_register.json`
+(4 tie/unordered baseline countersigns, 7 accepted result-neutral plan-shape
+entries with re-open triggers, `aggregates` parallel/Gather carve
+`docs/design/carve-ratifications.md` §12, `sysviews` Gravity memory-context
+carve §13; 118-hunk budget). `analyze_sql_divergences.py` validates
+status/labels/hunk budget/coverage from the register, and
+`scripts/ci/linux-full-regress.sh` always enforces the hunk-level semantic
+gate after the separate raw policy summary (`--semantic-report` legacy no-op).
+Offline analyzer tests **30 pass**; preserved W175 evidence (112 tests)
+re-analyzes with `register_issue_count=0`, **0 real mismatches** and 118
+classified hunks. Not a new live `pg_regress` run; hosted CI remains disabled.

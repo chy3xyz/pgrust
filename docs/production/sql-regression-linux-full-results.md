@@ -471,3 +471,35 @@ PG18.7-vs-18.6 corpus artifact changed any test outcome.
 > run covers build+isolation, not a new SQL run. See
 > [`isolation-linux-results.md`](isolation-linux-results.md) and
 > `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w176-isolation/`.
+
+
+## W208 addendum (2026-12-28): ratified divergence register + always-on semantic gate
+
+Owner dispositions for all 13 remaining failures are now recorded in
+`scripts/regress/sql_divergence_register.json` (schema
+`pgrust-sql-divergence-register/v1`, 13 entries, 118-hunk budget):
+4 tie/unordered countersigned baseline rows (`inet`, `geometry`,
+`create_index`, `updatable_views`); 7 result-neutral plan-shape accepted rows
+(`select_distinct`, `select_distinct_on`, `subselect`, `union`, `join`,
+`portals`, `btree_index`) with re-open triggers and non-blocking planner-parity
+follow-ups; `aggregates` parallel/Gather carve (`carve-ratifications.md` §12);
+`sysviews` Gravity memory-context carve (§13). No expected outputs or SQL were
+modified.
+
+`scripts/ci/linux-full-regress.sh` now always enforces the hunk-level semantic
+gate (`analyze_sql_divergences.py --register ... --expected-total 112`) after
+the raw policy gate; `--semantic-report` is a legacy no-op. The gate rejects
+status mismatches, labels outside the register, hunk-budget overflow, missing
+or extra register entries, value/multiset changes, added error/panic/refusal
+markers, and unclassified hunks; exact matches are improvements. Offline
+analyzer tests are **30** (23 original + 7 register/loader/CLI cases). Running
+the updated analyzer with the register against the preserved W175 evidence
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w175-sql-semantic/`, 112 tests)
+returns exit 0 with `register_issue_count=0` and decision counts
+`tie-or-unordered:accepted-baseline=4`,
+`plan-shape:accepted-result-neutral-plan-shape=7`,
+`parallel-gather-architecture:architectural-carve=1`,
+`gravity-memory-context:architectural-carve=1`, 118 classified hunks and 0
+real mismatches. This is an analyzer/gate validation against preserved W175
+raw results; it is not a new live Docker `pg_regress` run and does not change
+the raw 99 PASS / 13 FAIL baseline. Hosted CI remains disabled on the fork.

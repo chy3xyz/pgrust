@@ -1,0 +1,148 @@
+{
+  "schema": "pgrust-sql-divergence-register/v1",
+  "policy": "docs/production/regression-divergence-policy.md",
+  "ratification": {
+    "date": "2026-12-28",
+    "owner": "repository owner",
+    "basis": "owner directive 2026-12-28 to implement the recommended dispositions (countersign tie-order rows; accept result-neutral plan-shape divergence; ratify parallel/Gather and Gravity memory-context architectural carves)",
+    "record": "docs/production/regression-divergence-policy.md",
+    "carves": [
+      "docs/design/carve-ratifications.md#§12",
+      "docs/design/carve-ratifications.md#§13"
+    ]
+  },
+  "entries": [
+    {
+      "test": "inet",
+      "category": "tie-or-unordered",
+      "disposition": "accepted-baseline",
+      "expected_status": "tie-order",
+      "allowed_labels": ["tie-order", "unordered-order"],
+      "max_hunks": 2,
+      "scope": "ORDER BY i tie groups with equal i; key order across groups and row multiset per group exact",
+      "reopen_trigger": "any value/multiset change, new unregistered exception, or tie-ordering conformance rule change"
+    },
+    {
+      "test": "geometry",
+      "category": "tie-or-unordered",
+      "disposition": "accepted-baseline",
+      "expected_status": "tie-order",
+      "allowed_labels": ["tie-order", "unordered-order"],
+      "max_hunks": 2,
+      "scope": "equal (distance, area, point) keys including Infinity/NaN; key order and multiset exact",
+      "reopen_trigger": "any value/multiset change or tie-ordering conformance rule change"
+    },
+    {
+      "test": "create_index",
+      "category": "tie-or-unordered",
+      "disposition": "accepted-baseline",
+      "expected_status": "tie-order",
+      "allowed_labels": ["tie-order", "unordered-order"],
+      "max_hunks": 2,
+      "scope": "infinite-distance ORDER BY f1 <-> '0,1' tie group; multiset exact",
+      "reopen_trigger": "any value/multiset change or tie-ordering conformance rule change"
+    },
+    {
+      "test": "updatable_views",
+      "category": "tie-or-unordered",
+      "disposition": "accepted-baseline",
+      "expected_status": "tie-order",
+      "allowed_labels": ["tie-order", "unordered-order"],
+      "max_hunks": 1,
+      "scope": "SELECT * FROM v1 WHERE b=8 without ORDER BY; full row multiset exact",
+      "reopen_trigger": "any value/multiset change or addition of ORDER BY to the query"
+    },
+    {
+      "test": "select_distinct",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 6,
+      "scope": "EXPLAIN shape (Incremental Sort/index-only/LIMIT/parallel) plus verified unordered DISTINCT rows; all non-EXPLAIN results strictly equal",
+      "reopen_trigger": "any non-EXPLAIN value change, hunk budget increase, or planner-parity change that should tighten the register"
+    },
+    {
+      "test": "select_distinct_on",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 1,
+      "scope": "EXPLAIN path selection/Incremental Sort shape for DISTINCT ON; results strictly equal",
+      "reopen_trigger": "non-EXPLAIN value change, hunk budget increase, or planner-parity change"
+    },
+    {
+      "test": "subselect",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 14,
+      "scope": "EXPLAIN scan/index/path choices (and verified unordered rows if any); W38 leader_tls regression remains pinned",
+      "reopen_trigger": "any non-EXPLAIN value/error change, hunk budget increase, or planner-parity change"
+    },
+    {
+      "test": "union",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 8,
+      "scope": "EXPLAIN index-only/MergeAppend/parallel/serial set-op shape; set values strictly equal",
+      "reopen_trigger": "any set-value change, hunk budget increase, or parallel/Gather or planner-parity change"
+    },
+    {
+      "test": "join",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 53,
+      "scope": "EXPLAIN scan/join shape plus verified unordered full-join rows; W38/W39 regressions remain pinned",
+      "reopen_trigger": "any non-EXPLAIN value/error change, hunk budget increase, or planner-parity change"
+    },
+    {
+      "test": "aggregates",
+      "category": "parallel-gather-architecture",
+      "disposition": "architectural-carve",
+      "expected_status": "plan-dependent-architectural",
+      "allowed_labels": ["explain-shape", "plan-dependent-balk"],
+      "max_hunks": 19,
+      "scope": "serial/Gravity-width plan shape, min/max InitPlan plan shape, and plan-dependent balk NULL vs serial 495000; ordinary aggregate values strictly equal",
+      "reopen_trigger": "chartering PostgreSQL-compatible parallel Gather/partial-final aggregate planning or a performance/cost planner change",
+      "carve_ref": "docs/design/carve-ratifications.md §12"
+    },
+    {
+      "test": "portals",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 3,
+      "scope": "cursor EXPLAIN scan choice and scroll Materialize wrapper; fetched results strictly equal",
+      "reopen_trigger": "non-EXPLAIN value change, hunk budget increase, or planner-parity change"
+    },
+    {
+      "test": "btree_index",
+      "category": "plan-shape",
+      "disposition": "accepted-result-neutral-plan-shape",
+      "expected_status": "plan-shape",
+      "allowed_labels": ["explain-shape", "unordered-order", "tie-order"],
+      "max_hunks": 6,
+      "scope": "EXPLAIN scan-plan shape plus verified unordered rows; values strictly equal",
+      "reopen_trigger": "any non-EXPLAIN value change, hunk budget increase, or planner-parity change"
+    },
+    {
+      "test": "sysviews",
+      "category": "gravity-memory-context",
+      "disposition": "architectural-carve",
+      "expected_status": "plan-dependent-architectural",
+      "allowed_labels": ["sysviews-caller-tuples"],
+      "max_hunks": 1,
+      "scope": "single pg_backend_memory_contexts 'Caller tuples' row absent for Gravity-runner cursor sort; all other sysviews output strictly equal",
+      "reopen_trigger": "chartering exact PostgreSQL memory-context diagnostics for Gravity execution/sorts",
+      "carve_ref": "docs/design/carve-ratifications.md §13"
+    }
+  ]
+}

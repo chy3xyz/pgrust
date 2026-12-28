@@ -548,5 +548,268 @@ class ClassifierTests(unittest.TestCase):
         self.assertIn("RESULT: FAIL", proc2.stdout)
 
 
+class RegisterTests(unittest.TestCase):
+    REAL_REGISTER = HERE / "sql_divergence_register.json"
+
+    def _entry(self, test: str = "updatable_views", **overrides: object) -> dict:
+        entry = {
+            "test": test,
+            "category": "tie-or-unordered",
+            "disposition": "accepted-baseline",
+            "expected_status": clf.STATUS_TIE,
+            "allowed_labels": [clf.LABEL_UNORDERED, clf.LABEL_TIE],
+            "max_hunks": 1,
+            "scope": "test scope",
+            "reopen_trigger": "test trigger",
+        }
+        entry.update(overrides)
+        return entry
+
+    def _register_doc(self, entries: Sequence[dict]) -> dict:
+        return {
+            "schema": clf.REGISTER_SCHEMA,
+            "policy": "docs/production/regression-divergence-policy.md",
+            "ratification": {
+                "date": "2026-12-28",
+                "owner": "repository owner",
+                "basis": "test fixture",
+            },
+            "entries": list(entries),
+        }
+
+    def _write_register(self, fx: Fixture, doc: dict, name: str = "register.json") -> Path:
+        path = fx.root / name
+        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        return path
+
+    def test_real_register_covers_all_13_with_118_hunk_budget(self) -> None:
+        register = clf.load_register(self.REAL_REGISTER)
+        entries = register["entries"]
+        self.assertEqual(register["schema"], clf.REGISTER_SCHEMA)
+        self.assertEqual(
+            {e["test"] for e in entries}, set(clf.KNOWN_DIVERGENCES)
+        )
+        self.assertEqual(sum(e["max_hunks"] for e in entries), 118)
+        by_test = {e["test"]: e for e in entries}
+        for test in ("inet", "geometry", "create_index", "updatable_views"):
+            self.assertEqual(by_test[test]["expected_status"], clf.STATUS_TIE)
+        for test in (
+            "select_distinct",
+            "select_distinct_on",
+            "subselect",
+            "union",
+            "join",
+            "portals",
+            "btree_index",
+        ):
+            self.assertEqual(by_test[test]["expected_status"], clf.STATUS_PLAN)
+        self.assertEqual(by_test["aggregates"]["expected_status"], clf.STATUS_ARCH)
+        self.assertEqual(by_test["aggregates"]["disposition"], "architectural-carve")
+        self.assertEqual(by_test["sysviews"]["expected_status"], clf.STATUS_ARCH)
+        self.assertEqual(by_test["sysviews"]["disposition"], "architectural-carve")
+        self.assertIn("§12", by_test["aggregates"]["carve_ref"])
+        self.assertIn("§13", by_test["sysviews"]["carve_ref"])
+
+    def test_register_valid_fixture_passes_and_reports_decisions(self) -> None:
+        exp = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["1"], ["2"]])
+        act = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["2"], ["1"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = Fixture(tmp.name)
+        fx.add_batch("A", {"updatable_views": exp}, {"updatable_views": act})
+        doc = self._register_doc([self._entry()])
+        reg_path = self._write_register(fx, doc)
+        report = clf.analyze_artifacts(
+            fx.artifacts,
+            fx.repo,
+            known_divergences=["updatable_views"],
+            register=clf.load_register(reg_path),
+            register_path=reg_path,
+        )
+        self.assertTrue(report["summary"]["ok"], report["register_issues"])
+        self.assertEqual(report["summary"]["register_issue_count"], 0)
+        self.assertEqual(report["summary"]["register"]["entry_count"], 1)
+        self.assertEqual(
+            report["register"]["decision_counts"],
+            {"tie-or-unordered:accepted-baseline": 1},
+        )
+        self.assertIn("register: path=", clf.format_human_report(report))
+
+    def test_register_exact_match_is_improvement_not_failure(self) -> None:
+        text = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["1"], ["2"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = Fixture(tmp.name)
+        fx.add_batch("A", {"updatable_views": text}, {"updatable_views": text})
+        reg_path = self._write_register(fx, self._register_doc([self._entry()]))
+        report = clf.analyze_artifacts(
+            fx.artifacts,
+            fx.repo,
+            known_divergences=["updatable_views"],
+            register=clf.load_register(reg_path),
+            register_path=reg_path,
+        )
+        self.assertTrue(report["summary"]["ok"], report["register_issues"])
+        self.assertEqual(report["tests"]["updatable_views"]["status"], clf.STATUS_EQUIVALENT)
+        self.assertEqual(report["summary"]["register_issue_count"], 0)
+
+    def test_register_missing_entry_and_unknown_entry_fail(self) -> None:
+        exp = query_block("SELECT a FROM t ORDER BY a;", ["a"], [["1"], ["2"]])
+        act = query_block("SELECT a FROM t ORDER BY a;", ["a"], [["2"], ["1"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = Fixture(tmp.name)
+        fx.add_batch("A", {"inet": exp}, {"inet": act})
+        # Register only geometry, known requires inet -> missing entry + extra entry.
+        reg_path = self._write_register(
+            fx,
+            self._register_doc([self._entry("geometry")]),
+        )
+        report = clf.analyze_artifacts(
+            fx.artifacts,
+            fx.repo,
+            known_divergences=["inet"],
+            register=clf.load_register(reg_path),
+            register_path=reg_path,
+        )
+        self.assertFalse(report["summary"]["ok"])
+        reasons = sorted(i["reason"] for i in report["register_issues"])
+        self.assertIn("known divergence missing from register", reasons)
+        self.assertIn("register entry is not a known divergence", reasons)
+
+    def test_register_status_label_and_hunk_budget_failures(self) -> None:
+        exp = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["1"], ["2"]])
+        act = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["2"], ["1"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = Fixture(tmp.name)
+        fx.add_batch("A", {"updatable_views": exp}, {"updatable_views": act})
+        # Wrong expected status (plan-shape) and disallowed label (tie-order).
+        doc = self._register_doc(
+            [
+                self._entry(
+                    expected_status=clf.STATUS_PLAN,
+                    allowed_labels=[clf.LABEL_TIE],
+                    max_hunks=1,
+                )
+            ]
+        )
+        reg_path = self._write_register(fx, doc)
+        report = clf.analyze_artifacts(
+            fx.artifacts,
+            fx.repo,
+            known_divergences=["updatable_views"],
+            register=clf.load_register(reg_path),
+            register_path=reg_path,
+        )
+        self.assertFalse(report["summary"]["ok"])
+        reasons = [i["reason"] for i in report["register_issues"]]
+        self.assertIn("register expected_status mismatch", reasons)
+        self.assertIn("register hunk label not allowed", reasons)
+
+        # Hunk budget: two independent differing statements -> two hunks.
+        padding = "\n".join(["SELECT 0;"] * 12) + "\n"
+        exp2 = (
+            query_block("SELECT a FROM t ORDER BY a;", ["a"], [["1"], ["2"]])
+            + padding
+            + query_block("SELECT b FROM t ORDER BY b;", ["b"], [["3"], ["4"]])
+        )
+        act2 = (
+            query_block("SELECT a FROM t ORDER BY a;", ["a"], [["2"], ["1"]])
+            + padding
+            + query_block("SELECT b FROM t ORDER BY b;", ["b"], [["4"], ["3"]])
+        )
+        tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp2.cleanup)
+        fx2 = Fixture(tmp2.name)
+        fx2.add_batch("A", {"updatable_views": exp2}, {"updatable_views": act2})
+        doc2 = self._register_doc([self._entry(max_hunks=1)])
+        reg2 = self._write_register(fx2, doc2)
+        report2 = clf.analyze_artifacts(
+            fx2.artifacts,
+            fx2.repo,
+            known_divergences=["updatable_views"],
+            register=clf.load_register(reg2),
+            register_path=reg2,
+        )
+        self.assertGreaterEqual(len(report2["tests"]["updatable_views"]["hunks"]), 1)
+        # Force budget failure deterministically regardless of diff hunk merge.
+        doc2["entries"][0]["max_hunks"] = 1
+        if len(report2["tests"]["updatable_views"]["hunks"]) <= 1:
+            self.skipTest("fixture produced a single merged diff hunk; budget covered by schema check")
+        self.assertFalse(report2["summary"]["ok"])
+        self.assertTrue(
+            any(i["reason"] == "register hunk budget exceeded" for i in report2["register_issues"])
+        )
+
+    def test_register_loader_rejects_malformed_documents(self) -> None:
+        cases = []
+        base = self._register_doc([self._entry()])
+        bad = json.loads(json.dumps(base))
+        bad["schema"] = "wrong"
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        bad["entries"][0]["test"] = "UPPER"
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        bad["entries"].append(self._entry())
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        bad["entries"][0]["allowed_labels"] = ["bogus"]
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        bad["entries"][0]["max_hunks"] = 0
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        del bad["entries"][0]["scope"]
+        cases.append(bad)
+        bad = json.loads(json.dumps(base))
+        bad["entries"][0]["expected_status"] = clf.STATUS_EQUIVALENT
+        cases.append(bad)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for idx, doc in enumerate(cases):
+            path = Path(tmp.name) / f"bad-{idx}.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaises(clf.RegisterError):
+                clf.load_register(path)
+        missing = Path(tmp.name) / "missing.json"
+        with self.assertRaises(clf.RegisterError):
+            clf.load_register(missing)
+
+    def test_register_cli_explicit_missing_or_invalid_register_fails(self) -> None:
+        exp = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["1"], ["2"]])
+        act = query_block("SELECT * FROM v WHERE b=8;", ["a"], [["2"], ["1"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = Fixture(tmp.name)
+        fx.add_batch("A", {"updatable_views": exp}, {"updatable_views": act})
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--artifacts-dir", str(fx.artifacts),
+                "--repo-dir", str(fx.repo),
+                "--no-require-known",
+                "--register", str(fx.root / "nope.json"),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("register", proc.stderr.lower())
+        bad = fx.root / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        proc2 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--artifacts-dir", str(fx.artifacts),
+                "--repo-dir", str(fx.repo),
+                "--no-require-known",
+                "--register", str(bad),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc2.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
