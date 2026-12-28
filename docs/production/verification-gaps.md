@@ -3934,3 +3934,34 @@ into `script-dry-runs` (`verify-all.sh` not edited here).
   containers removed, build caches deleted. Remaining: GSSAPI/SSPI/OAuth and
   pass-through SCRAM keys fail-closed; real streaming-standby and multi-A DNS
   live fixtures not run; x86_64/release artifact and hosted CI not run.
+
+
+## W224 update (2026-12-28): replication plan apply sync/health wait
+
+- **Closed (code + offline + live small fixture):**
+  `scripts/ops/apply_replication_plan.sh` now supports opt-in
+  `--wait-sync-timeout SECONDS` (0 default legacy), `--require-worker-healthy`
+  (requires timeout>0; rejects `enabled=false` before target connection/
+  mutation), and `--max-lag-bytes N` (requires wait; bounds best-effort
+  target-side receive lag). Enabled created/skipped subscriptions are polled
+  (0.2s) for active leader worker `pid` (`pg_stat_subscription` relid IS
+  NULL), all `pg_subscription_rel` states `r` (zero tables passes), and
+  bounded lag; timeout/unsupported/malformed health queries fail closed with
+  exit 1 and FAIL report carrying `sync`/`subscription_sync` (`status`,
+  `waited_ms`, worker, table counts, `lag_bytes`, pid/LSNs; no secrets).
+  Disabled plan subscriptions report `status=disabled` and are not waited
+  without `--require-worker-healthy`. pgrust 0.4 gravity rejects the original
+  combined multi-subquery health SELECT (D2129); the implementation uses two
+  simple stats queries compatible with native PG18.7 and pgrust 0.4 and fails
+  closed on errors. Live native PG18.7 and pgrust 0.4 small fixtures:
+  sync-before-return, streamed row, idempotent rerun with wait, disabled/
+  strict rejection, native negative timeout (target CHECK constraint) FAIL
+  report then idempotent recovery; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w224-apply-plan-health/`.
+  Offline `test_apply_replication_plan.sh` **148 passed, 0 failed** (was 102);
+  `bash -n`/`shellcheck`, doc-paths/script-lint/security-ratchet clean.
+- **Remaining:** publisher-side old subscription/slot cleanup and resync,
+  TLS/SCRAM/DNS/production cutover and service switching, `lag_bytes` is a
+  target-side receive estimate (not publisher retained WAL/commit lag) and
+  waits are apply-time only (no continuous monitoring or long-running load/
+  stress), large-scale/x86_64/hosted CI, superuser subscription-owner fixture.

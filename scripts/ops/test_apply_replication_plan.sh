@@ -128,6 +128,80 @@ case "$sql" in
         esac
         exit 0
         ;;
+    "SELECT 'row|'"*)
+        sub=${sql#*"WHERE subname = '"}
+        sub=${sub%%\'*}
+        if [ -n "${STUB_HEALTH_FAIL_SUB:-}" ] && [ "$STUB_HEALTH_FAIL_SUB" = "$sub" ]; then
+            echo 'ERROR: column ps.relid does not exist (simulated unsupported catalog)' >&2
+            exit 1
+        fi
+        hf="${STUB_STATE_DIR:-}/health/${db}.${sub}"
+        if [ -n "${STUB_STATE_DIR:-}" ] && [ -f "$hf" ]; then
+            nf="$hf.n"
+            idx=0
+            if [ -f "$nf" ]; then idx=$(cat "$nf"); fi
+            total=$(wc -l < "$hf" | tr -d ' ')
+            [ "$total" -gt 0 ] || total=1
+            sel=$((idx + 1))
+            if [ "$sel" -gt "$total" ]; then sel=$total; fi
+            line=$(sed -n "${sel}p" "$hf")
+            printf '%s\n' "$((idx + 1))" > "$nf"
+            printf '%s\n' "$line" > "$hf.cur"
+            case "$line" in
+                ERROR:*)
+                    printf '%s\n' "${line#ERROR: }" >&2
+                    exit 1
+                    ;;
+            esac
+            case "$line" in
+                *worker=*) ;;
+                *)
+                    printf '%s\n' "$line"
+                    exit 0
+                    ;;
+            esac
+            worker=""; pid=""; lag=""; rlsn=""; llsn=""
+            IFS='|' read -r -a toks <<< "$line"
+            for tok in "${toks[@]}"; do
+                case "$tok" in
+                    worker=*) worker=${tok#*=} ;;
+                    pid=*) pid=${tok#*=} ;;
+                    lag_bytes=*) lag=${tok#*=} ;;
+                    received_lsn=*) rlsn=${tok#*=} ;;
+                    latest_end_lsn=*) llsn=${tok#*=} ;;
+                esac
+            done
+            if [ "$worker" = "missing" ]; then
+                exit 0
+            fi
+            printf 'row|%s|%s|%s|%s\n' "$pid" "$rlsn" "$llsn" "$lag"
+        else
+            printf '%s\n' 'worker=active|pid=1234|tables_total=1|tables_ready=1|lag_bytes=0|received_lsn=0/16B3748|latest_end_lsn=0/16B3748' > "$hf.cur"
+            printf 'row|1234|0/16B3748|0/16B3748|0\n'
+        fi
+        exit 0
+        ;;
+    "SELECT count(*) || '|' || coalesce(sum("*)
+        sub=${sql#*"WHERE s.subname = '"}
+        sub=${sub%%\'*}
+        hf="${STUB_STATE_DIR:-}/health/${db}.${sub}.cur"
+        total=1; ready=1
+        if [ -n "${STUB_STATE_DIR:-}" ] && [ -f "$hf" ]; then
+            line=$(cat "$hf")
+            total=""; ready=""
+            IFS='|' read -r -a toks <<< "$line"
+            for tok in "${toks[@]}"; do
+                case "$tok" in
+                    tables_total=*) total=${tok#*=} ;;
+                    tables_ready=*) ready=${tok#*=} ;;
+                esac
+            done
+            [ -n "$total" ] || total=1
+            [ -n "$ready" ] || ready=1
+        fi
+        printf '%s|%s\n' "$total" "$ready"
+        exit 0
+        ;;
     *"FROM pg_subscription s WHERE"*)
         sub=${sql#*"s.subname = '"}
         sub=${sub%%\'*}
@@ -241,12 +315,20 @@ chmod 600 "$CONN_OK"
 new_case() {
     CASE_NAME=$1
     CASE_DIR="$TMPROOT/cases/$CASE_NAME"
-    mkdir -p "$CASE_DIR/state/subs"
+    mkdir -p "$CASE_DIR/state/subs" "$CASE_DIR/state/health"
     STUB_LOG="$CASE_DIR/psql.log"
     STUB_STATE_DIR="$CASE_DIR/state"
     unset STUB_DATABASES STUB_ROLES STUB_SLOTS_FILE STUB_CONNECT_FAIL STUB_FAIL_CREATE_SLOT \
-        STUB_FAIL_CREATE_SUB STUB_FAIL_ALTER_SUB STUB_ECHO_SQL_ERROR STUB_LEAK_PASSWORD_ERROR || true
+        STUB_FAIL_CREATE_SUB STUB_FAIL_ALTER_SUB STUB_ECHO_SQL_ERROR STUB_LEAK_PASSWORD_ERROR \
+        STUB_HEALTH_FAIL_SUB || true
     export STUB_LOG STUB_STATE_DIR
+}
+
+write_health_sequence() {
+    local db=$1 name=$2
+    shift 2
+    printf '%s\n' "$@" > "$STUB_STATE_DIR/health/${db}.${name}"
+    rm -f "$STUB_STATE_DIR/health/${db}.${name}.n"
 }
 
 run_cmd() {
@@ -304,6 +386,10 @@ assert_contains help "$OUT" "--conninfo-file"
 assert_contains help "$OUT" "--dry-run"
 assert_contains help "$OUT" "--check"
 assert_contains help "$OUT" "--report-json"
+assert_contains help "$OUT" "--wait-sync-timeout"
+assert_contains help "$OUT" "--require-worker-healthy"
+assert_contains help "$OUT" "--max-lag-bytes"
+assert_contains help "$OUT" "subscription_sync"
 pass_case help-options
 
 check_usage_substr usage-no-args "--plan FILE is required" "$APPLY"
@@ -319,6 +405,20 @@ check_usage_substr usage-both-psql "--pg-bin or --target-psql" "$APPLY" --plan "
 check_usage_substr usage-report-with-check "not supported with --check or --dry-run" "$APPLY" --plan "$PLAN_OK" --check --report-json "$TMPROOT/cases/x.json"
 check_usage_substr usage-report-with-dryrun "not supported with --check or --dry-run" "$APPLY" --plan "$PLAN_OK" --dry-run --report-json "$TMPROOT/cases/y.json"
 check_usage_substr usage-duplicate-target-host "duplicate --target-host" "$APPLY" --plan "$PLAN_OK" --target-host a --target-host b
+check_usage_substr usage-wait-missing-value "requires a non-empty value" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout
+check_usage_substr usage-wait-negative "--wait-sync-timeout must be an integer 0-86400" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout -1
+check_usage_substr usage-wait-nonnumeric "--wait-sync-timeout must be an integer 0-86400" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout abc
+check_usage_substr usage-wait-too-large "--wait-sync-timeout must be an integer 0-86400" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 86401
+check_usage_substr usage-wait-equals-bad "--wait-sync-timeout must be an integer 0-86400" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout=abc
+check_usage_substr usage-wait-duplicate "duplicate --wait-sync-timeout" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --wait-sync-timeout 6
+check_usage_substr usage-require-without-wait "--require-worker-healthy requires --wait-sync-timeout greater than 0" "$APPLY" --plan "$PLAN_OK" --require-worker-healthy
+check_usage_substr usage-require-with-zero "--require-worker-healthy requires --wait-sync-timeout greater than 0" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 0 --require-worker-healthy
+check_usage_substr usage-require-duplicate "duplicate --require-worker-healthy" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --require-worker-healthy --require-worker-healthy
+check_usage_substr usage-maxlag-without-wait "--max-lag-bytes requires --wait-sync-timeout greater than 0" "$APPLY" --plan "$PLAN_OK" --max-lag-bytes 0
+check_usage_substr usage-maxlag-negative "--max-lag-bytes must be an integer 0-999999999999999" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --max-lag-bytes -1
+check_usage_substr usage-maxlag-nonnumeric "--max-lag-bytes must be an integer 0-999999999999999" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --max-lag-bytes abc
+check_usage_substr usage-maxlag-too-large "--max-lag-bytes must be an integer 0-999999999999999" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --max-lag-bytes 1000000000000000
+check_usage_substr usage-maxlag-duplicate "duplicate --max-lag-bytes" "$APPLY" --plan "$PLAN_OK" --wait-sync-timeout 5 --max-lag-bytes 1 --max-lag-bytes 2
 
 # --- Plan file security -----------------------------------------------------
 
@@ -713,5 +813,228 @@ check_ok report-overwrite-existing "$APPLY" --plan "$PLAN_OK" --conninfo-file "$
 [ "$(file_mode "$CASE_DIR/existing.json")" = "600" ] || fail report-overwrite-existing "overwritten report mode not 600"
 assert_contains report-overwrite-existing "$(cat "$CASE_DIR/existing.json")" '"status": "PASS"'
 pass_case report-overwrite
+
+# --- Subscription sync wait / health -----------------------------------------
+
+new_case sync-check-dry
+check_ok check-sync-options "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --check \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --require-worker-healthy --max-lag-bytes 100
+assert_contains check-sync-options "$OUT" "CHECK_OK"
+assert_contains check-sync-options "$OUT" "wait_sync_timeout=5 require_worker_healthy=1 max_lag_bytes=100"
+assert_no_path check-sync-options "$STUB_LOG" "$CASE_DIR/report.json"
+check_ok check-sync-timeout-zero "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --check \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout=0
+assert_contains check-sync-timeout-zero "$OUT" "wait_sync_timeout=0 require_worker_healthy=0 max_lag_bytes=none"
+assert_no_path check-sync-timeout-zero "$STUB_LOG"
+check_ok dry-run-sync-options "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --dry-run \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --require-worker-healthy --max-lag-bytes 100
+assert_contains dry-run-sync-options "$OUT" "DRY_RUN subscription"
+assert_contains dry-run-sync-options "$OUT" "wait_sync_timeout=5 require_worker_healthy=1 max_lag_bytes=100"
+assert_not_contains dry-run-sync-options "$OUT" "$SECRET"
+assert_no_path dry-run-sync-options "$STUB_LOG" "$CASE_DIR/report.json"
+pass_case check-dryrun-sync-validation-no-io
+
+new_case sync-strict-disabled
+SUB_OFF='subscription=database=appdb;name=w202_sub;owner=app_owner;enabled=false;active=false;slotname=w202_sub_slot;publications=w202_pub;binary=false;stream=p;conninfo=REDACTED;migrated=false;manual_recreate=required'
+write_plan_counts "$CASE_DIR/plan.txt" 0 1 "$SUB_OFF"
+check_fail_substr require-healthy-disabled-check "enabled=false" "$APPLY" --plan "$CASE_DIR/plan.txt" \
+    --conninfo-file "$CONN_OK" --check --wait-sync-timeout 5 --require-worker-healthy
+check_fail_substr require-healthy-disabled-apply "enabled=false" "$APPLY" --plan "$CASE_DIR/plan.txt" \
+    --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --require-worker-healthy \
+    --report-json "$CASE_DIR/report.json"
+assert_no_path require-healthy-disabled-apply "$STUB_LOG"
+assert_contains require-healthy-disabled-apply "$(cat "$CASE_DIR/report.json")" '"status": "FAIL"'
+assert_contains require-healthy-disabled-apply "$(cat "$CASE_DIR/report.json")" '"status": "disabled"'
+pass_case require-worker-healthy-rejects-disabled-before-connect
+
+new_case sync-apply-success
+check_ok apply-wait-synced "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --require-worker-healthy --max-lag-bytes 100 \
+    --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-synced "$OUT" "subscription_sync database=appdb name=w202_sub status=synced"
+assert_contains apply-wait-synced "$OUT" "worker=active"
+assert_contains apply-wait-synced "$OUT" "tables_total=1 tables_ready=1 pending_tables=0 lag_bytes=0 max_lag_bytes=100"
+assert_contains apply-wait-synced "$OUT" "sync_synced=1 sync_disabled=0"
+assert_contains apply-wait-synced "$OUT" "APPLY_REPLICATION_PLAN_OK"
+assert_contains apply-wait-synced "$OUT" "wait_sync_timeout=5 sync_synced=1 sync_disabled=0"
+assert_not_contains apply-wait-synced "$OUT" "$SECRET"
+log_has apply-wait-synced "FROM pg_subscription_rel pr"
+log_has apply-wait-synced "FROM pg_stat_subscription WHERE"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"status": "PASS"'
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"sync": {"wait_sync_timeout_seconds": 5, "require_worker_healthy": true, "max_lag_bytes": 100'
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"subscription_sync": ['
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"name": "w202_sub", "status": "synced"'
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"worker": "active"'
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"tables_total": 1, "tables_ready": 1, "pending_tables": 0, "lag_bytes": 0'
+assert_contains apply-wait-synced "$REPORT_CONTENT" '"pid": 1234'
+assert_not_contains apply-wait-synced "$REPORT_CONTENT" "$SECRET"
+INVOCATION_LINES=$(grep '^INVOCATION ' "$STUB_LOG" || true)
+assert_not_contains apply-wait-synced "$INVOCATION_LINES" "$SECRET"
+pass_case apply-wait-synced-report-fields
+
+new_case sync-empty-pub
+write_health_sequence appdb w202_sub \
+    'worker=active|pid=42|tables_total=0|tables_ready=0|lag_bytes=0|received_lsn=0/0|latest_end_lsn=0/0'
+check_ok apply-wait-empty-publication "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5
+assert_contains apply-wait-empty-publication "$OUT" "status=synced"
+assert_contains apply-wait-empty-publication "$OUT" "tables_total=0 tables_ready=0 pending_tables=0"
+pass_case apply-wait-empty-publication-no-tables
+
+new_case sync-timeout
+write_health_sequence appdb w202_sub \
+    'worker=inactive|pid=|tables_total=1|tables_ready=0|lag_bytes=|received_lsn=0/0|latest_end_lsn=0/0'
+check_fail_substr apply-wait-timeout-inactive "timed out after 1s waiting for subscription 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 1 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-timeout-inactive "$OUT" "status=timeout waited_ms="
+assert_contains apply-wait-timeout-inactive "$OUT" "worker=inactive"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-timeout-inactive "$REPORT_CONTENT" '"status": "FAIL"'
+assert_contains apply-wait-timeout-inactive "$REPORT_CONTENT" '"status": "timeout"'
+assert_contains apply-wait-timeout-inactive "$REPORT_CONTENT" '"worker": "inactive"'
+assert_contains apply-wait-timeout-inactive "$REPORT_CONTENT" '"waited_ms":'
+assert_contains apply-wait-timeout-inactive "$REPORT_CONTENT" '"failed": 1'
+assert_not_contains apply-wait-timeout-inactive "$REPORT_CONTENT" "$SECRET"
+pass_case apply-wait-timeout-inactive-fail-closed
+
+new_case sync-recover
+write_health_sequence appdb w202_sub \
+    'worker=inactive|pid=|tables_total=1|tables_ready=0|lag_bytes=|received_lsn=0/0|latest_end_lsn=0/0' \
+    'worker=active|pid=77|tables_total=1|tables_ready=1|lag_bytes=0|received_lsn=0/10|latest_end_lsn=0/10'
+check_ok apply-wait-recovers "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5
+assert_contains apply-wait-recovers "$OUT" "status=synced"
+assert_contains apply-wait-recovers "$OUT" "pid=77"
+HEALTH_CALLS=$(grep -c "FROM pg_subscription_rel pr" "$STUB_LOG" || true)
+[ "$HEALTH_CALLS" -ge 2 ] || fail apply-wait-recovers "expected >=2 health polls, got $HEALTH_CALLS"
+pass_case apply-wait-polls-until-healthy
+
+new_case sync-tables-timeout
+write_health_sequence appdb w202_sub \
+    'worker=active|pid=9|tables_total=2|tables_ready=1|lag_bytes=0|received_lsn=0/10|latest_end_lsn=0/10'
+check_fail_substr apply-wait-timeout-tables "timed out after 1s waiting for subscription 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 1 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-timeout-tables "$OUT" "tables_total=2 tables_ready=1 pending_tables=1"
+assert_contains apply-wait-timeout-tables "$(cat "$CASE_DIR/report.json")" '"pending_tables": 1'
+
+new_case sync-health-error
+export STUB_HEALTH_FAIL_SUB=w202_sub
+check_fail_substr apply-wait-health-query-fails "subscription health query failed for 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 5 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-health-query-fails "$OUT" "pg_stat_subscription(pid,relid)"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-health-query-fails "$REPORT_CONTENT" '"status": "FAIL"'
+assert_contains apply-wait-health-query-fails "$REPORT_CONTENT" '"status": "error"'
+pass_case apply-wait-unsupported-health-fails-closed
+
+new_case sync-health-malformed
+write_health_sequence appdb w202_sub 'bogus-output'
+check_fail_substr apply-wait-malformed-health "returned unexpected/malformed output" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 5 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-malformed-health "$(cat "$CASE_DIR/report.json")" '"worker": "malformed"'
+
+new_case sync-lag
+write_health_sequence appdb w202_sub \
+    'worker=active|pid=5|tables_total=1|tables_ready=1|lag_bytes=500|received_lsn=0/10|latest_end_lsn=0/10'
+check_fail_substr apply-wait-lag-exceeds "timed out after 1s waiting for subscription 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 1 --max-lag-bytes 100 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-lag-exceeds "$OUT" "lag_bytes=500 max_lag_bytes=100"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-lag-exceeds "$REPORT_CONTENT" '"lag_bytes": 500'
+assert_contains apply-wait-lag-exceeds "$REPORT_CONTENT" '"status": "timeout"'
+write_health_sequence appdb w202_sub \
+    'worker=active|pid=5|tables_total=1|tables_ready=1|lag_bytes=500|received_lsn=0/10|latest_end_lsn=0/10' \
+    'worker=active|pid=5|tables_total=1|tables_ready=1|lag_bytes=50|received_lsn=0/20|latest_end_lsn=0/20'
+check_ok apply-wait-lag-recovers "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --max-lag-bytes 100 --report-json "$CASE_DIR/report2.json"
+assert_contains apply-wait-lag-recovers "$OUT" "lag_bytes=50 max_lag_bytes=100"
+assert_contains apply-wait-lag-recovers "$(cat "$CASE_DIR/report2.json")" '"lag_bytes": 50'
+pass_case apply-wait-lag-threshold
+
+new_case sync-lag-unavailable
+write_health_sequence appdb w202_sub \
+    'worker=active|pid=5|tables_total=1|tables_ready=1|lag_bytes=|received_lsn=0/10|latest_end_lsn=0/10'
+check_fail_substr apply-wait-lag-unavailable "timed out after 1s waiting for subscription 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 1 --max-lag-bytes 100 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-lag-unavailable "$OUT" "lag_bytes=unavailable max_lag_bytes=100"
+assert_contains apply-wait-lag-unavailable "$(cat "$CASE_DIR/report.json")" '"lag_bytes": null'
+
+new_case sync-disabled
+SUB_OFF='subscription=database=appdb;name=w202_sub;owner=app_owner;enabled=false;active=false;slotname=w202_sub_slot;publications=w202_pub;binary=false;stream=p;conninfo=REDACTED;migrated=false;manual_recreate=required'
+write_plan_counts "$CASE_DIR/plan.txt" 0 1 "$SUB_OFF"
+check_ok apply-wait-disabled "$APPLY" --plan "$CASE_DIR/plan.txt" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-disabled "$OUT" "subscription_sync database=appdb name=w202_sub status=disabled waited_ms=0 worker=not_required"
+assert_contains apply-wait-disabled "$OUT" "sync_synced=0 sync_disabled=1"
+assert_not_contains apply-wait-disabled "$OUT" "$SECRET"
+log_lacks apply-wait-disabled "FROM pg_subscription_rel pr"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-disabled "$REPORT_CONTENT" '"status": "disabled"'
+assert_contains apply-wait-disabled "$REPORT_CONTENT" '"worker": "not_required"'
+assert_contains apply-wait-disabled "$REPORT_CONTENT" '"disabled": 1'
+assert_not_contains apply-wait-disabled "$REPORT_CONTENT" "$SECRET"
+pass_case apply-wait-disabled-not-waited
+
+new_case sync-idempotent
+printf '%s\n' \
+    'w202_phys_slot|physical|||false' \
+    'w202_log_slot|logical|appdb|test_decoding|false' > "$CASE_DIR/state/slots.txt"
+export STUB_SLOTS_FILE="$CASE_DIR/state/slots.txt"
+printf '%s\n' 'w202_sub|app_owner|true|w202_sub_slot|w202_pub|false|p' > "$CASE_DIR/state/subs/appdb.w202_sub"
+check_ok apply-wait-idempotent "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 5 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-idempotent "$OUT" "slots_planned=2 slots_applied=0 slots_skipped=2 subscriptions_planned=1 subscriptions_applied=0 subscriptions_skipped=1"
+assert_contains apply-wait-idempotent "$OUT" "subscription_sync database=appdb name=w202_sub status=synced"
+log_lacks apply-wait-idempotent "CREATE SUBSCRIPTION"
+log_lacks apply-wait-idempotent "ALTER SUBSCRIPTION"
+log_has apply-wait-idempotent "FROM pg_subscription_rel pr"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-idempotent "$REPORT_CONTENT" '"skipped": 3'
+assert_contains apply-wait-idempotent "$REPORT_CONTENT" '"status": "synced"'
+assert_not_contains apply-wait-idempotent "$REPORT_CONTENT" "$SECRET"
+pass_case apply-wait-idempotent-rerun
+
+new_case sync-idempotent-timeout
+printf '%s\n' \
+    'w202_phys_slot|physical|||false' \
+    'w202_log_slot|logical|appdb|test_decoding|false' > "$CASE_DIR/state/slots.txt"
+export STUB_SLOTS_FILE="$CASE_DIR/state/slots.txt"
+printf '%s\n' 'w202_sub|app_owner|true|w202_sub_slot|w202_pub|false|p' > "$CASE_DIR/state/subs/appdb.w202_sub"
+write_health_sequence appdb w202_sub \
+    'worker=inactive|pid=|tables_total=1|tables_ready=0|lag_bytes=|received_lsn=0/0|latest_end_lsn=0/0'
+check_fail_substr apply-wait-idempotent-inactive "timed out after 1s waiting for subscription 'appdb.w202_sub'" \
+    "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" --target-psql "$PSQL_STUB" \
+    --wait-sync-timeout 1 --report-json "$CASE_DIR/report.json"
+log_lacks apply-wait-idempotent-inactive "CREATE SUBSCRIPTION"
+log_lacks apply-wait-idempotent-inactive "ALTER SUBSCRIPTION"
+assert_contains apply-wait-idempotent-inactive "$(cat "$CASE_DIR/report.json")" '"status": "FAIL"'
+assert_contains apply-wait-idempotent-inactive "$(cat "$CASE_DIR/report.json")" '"status": "timeout"'
+pass_case apply-wait-idempotent-skip-still-health-checked
+
+new_case sync-timeout-zero
+check_ok apply-wait-zero-legacy "$APPLY" --plan "$PLAN_OK" --conninfo-file "$CONN_OK" \
+    --target-psql "$PSQL_STUB" --wait-sync-timeout 0 --report-json "$CASE_DIR/report.json"
+assert_contains apply-wait-zero-legacy "$OUT" "wait_sync_timeout=0 sync_synced=0"
+assert_contains apply-wait-zero-legacy "$OUT" "APPLY_REPLICATION_PLAN_OK"
+assert_not_contains apply-wait-zero-legacy "$OUT" "$SECRET"
+log_lacks apply-wait-zero-legacy "FROM pg_subscription_rel pr"
+REPORT_CONTENT=$(cat "$CASE_DIR/report.json")
+assert_contains apply-wait-zero-legacy "$REPORT_CONTENT" '"wait_sync_timeout_seconds": 0'
+assert_contains apply-wait-zero-legacy "$REPORT_CONTENT" '"status": "not_requested"'
+assert_contains apply-wait-zero-legacy "$REPORT_CONTENT" '"max_lag_bytes": null'
+assert_not_contains apply-wait-zero-legacy "$REPORT_CONTENT" "$SECRET"
+pass_case apply-wait-zero-preserves-legacy
+
+new_case secret-sweep
+REPORT_LEAKS=$(find "$TMPROOT/cases" -type f -name '*.json' -exec grep -l -F "$SECRET" {} + 2>/dev/null || true)
+[ -z "$REPORT_LEAKS" ] || fail secret-sweep "secret leaked into report JSON files: $REPORT_LEAKS"
+pass_case secret-sweep-reports-and-outputs
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

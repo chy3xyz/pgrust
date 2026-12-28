@@ -456,6 +456,13 @@ tests remain unselected.
   [upgrade](docs/runbooks/upgrade.md),
   [observability](docs/runbooks/observability.md), and
   [replication/failover](docs/runbooks/replication-failover.md).
+- Replication plan apply health (W224): `scripts/ops/apply_replication_plan.sh`
+  now supports opt-in `--wait-sync-timeout`, `--require-worker-healthy`, and
+  `--max-lag-bytes` to fail closed on worker/initial-sync/lag timeouts with
+  per-subscription `subscription_sync` report fields (native PG18.7 and
+  pgrust 0.4 live small fixtures; 148 offline tests); see
+  [upgrade runbook](docs/runbooks/upgrade.md) and
+  [upgrade live results](docs/production/upgrade-live-results.md).
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

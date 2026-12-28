@@ -613,7 +613,7 @@ If a source/preflight shows items outside this support, handle them manually:
   --no-subscriptions`; target verified slots/subscriptions = 0), slot LSN
   state resets and subscribers must resync/recreate manually after cutover
   (subscriptions carry credentials that dumps omit);
-- W202 semi-automatic plan apply (after target is started and reachable):
+- W202/W224 semi-automatic plan apply (after target is started and reachable):
   `scripts/ops/apply_replication_plan.sh --plan FILE --conninfo-file FILE`
   (plus target connection/user and `--pg-bin`/`--target-psql`; passwords via
   libpq env/PGPASSFILE/pgpass, never argv) validates the plan and mode-0600
@@ -621,16 +621,31 @@ If a source/preflight shows items outside this support, handle them manually:
   then recreates planned slots first and subscriptions second idempotently
   (compatible existing objects skipped; mismatches/missing target objects
   fail closed; temporary slots refused). `--check`/`--dry-run` validate and
-  print masked SQL without writes; `--report-json FILE` writes mode-0600
-  counts/status with no secrets. This is **semi-automatic**: the operator
-  still supplies subscription source conninfo in the separate mode-0600/
-  0400 file (never stored in the plan), ensures target `wal_level=logical`
-  and existing roles/databases/tables, stops/removes old subscriber/slots on
-  the publisher where needed and resyncs subscribers (LSN state resets); the
-  script does not wait for initial table sync or check subscription worker
-  health after creation, so verify `pg_stat_subscription`/replication.
-  Live-validated native PG18.7 target+source arm64 Docker; not production
-  cutover certification;
+  print masked SQL/sync settings without writes; `--report-json FILE` writes
+  mode-0600 counts/status plus `sync`/`subscription_sync` details
+  (`status`, `waited_ms`, worker, table-sync counts, `lag_bytes`) with no
+  secrets. W224 adds opt-in health/sync handling, default off for backward
+  compatibility: `--wait-sync-timeout SECONDS` (1-86400, 0 default) polls
+  each created or idempotently skipped enabled subscription every 0.2s until
+  the leader apply worker has a non-empty `pg_stat_subscription.pid` (relid
+  IS NULL), all `pg_subscription_rel` states are `r` (zero rows/empty
+  publication passes once worker is active), and optional
+  `--max-lag-bytes N` target-side receive lag is bounded; timeout or
+  missing/unsupported health catalogs/SQL fails closed (exit 1, FAIL report,
+  no busy-spin). `--require-worker-healthy` requires `--wait-sync-timeout>0`
+  and rejects any plan subscription with `enabled=false` before connecting/
+  mutating; without it, disabled plan subscriptions are reported
+  `status=disabled` and not waited. `lag_bytes` is best-effort target-side
+  `greatest(0, pg_wal_lsn_diff(pg_current_wal_lsn(), coalesce(latest_end_lsn,
+  received_lsn)))`, not publisher-side retained WAL/commit lag. This is
+  **semi-automatic**: the operator still supplies subscription source
+  conninfo in the separate mode-0600/0400 file (never stored in the plan),
+  ensures target `wal_level=logical` and existing roles/databases/tables,
+  stops/removes old subscriber/slots on the publisher where needed and
+  resyncs subscribers (LSN state resets); `--wait-sync-timeout` checks
+  readiness/lag at apply time only and is not continuous monitoring.
+  Live-validated native PG18.7 and pgrust 0.4 targets arm64 Docker; not
+  production cutover certification;
 - restore database-level owners/ACLs/settings/comments from
   `pg_dumpall --globals-only` + manual queries only if `--metadata` was not
   used;
@@ -1040,8 +1055,9 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   tablespace placement and records slots/subscriptions into a redacted 0600
   manifest plan — never auto-copied; W202 can semi-automatically apply that
   plan from a separate operator-supplied mode-0600 conninfo file,
-  idempotently/fail-closed, still requiring publisher cleanup/resync and
-  post-create monitoring; unmapped tablespaces and default-mode
+  idempotently/fail-closed, optionally waiting for worker health/initial
+  sync/bounded target-side lag (W224), still requiring publisher
+  cleanup/resync and ongoing monitoring; unmapped tablespaces and default-mode
   slots/subscriptions are refused before dump/target writes; W197
   `--pre-dump-check`/`--require-quiesced` record per-database
   xid/snapshot-xmin/open-transaction state and can fail closed on open
