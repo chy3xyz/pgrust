@@ -799,12 +799,143 @@ run_cmd bash "$WAL" fetch --archive-dir "$ARCH_LOCAL_GONE" --offsite-dir "$OFF_V
 expect_ok "fetch-offsite-fallback-local-object-missing"
 assert_eq "fetch-offsite-fallback-sha" "$(sha256_of "$OUT_OFF/local-gone-$SEG1")" "$INPUT_SHA1"
 
+# --- W230 independent MAC key / KMS hook / v3 manifests --------------------
+
+MAC_SECRET="W230-wal-independent-mac-key-do-not-leak-0123456789abcdef"
+MAC_WRONG_SECRET="W230-wal-wrong-mac-key-do-not-leak-fedcba9876543210abcdef"
+MAC_KEY="$TMPROOT/wal-mac.key"
+MAC_WRONG="$TMPROOT/wal-mac-wrong.key"
+MAC_SHORT="$TMPROOT/wal-mac-short.key"
+MAC_BADPERM="$TMPROOT/wal-mac-badperm.key"
+MAC_LINK="$TMPROOT/wal-mac-link.key"
+umask 077
+printf '%s' "$MAC_SECRET" > "$MAC_KEY"
+printf '%s' "$MAC_WRONG_SECRET" > "$MAC_WRONG"
+printf 'short-wal-mac' > "$MAC_SHORT"
+chmod 600 "$MAC_KEY" "$MAC_WRONG" "$MAC_SHORT"
+printf '%s' "$MAC_SECRET" > "$MAC_BADPERM"
+chmod 644 "$MAC_BADPERM"
+ln -s "$MAC_KEY" "$MAC_LINK"
+umask 022
+MAC_KMS_CMD="$TMPROOT/wal-mac-unwrap.sh"
+MAC_KMS_LOG="$TMPROOT/wal-mac-kms.log"
+: > "$MAC_KMS_LOG"
+cat > "$MAC_KMS_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'wal-mac-unwrap key_id=%s argv=%s\\n' "\${MAC_KEY_ID:-}" "\$*" >> "$MAC_KMS_LOG"
+cat >/dev/null || true
+printf '%s' "$MAC_SECRET"
+EOF
+chmod 700 "$MAC_KMS_CMD"
+MAC_ENV="$TMPROOT/wal-mac-envelope.bin"
+printf 'wal-mac-envelope-token' > "$MAC_ENV"
+chmod 600 "$MAC_ENV"
+
+ARCH_M="$TMPROOT/arch-mac"
+OFF_M="$TMPROOT/off-mac"
+run_cmd bash "$WAL" push --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "$SEG1" --mac-key-file "$MAC_KEY" \
+    --mac-key-id wal-mac-1 --offsite-dir "$OFF_M" --offsite-immutable
+expect_ok "w230-push-independent-mac"
+MAN_M="$ARCH_M/wal-archive-manifest.tsv"
+assert_file_contains "w230-manifest-v3-header" "$MAN_M" "# format=pgrust-wal-archive-manifest-v3"
+assert_eq "w230-manifest-v3-fields" "$(awk -F '\t' '!/^#/ && NF { print NF "|" $13 "|" $14; exit }' "$MAN_M")" "14|independent|wal-mac-1"
+assert_file_contains "w230-immutable-v3-header" "$OFF_M/immutable-manifest.tsv" "# format=pgrust-wal-archive-immutable-manifest-v3"
+assert_eq "w230-immutable-v3-fields" "$(awk -F '\t' '!/^#/ && NF { print NF "|" $11 "|" $12; exit }' "$OFF_M/immutable-manifest.tsv")" "12|independent|wal-mac-1"
+assert_no_secret "w230-wal-mac-no-secret" "$ALL_LOG" "$ARCH_M" "$OFF_M"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$ARCH_M" "$OFF_M" 2>/dev/null; then
+    fail "w230-wal-mac-no-secret" "WAL MAC key leaked"
+fi
+pass "w230-wal-mac-no-leak"
+
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --offsite-dir "$OFF_M" \
+    --offsite-immutable --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_ok "w230-verify-independent-mac-offsite-immutable"
+mkdir -p "$TMPROOT/out-mac"
+run_cmd bash "$WAL" fetch --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --filename "$SEG1" --target "$TMPROOT/out-mac/$SEG1" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_ok "w230-fetch-independent-mac"
+assert_eq "w230-fetch-independent-sha" "$(sha256_of "$TMPROOT/out-mac/$SEG1")" "$INPUT_SHA1"
+
+# Negatives: missing/wrong/mismatched key source/id, tampered manifest/key.
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE"
+expect_fail_substr "w230-verify-missing-independent-key" "MAC key source mismatch"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_WRONG" --mac-key-id wal-mac-1
+expect_fail_substr "w230-verify-wrong-independent-key" "ciphertext MAC verification failed"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wrong-id
+expect_fail_substr "w230-verify-wrong-key-id" "MAC key id mismatch"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH1" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY"
+expect_fail_substr "w230-verify-derived-with-independent-key" "MAC key source mismatch"
+run_cmd bash "$WAL" fetch --archive-dir "$ARCH_M" --passphrase-file "$PASS_FILE" \
+    --filename "$SEG1" --target "$TMPROOT/out-mac/wrong-$SEG1" \
+    --mac-key-file "$MAC_WRONG" --mac-key-id wal-mac-1
+expect_fail_substr "w230-fetch-wrong-independent-key" "ciphertext MAC verification failed"
+assert_no_path "w230-fetch-wrong-no-target" "$TMPROOT/out-mac/wrong-$SEG1"
+
+cp -R "$ARCH_M" "$TMPROOT/arch-mac-tamper-id"
+sed 's/\twal-mac-1$/\tother-id/' "$ARCH_M/wal-archive-manifest.tsv" > "$TMPROOT/arch-mac-tamper-id/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-mac-tamper-id" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_fail_substr "w230-verify-tampered-key-id" "MAC key id mismatch"
+cp -R "$ARCH_M" "$TMPROOT/arch-mac-tamper-source"
+sed 's/\tindependent\twal-mac-1$/\tderived\tnone/' "$ARCH_M/wal-archive-manifest.tsv" > "$TMPROOT/arch-mac-tamper-source/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-mac-tamper-source" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_fail_substr "w230-verify-tampered-source" "MAC key source mismatch"
+cp -R "$ARCH_M" "$TMPROOT/arch-mac-tamper-mac"
+chmod 600 "$TMPROOT/arch-mac-tamper-mac/${SEG1}.enc"
+perl -e 'open(my $f, "+<:raw", $ARGV[0]) or die "open"; seek($f, 20, 0); read($f, my $b, 1) == 1 or die "read"; seek($f, 20, 0); print $f chr(ord($b) ^ 1); close($f);' \
+    "$TMPROOT/arch-mac-tamper-mac/${SEG1}.enc"
+ncsha=$(sha256_of "$TMPROOT/arch-mac-tamper-mac/${SEG1}.enc")
+awk -F '\t' -v OFS='\t' -v sha="$ncsha" '!/^#/ && NF { $6=sha } { print }' \
+    "$ARCH_M/wal-archive-manifest.tsv" > "$TMPROOT/arch-mac-tamper-mac/wal-archive-manifest.tsv"
+run_cmd bash "$WAL" verify --archive-dir "$TMPROOT/arch-mac-tamper-mac" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_KEY" --mac-key-id wal-mac-1
+expect_fail_substr "w230-verify-tampered-ciphertext" "ciphertext MAC verification failed"
+
+# Key-file policy validation.
+run_cmd bash "$WAL" push --archive-dir "$TMPROOT/arch-mac-badperm" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "$SEG1" --mac-key-file "$MAC_BADPERM" --dry-run
+expect_fail_substr "w230-mac-key-0644-refused" "permissions are 644"
+run_cmd bash "$WAL" push --archive-dir "$TMPROOT/arch-mac-link" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "$SEG1" --mac-key-file "$MAC_LINK" --dry-run
+expect_fail_substr "w230-mac-key-symlink-refused" "is a symlink"
+run_cmd bash "$WAL" push --archive-dir "$TMPROOT/arch-mac-short" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "$SEG1" --mac-key-file "$MAC_SHORT" --dry-run
+expect_fail_substr "w230-mac-key-short-refused" "too short"
+
+# KMS/HSM MAC-key unwrap hook.
+ARCH_KMS="$TMPROOT/arch-mac-kms"
+run_cmd bash "$WAL" push --archive-dir "$ARCH_KMS" --passphrase-file "$PASS_FILE" \
+    --source "$FIX/$SEG1" --filename "$SEG1" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-kms-envelope-file "$MAC_ENV" \
+    --mac-key-id kms-wal-mac-1
+expect_ok "w230-push-kms-mac-hook"
+assert_file_contains "w230-push-kms-mac-hook-manifest" "$ARCH_KMS/wal-archive-manifest.tsv" "kms-wal-mac-1"
+assert_file_contains "w230-push-kms-mac-hook-id" "$MAC_KMS_LOG" "key_id=kms-wal-mac-1"
+run_cmd bash "$WAL" verify --archive-dir "$ARCH_KMS" --passphrase-file "$PASS_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-kms-envelope-file "$MAC_ENV" \
+    --mac-key-id kms-wal-mac-1
+expect_ok "w230-verify-kms-mac-hook"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$MAC_KMS_LOG" "$ARCH_KMS" "$ARCH_M" "$OFF_M" 2>/dev/null; then
+    fail "w230-wal-mac-kms-no-leak" "MAC key leaked in KMS hook artifacts/logs"
+fi
+pass "w230-wal-mac-kms-no-leak"
+
 # --- No temp/partial leftovers and secret sweep ----------------------------
 
 assert_no_partials "no-partials-arch1" "$ARCH1"
 assert_no_partials "no-partials-off1" "$OFF1"
 assert_no_partials "no-partials-out1" "$OUT1"
+assert_no_partials "w230-no-partials-arch-mac" "$ARCH_M"
+assert_no_partials "w230-no-partials-off-mac" "$OFF_M"
 assert_no_secret "secret-not-in-logs" "$ALL_LOG"
-assert_no_secret "secret-not-in-archives" "$ARCH1" "$OFF1" "$ARCH_MD" "$MAN_MD" "$OUT1" "$OUT_OFF"
+assert_no_secret "secret-not-in-archives" "$ARCH1" "$OFF1" "$ARCH_MD" "$MAN_MD" "$OUT1" "$OUT_OFF" "$ARCH_M" "$OFF_M" "$ARCH_KMS"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

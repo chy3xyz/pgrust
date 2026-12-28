@@ -21,6 +21,8 @@ SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 RESTORE_SCRIPT="$SCRIPT_DIR/restore_drill.sh"
 HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 REPORT_SCHEMA="pgrust-backup-cadence-report-v1"
 MAC_ALG=hmac-sha256
 HISTORY_SCHEMA="pgrust-backup-cadence-history-v1"
@@ -30,6 +32,13 @@ OFFSITE_DIR=${BACKUP_OFFSITE_DIR:-}
 PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
 KMS_UNWRAP_COMMAND=${BACKUP_KMS_UNWRAP_COMMAND:-}
 KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-}
+MAC_KEY_FILE=${BACKUP_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${BACKUP_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${BACKUP_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${BACKUP_MAC_KEY_ID:-}
+MAC_KEY_ID_ARG_SET=0
+META_MAC_KEY_SOURCE=""
+META_MAC_KEY_ID=""
 PG_BIN=${PG_BIN:-}
 MODE=${RESTORE_DRILL_MODE:-local}
 DOCKER_IMAGE=${RESTORE_DRILL_IMAGE:-postgres:18}
@@ -87,6 +96,8 @@ PRIMARY_SHA256=""
 PRIMARY_BYTES=""
 PRIMARY_ENCRYPTION=""
 PRIMARY_ENCRYPTED=0
+PRIMARY_MAC_KEY_SOURCE="none"
+PRIMARY_MAC_KEY_ID="none"
 PRIMARY_CREATED_AT=""
 PRIMARY_DATABASE=""
 PRIMARY_PATH=""
@@ -172,6 +183,24 @@ Backup inputs:
   --kms-key-id ID         Expected KMS key id for kms-envelope backups (or
                           BACKUP_KMS_KEY_ID); passed to restore_drill.sh and
                           must match metadata kms_key_id.
+  --mac-key-file FILE     Independent MAC key file for artifacts with
+                          mac_key_source=independent (raw >=32 bytes, regular
+                          non-symlink, owner-only mode such as 0600; or
+                          BACKUP_MAC_KEY_FILE). Mutually exclusive with
+                          --mac-kms-unwrap-command. Derived-MAC artifacts fail
+                          closed if an independent key is supplied. Passed to
+                          restore_drill.sh; key bytes never enter logs/reports.
+  --mac-kms-unwrap-command CMD
+                          Operator KMS/HSM unwrap hook for the independent MAC
+                          key (or BACKUP_MAC_KMS_UNWRAP_COMMAND): optional
+                          envelope bytes on stdin, raw >=32-byte key on stdout,
+                          env MAC_KEY_ID set, stderr suppressed, output kept
+                          only in a private 0600 temp file.
+  --mac-kms-envelope-file FILE
+                          Optional envelope bytes for the MAC key unwrap hook.
+  --mac-key-id ID         Optional MAC key identifier
+                          [A-Za-z0-9._:@-]+ (or BACKUP_MAC_KEY_ID); must match
+                          metadata mac_key_id for independent artifacts.
   --max-age-seconds N     Fail if the newest backup is older than N seconds.
                           Default 86400 (or BACKUP_CADENCE_MAX_AGE_SECONDS /
                           BACKUP_CADENCE_MAX_RPO_SECONDS).
@@ -385,6 +414,44 @@ while [ $# -gt 0 ]; do
             ;;
         --kms-key-id=*)
             KMS_KEY_ID=${1#*=}
+            shift
+            ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
             shift
             ;;
         --require-encryption)
@@ -644,6 +711,15 @@ esac
 if [ -n "$NOW_EPOCH_OVERRIDE" ] && ! is_uint "$NOW_EPOCH_OVERRIDE"; then
     usage_error "--now-epoch/BACKUP_CADENCE_NOW_EPOCH must be a non-negative integer"
 fi
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
 if [ "$VERIFY_ONLY" -eq 1 ] && [ "$DRY_RUN" -eq 1 ]; then
     MODE_STR="verify-only-dry-run"
 elif [ "$DRY_RUN" -eq 1 ]; then
@@ -706,7 +782,7 @@ is_mac_hex() {
 }
 
 verify_cadence_meta_mac() {
-    local dir=$1 base=$2 label=$3 enc=$4 kms_key=$5 kms_wrapped=$6 cmac=$7
+    local dir=$1 base=$2 label=$3 enc=$4 kms_key=$5 kms_wrapped=$6 cmac=$7 meta_source=$8 meta_id=$9
     local meta="$dir/$base.meta" data="$dir/$base"
     local key_id wrapped tmpdir rc openssl_bin dek_file wrapped_file
     if [ ! -f "$HMAC_HELPER" ] || [ ! -r "$HMAC_HELPER" ]; then
@@ -716,6 +792,25 @@ verify_cadence_meta_mac() {
     if ! command -v perl >/dev/null 2>&1; then
         fail_check "$label-meta-mac" "perl is required for HMAC-SHA256 authentication (Digest::SHA core module)"
         return 1
+    fi
+    if ! mac_key_resolve_verify "$meta_source" "$meta_id" \
+        "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT"; then
+        fail_check "$label-meta-mac" "$MAC_KEY_ERROR: $meta"
+        return 1
+    fi
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        if [ -z "$MAC_KEY_RESOLVED_PATH" ] || [ ! -f "$MAC_KEY_RESOLVED_PATH" ] || [ ! -r "$MAC_KEY_RESOLVED_PATH" ]; then
+            fail_check "$label-meta-mac" "resolved independent MAC key material is missing or unreadable: $meta"
+            return 1
+        fi
+        if ! sed -e '/^mac_alg=/d' -e '/^ciphertext_mac=/d' "$meta" \
+            | perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" \
+                --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+            fail_check "$label-meta-mac" "ciphertext MAC verification failed (wrong MAC key or tampered ciphertext/metadata): $data"
+            return 1
+        fi
+        pass_check "$label-meta-mac" "ciphertext HMAC-SHA256 verified over ciphertext + authenticated metadata (independent MAC key id=$MAC_KEY_RESOLVED_ID)"
+        return 0
     fi
     case "$enc" in
         openssl-aes-256-cbc)
@@ -935,6 +1030,9 @@ cleanup() {
     fi
     if [ -n "${MAC_TMP_DIR:-}" ] && [ -d "$MAC_TMP_DIR" ]; then
         rm -rf -- "$MAC_TMP_DIR"
+    fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
     fi
     if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         if [ "$WORK_DIR_EXPLICIT" -eq 0 ] && [ "$KEEP_WORK" -eq 0 ]; then
@@ -1232,11 +1330,14 @@ verify_meta() {
     local fmt file bytes sha enc cipher kdf kdf_iter kdf_digest created db meta_set_ok sha_lc
     local kms_scheme kms_key kms_wrapped
     local mac_alg mac_alg_count cmac cmac_count
+    local mac_key_source mac_key_id mac_source_count mac_id_count
     meta_set_ok=1
     META_SET_OK=1
     META_ENCRYPTION=""
     META_CREATED_AT=""
     META_DATABASE=""
+    META_MAC_KEY_SOURCE="none"
+    META_MAC_KEY_ID="none"
     if [ -L "$path" ]; then
         fail_check "$label-meta" "metadata file is a symlink: $path"
         META_OK=0
@@ -1281,6 +1382,10 @@ verify_meta() {
     cmac=$(sed -n 's/^ciphertext_mac=//p' "$path" | head -n 1 | tr -d '\r')
     mac_alg_count=$(grep -c '^mac_alg=' "$path" || true)
     cmac_count=$(grep -c '^ciphertext_mac=' "$path" || true)
+    mac_key_source=$(sed -n 's/^mac_key_source=//p' "$path" | head -n 1 | tr -d '\r')
+    mac_key_id=$(sed -n 's/^mac_key_id=//p' "$path" | head -n 1 | tr -d '\r')
+    mac_source_count=$(grep -c '^mac_key_source=' "$path" || true)
+    mac_id_count=$(grep -c '^mac_key_id=' "$path" || true)
     META_ENCRYPTION=$enc
     META_CREATED_AT=$created
     META_DATABASE=$db
@@ -1366,6 +1471,28 @@ verify_meta() {
                 fail_check "$label-meta-kdf-digest" "encrypted dump metadata has kdf_digest='$kdf_digest' (expected sha256): $path"
                 meta_set_ok=0
             fi
+            if [ "$mac_source_count" -eq 0 ] && [ "$mac_id_count" -eq 0 ]; then
+                mac_key_source=derived
+                mac_key_id=none
+            elif [ "$mac_source_count" -eq 1 ] && [ "$mac_id_count" -eq 1 ]; then
+                :
+            else
+                fail_check "$label-meta-mac-key" "encrypted dump metadata must contain mac_key_source and mac_key_id together or neither (source=$mac_source_count id=$mac_id_count): $path"
+                meta_set_ok=0
+                mac_key_source=""
+                mac_key_id=""
+            fi
+            if [ -n "$mac_key_source" ]; then
+                if ! mac_key_validate_meta "$mac_key_source" "$mac_key_id"; then
+                    fail_check "$label-meta-mac-key" "encrypted dump metadata has invalid MAC key fields: $MAC_KEY_ERROR: $path"
+                    meta_set_ok=0
+                else
+                    mac_key_source=$MAC_KEY_META_SOURCE
+                    mac_key_id=$MAC_KEY_META_ID
+                    META_MAC_KEY_SOURCE=$mac_key_source
+                    META_MAC_KEY_ID=$mac_key_id
+                fi
+            fi
             if [ "$mac_alg_count" -ne 1 ] || [ "$cmac_count" -ne 1 ]; then
                 fail_check "$label-meta-mac" "encrypted dump metadata must contain exactly one mac_alg and ciphertext_mac line: $path"
                 meta_set_ok=0
@@ -1378,7 +1505,7 @@ verify_meta() {
             else
                 cmac=$(printf '%s' "$cmac" | tr 'A-F' 'a-f')
                 if [ "$meta_set_ok" -eq 1 ]; then
-                    if ! verify_cadence_meta_mac "$dir" "$base" "$label" "$enc" "$kms_key" "$kms_wrapped" "$cmac"; then
+                    if ! verify_cadence_meta_mac "$dir" "$base" "$label" "$enc" "$kms_key" "$kms_wrapped" "$cmac" "$mac_key_source" "$mac_key_id"; then
                         meta_set_ok=0
                     fi
                 fi
@@ -1391,6 +1518,10 @@ verify_meta() {
             fi
             if [ -n "$mac_alg" ] || [ -n "$cmac" ]; then
                 fail_check "$label-meta-mac" "plaintext dump metadata unexpectedly declares MAC fields: $path"
+                meta_set_ok=0
+            fi
+            if [ "$mac_source_count" -ne 0 ] || [ "$mac_id_count" -ne 0 ]; then
+                fail_check "$label-meta-mac-key" "plaintext dump metadata unexpectedly declares mac_key_source/mac_key_id fields: $path"
                 meta_set_ok=0
             fi
             ;;
@@ -1421,6 +1552,8 @@ verify_backup_set() {
     SET_BYTES=""
     SET_ENCRYPTION="none"
     SET_ENCRYPTED=0
+    SET_MAC_KEY_SOURCE="none"
+    SET_MAC_KEY_ID="none"
     SET_CREATED_AT=""
     SET_DATABASE=""
     case "$base" in
@@ -1478,6 +1611,8 @@ verify_backup_set() {
     else
         SET_CREATED_AT=$META_CREATED_AT
         SET_DATABASE=$META_DATABASE
+        SET_MAC_KEY_SOURCE=$META_MAC_KEY_SOURCE
+        SET_MAC_KEY_ID=$META_MAC_KEY_ID
     fi
     if [ -n "$META_ENCRYPTION" ] && [ "$META_ENCRYPTION" != "none" ]; then
         SET_ENCRYPTED=1
@@ -1544,6 +1679,8 @@ if [ -n "$PRIMARY_BASE" ]; then
         fi
         PRIMARY_ENCRYPTION=$SET_ENCRYPTION
         PRIMARY_ENCRYPTED=$SET_ENCRYPTED
+        PRIMARY_MAC_KEY_SOURCE=$SET_MAC_KEY_SOURCE
+        PRIMARY_MAC_KEY_ID=$SET_MAC_KEY_ID
         PRIMARY_PATH="$LOCAL_DIR_RESOLVED/$PRIMARY_BASE"
     fi
 
@@ -1576,6 +1713,8 @@ if [ -n "$PRIMARY_BASE" ]; then
                 fi
                 PRIMARY_ENCRYPTION=$SET_ENCRYPTION
                 PRIMARY_ENCRYPTED=$SET_ENCRYPTED
+                PRIMARY_MAC_KEY_SOURCE=$SET_MAC_KEY_SOURCE
+                PRIMARY_MAC_KEY_ID=$SET_MAC_KEY_ID
                 PRIMARY_PATH="$OFFSITE_DIR_RESOLVED/$PRIMARY_BASE"
             fi
             # Compare offsite bytes/sidecars with local copy and primary hash.
@@ -1845,6 +1984,18 @@ build_restore_args() {
     elif [ -n "$PASSPHRASE_FILE" ]; then
         RESTORE_ARGS+=(--passphrase-file "$PASSPHRASE_FILE")
     fi
+    if [ -n "$MAC_KEY_FILE" ]; then
+        RESTORE_ARGS+=(--mac-key-file "$MAC_KEY_FILE")
+    fi
+    if [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+        RESTORE_ARGS+=(--mac-kms-unwrap-command "$MAC_KMS_UNWRAP_COMMAND")
+    fi
+    if [ -n "$MAC_KMS_ENVELOPE_FILE" ]; then
+        RESTORE_ARGS+=(--mac-kms-envelope-file "$MAC_KMS_ENVELOPE_FILE")
+    fi
+    if [ -n "$MAC_KEY_ID_OPT" ]; then
+        RESTORE_ARGS+=(--mac-key-id "$MAC_KEY_ID_OPT")
+    fi
     RESTORE_ARGS+=(--mode "$MODE")
     if [ "$MODE" = local ] && [ -n "$PG_BIN" ]; then
         RESTORE_ARGS+=(--pg-bin "$PG_BIN")
@@ -2087,6 +2238,9 @@ write_json_report() {
         printf '    "encryption": %s,\n' "$(json_nullable_q "$PRIMARY_ENCRYPTION")"
         printf '    "encrypted": %s,\n' "$(json_b "$PRIMARY_ENCRYPTED")"
         printf '    "mac_alg": %s,\n' "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$MAC_ALG" || true)")"
+        printf '    "mac_key_source": %s,\n' "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$PRIMARY_MAC_KEY_SOURCE" || true)")"
+        printf '    "mac_key_id": %s,\n' "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$PRIMARY_MAC_KEY_ID" || true)")"
+        printf '    "authenticated": %s,\n' "$(json_b "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf 1 || printf 0)")"
         printf '    "created_at_utc": %s,\n' "$(json_nullable_q "$PRIMARY_CREATED_AT")"
         printf '    "database": %s,\n' "$(json_nullable_q "$PRIMARY_DATABASE")"
         printf '    "restore_source": %s\n' "$(json_nullable_q "$RESTORE_SOURCE")"
@@ -2252,7 +2406,7 @@ write_markdown_report() {
         printf -- '- **Exit code:** %s\n' "$EXIT_CODE"
         printf -- "- **Backup file:** \`%s\`\n" "${PRIMARY_BASE:-none}"
         printf -- "- **SHA-256:** \`%s\`\n" "${PRIMARY_SHA256:-unknown}"
-        printf -- '- **Encryption:** %s\n' "${PRIMARY_ENCRYPTION:-unknown}"
+        printf -- '- **Encryption:** %s (mac_alg=hmac-sha256 mac_key_source=%s mac_key_id=%s)\n' "${PRIMARY_ENCRYPTION:-unknown}" "${PRIMARY_MAC_KEY_SOURCE:-none}" "${PRIMARY_MAC_KEY_ID:-none}"
         printf -- '- **Restore source:** %s\n' "${RESTORE_SOURCE:-none}"
         if [ -n "$AGE_SECONDS" ]; then md_age="${AGE_SECONDS}"; else md_age="unknown"; fi
         if [ -n "$RESTORE_SECONDS" ]; then md_wall="${RESTORE_SECONDS}s"; else md_wall="n/a"; fi
@@ -2327,7 +2481,7 @@ write_history_record() {
     local target=$1 line temp_dir
     temp_dir=$(dirname -- "$target")
     mkdir -p -- "$temp_dir" || return 1
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"status":%s,"exit_code":%s,"mode":%s,"backup_base":%s,"backup_sha256":%s,"backup_encryption":%s,"backup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"rpo_ok":%s,"restore_requested":%s,"restore_performed":%s,"restore_verified":%s,"restore_source":%s,"restore_seconds":%s,"rto_seconds":%s,"restore_verification_mode":%s,"restore_temp_clean":%s,"local_complete_sets":%s,"offsite_complete_sets":%s,"warnings":%s,"errors":%s}' \
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"status":%s,"exit_code":%s,"mode":%s,"backup_base":%s,"backup_sha256":%s,"backup_encryption":%s,"mac_alg":%s,"mac_key_source":%s,"mac_key_id":%s,"authenticated":%s,"backup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"rpo_ok":%s,"restore_requested":%s,"restore_performed":%s,"restore_verified":%s,"restore_source":%s,"restore_seconds":%s,"rto_seconds":%s,"restore_verification_mode":%s,"restore_temp_clean":%s,"local_complete_sets":%s,"offsite_complete_sets":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_q "$STATUS")" \
@@ -2336,6 +2490,10 @@ write_history_record() {
         "$(json_nullable_q "$PRIMARY_BASE")" \
         "$(json_nullable_q "$PRIMARY_SHA256")" \
         "$(json_nullable_q "$PRIMARY_ENCRYPTION")" \
+        "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$MAC_ALG" || true)")" \
+        "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$PRIMARY_MAC_KEY_SOURCE" || true)")" \
+        "$(json_nullable_q "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf '%s' "$PRIMARY_MAC_KEY_ID" || true)")" \
+        "$(json_b "$([ "$PRIMARY_ENCRYPTED" -eq 1 ] && printf 1 || printf 0)")" \
         "$(json_nullable_num "$AGE_SECONDS")" \
         "$(json_nullable_num "$AGE_SECONDS")" \
         "$MAX_AGE_SECONDS" \

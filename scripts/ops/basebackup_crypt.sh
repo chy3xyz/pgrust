@@ -26,11 +26,17 @@ umask 077
 SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 HMAC_HELPER="$SCRIPT_DIR/hmac_sha256_file.pl"
+# shellcheck source=scripts/ops/mac_key_lib.sh
+. "$SCRIPT_DIR/mac_key_lib.sh"
 MANIFEST_NAME=basebackup-manifest.tsv
 IMMUTABLE_MANIFEST_NAME='immutable-manifest.tsv'
 OBJECT_NAME=basebackup.tar.enc
 MANIFEST_FORMAT=pgrust-basebackup-manifest-v2
+MANIFEST_FORMAT_V3=pgrust-basebackup-manifest-v3
 IMMUTABLE_MANIFEST_FORMAT=pgrust-basebackup-immutable-manifest-v2
+IMMUTABLE_MANIFEST_FORMAT_V3=pgrust-basebackup-immutable-manifest-v3
+MANIFEST_FORMAT_ACTIVE=""
+IMMUTABLE_MANIFEST_FORMAT_ACTIVE=""
 MAC_ALG=hmac-sha256
 ENC_MODE=openssl-aes-256-cbc
 KEY_ID=none
@@ -54,6 +60,11 @@ PASSWORD_FILE_ARG_SET=0
 BACKUP_DIR=${BASEBACKUP_DIR:-}
 LABEL=${BASEBACKUP_LABEL:-}
 PASSPHRASE_FILE=${BASEBACKUP_PASSPHRASE_FILE:-}
+MAC_KEY_FILE=${BASEBACKUP_MAC_KEY_FILE:-}
+MAC_KMS_UNWRAP_COMMAND=${BASEBACKUP_MAC_KMS_UNWRAP_COMMAND:-}
+MAC_KMS_ENVELOPE_FILE=${BASEBACKUP_MAC_KMS_ENVELOPE_FILE:-}
+MAC_KEY_ID_OPT=${BASEBACKUP_MAC_KEY_ID:-}
+MAC_KEY_ID_ARG_SET=0
 OFFSITE_DIR=${BASEBACKUP_OFFSITE_DIR:-}
 OFFSITE_IMMUTABLE=${BASEBACKUP_OFFSITE_IMMUTABLE:-0}
 OFFSITE_CHATTR=${BASEBACKUP_OFFSITE_CHATTR:-0}
@@ -88,6 +99,8 @@ M_KEY=""
 M_STATUS=""
 M_MAC_ALG=""
 M_CMAC=""
+M_MAC_SOURCE=""
+M_MAC_ID=""
 I_COUNT=0
 I_VERIFIED=""
 I_LABEL=""
@@ -99,12 +112,16 @@ I_KEY=""
 I_MODE=""
 I_MAC_ALG=""
 I_CMAC=""
+I_MAC_SOURCE=""
+I_MAC_ID=""
 I_RECORD_EXISTS=0
 SRC_OBJ=""
 SRC_PSHA=""
 SRC_PBYTES=""
 SRC_BLSHA=""
 SRC_MAC_ALG=""
+SRC_MAC_SOURCE=""
+SRC_MAC_ID=""
 SRC_FROM_OFFSITE=0
 
 usage() {
@@ -132,6 +149,27 @@ Common options:
                           (e.g. mode 0600). Required for backup, restore and
                           verify (MAC recomputation). The value is never
                           printed, passed in argv, or stored in manifests/logs.
+  --mac-key-file FILE     Optional independent MAC key file (raw >=32 bytes,
+                          regular non-symlink, owner-only mode such as 0600;
+                          or BASEBACKUP_MAC_KEY_FILE), mutually exclusive with
+                          --mac-kms-unwrap-command. When set, manifests use v3
+                          formats and append mac_key_source/mac_key_id columns
+                          with the domain-separated W230 MAC; derived-MAC keeps
+                          v2 compatibility. Wrong/missing key source fails
+                          closed. Key bytes never enter argv/logs/manifests.
+  --mac-kms-unwrap-command CMD
+                          Optional operator KMS/HSM unwrap hook for the
+                          independent MAC key (or
+                          BASEBACKUP_MAC_KMS_UNWRAP_COMMAND): optional envelope
+                          bytes on stdin, raw >=32-byte key on stdout, env
+                          MAC_KEY_ID set, stderr suppressed; output kept only
+                          in a private 0600 temp file.
+  --mac-kms-envelope-file FILE
+                          Optional envelope bytes for the MAC key unwrap hook.
+  --mac-key-id ID         Optional MAC key identifier
+                          [A-Za-z0-9._:@-]+ (or BASEBACKUP_MAC_KEY_ID) recorded
+                          as mac_key_id and exported as MAC_KEY_ID to the hook;
+                          when omitted uses fingerprint sha256:<16 hex>.
   --offsite-dir DIR       Verified replication/fallback directory (or
                           BASEBACKUP_OFFSITE_DIR). Must differ from
                           --backup-dir and not be a symlink. Layout mirrors
@@ -274,6 +312,8 @@ verify / --verify-backup:
 
 Environment: PG_BIN, PGHOST, PGPORT, PGUSER, PGPASSWORD, PGPASSFILE,
 BASEBACKUP_DIR, BASEBACKUP_LABEL, BASEBACKUP_PASSPHRASE_FILE,
+BASEBACKUP_MAC_KEY_FILE, BASEBACKUP_MAC_KMS_UNWRAP_COMMAND,
+BASEBACKUP_MAC_KMS_ENVELOPE_FILE, BASEBACKUP_MAC_KEY_ID,
 BASEBACKUP_OFFSITE_DIR, BASEBACKUP_OFFSITE_IMMUTABLE,
 BASEBACKUP_OFFSITE_CHATTR, BASEBACKUP_CHECKPOINT, BASEBACKUP_WAL_METHOD,
 OPENSSL_BIN are honored.
@@ -281,12 +321,14 @@ OPENSSL_BIN are honored.
 Limits (honest scope):
   - Passphrase-only OpenSSL AES-256-CBC + salted PBKDF2-HMAC-SHA256
     (200000 iterations) with encrypt-then-MAC HMAC-SHA256 (mac_alg and
-    ciphertext_mac in manifests, MAC key derived from the same passphrase
-    file via HMAC-SHA256 domain separation); no AEAD/GCM, no separate KMS/HSM
-    MAC key, no KMS/HSM hook (--kms-* options are refused), and no automatic
-    key rotation/re-encryption. Legacy unauthenticated manifests are refused.
-    Store the passphrase and its backup separately; losing it makes the base
-    backup unrecoverable.
+    ciphertext_mac in manifests; default MAC key derived from the same
+    passphrase file via HMAC-SHA256 domain separation, optional independent
+    MAC key file or operator KMS/HSM unwrap hook via W230 v3 manifests); no
+    AEAD/GCM, no built-in external KMS/HSM client, no KMS/HSM hook for the
+    data-encryption key (--kms-* options are refused), and no automatic key
+    rotation/re-encryption. Legacy unauthenticated manifests are refused.
+    Store the passphrase and MAC key files separately; losing them makes the
+    base backup unrecoverable.
   - Offsite mode is a local second directory with mode-0444 objects and
     append-only local manifests (optional `chattr +i`); it is NOT cloud
     object-lock/WORM storage or remote transport. Retention, scheduling,
@@ -341,6 +383,9 @@ cleanup() {
     fi
     if [ -n "${STAGING_DIR:-}" ] && [ -e "$STAGING_DIR" ]; then
         rm -rf -- "$STAGING_DIR"
+    fi
+    if [ -n "${MAC_KEY_TMP_DIR:-}" ] && [ -d "$MAC_KEY_TMP_DIR" ]; then
+        rm -rf -- "$MAC_KEY_TMP_DIR"
     fi
     if [ "$status" -ne 0 ] && [ -n "${PUBLISHED_OBJECT:-}" ] && [ -e "$PUBLISHED_OBJECT" ]; then
         rm -f -- "$PUBLISHED_OBJECT"
@@ -413,8 +458,12 @@ is_mac_hex() {
 }
 
 basebackup_mac_context() {
-    local recorded=$1 label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11}
-    printf 'pgrust-basebackup-mac-v2\n'
+    local recorded=$1 label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11} key_source=${12:-} key_id=${13:-}
+    if [ -n "$key_source" ]; then
+        printf 'pgrust-basebackup-mac-v3\n'
+    else
+        printf 'pgrust-basebackup-mac-v2\n'
+    fi
     printf 'recorded_at_utc=%s\n' "$recorded"
     printf 'backup_label=%s\n' "$label"
     printf 'stored_name=%s\n' "$stored"
@@ -427,26 +476,60 @@ basebackup_mac_context() {
     printf 'key_id=%s\n' "$key"
     printf 'status=%s\n' "$status"
     printf 'mac_alg=%s\n' "$MAC_ALG"
+    if [ -n "$key_source" ]; then
+        printf 'mac_key_source=%s\n' "$key_source"
+        printf 'mac_key_id=%s\n' "$key_id"
+    fi
 }
 
 compute_basebackup_mac() {
     # $1=data file; context is read from stdin
     local data=$1
     resolve_hmac_helper
-    perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file -
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        [ -n "$MAC_KEY_RESOLVED_PATH" ] && [ -f "$MAC_KEY_RESOLVED_PATH" ] && [ -r "$MAC_KEY_RESOLVED_PATH" ] \
+            || die "resolved independent MAC key material is missing or unreadable"
+        perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" --data "$data" --context-file -
+    else
+        perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file -
+    fi
 }
 
 verify_basebackup_mac() {
-    # $1=data path, $2 label, rest=context fields (recorded label stored psha pbytes blsha csha cbytes enc key status mac_alg cmac)
+    # $1=data path, $2 label, rest=context fields (recorded label stored psha pbytes blsha csha cbytes enc key status mac_alg cmac source_field id_field)
     local data=$1 name=$2
     shift 2
-    local recorded=$1 r_label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11} mac_alg=${12} cmac=${13}
+    local recorded=$1 r_label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11} mac_alg=${12} cmac=${13} key_source_field=${14:-} key_id_field=${15:-}
+    local rec_source rec_id
     [ "$mac_alg" = "$MAC_ALG" ] || die "missing/unsupported mac_alg for '$name' in basebackup manifest (expected $MAC_ALG)"
     is_mac_hex "$cmac" || die "missing/invalid ciphertext_mac for '$name' in basebackup manifest (expected 64 hex)"
+    if [ -n "$key_source_field" ]; then
+        mac_key_validate_meta "$key_source_field" "$key_id_field" || die "$MAC_KEY_ERROR for '$name'"
+        rec_source=$MAC_KEY_META_SOURCE
+        rec_id=$MAC_KEY_META_ID
+    else
+        rec_source=derived
+        rec_id=none
+    fi
+    if [ "$rec_source" != "$MAC_KEY_RESOLVED_SOURCE" ]; then
+        die "MAC key source mismatch for '$name': manifest mac_key_source=$rec_source but configured=$MAC_KEY_RESOLVED_SOURCE"
+    fi
+    if [ "$rec_source" = independent ] && [ "$rec_id" != "$MAC_KEY_RESOLVED_ID" ]; then
+        die "MAC key id mismatch for '$name': manifest mac_key_id=$rec_id configured=$MAC_KEY_RESOLVED_ID"
+    fi
     resolve_hmac_helper
-    if ! basebackup_mac_context "$recorded" "$r_label" "$stored" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status" \
-        | perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
-        die "ciphertext MAC verification failed for '$name' (wrong passphrase or tampered ciphertext/manifest)"
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        [ -n "$MAC_KEY_RESOLVED_PATH" ] && [ -f "$MAC_KEY_RESOLVED_PATH" ] && [ -r "$MAC_KEY_RESOLVED_PATH" ] \
+            || die "resolved independent MAC key material is missing or unreadable for '$name'"
+        if ! basebackup_mac_context "$recorded" "$r_label" "$stored" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status" "$key_source_field" "$key_id_field" \
+            | perl "$HMAC_HELPER" --mac-key-file "$MAC_KEY_RESOLVED_PATH" --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+            die "ciphertext MAC verification failed for '$name' (wrong MAC key or tampered ciphertext/manifest)"
+        fi
+    else
+        if ! basebackup_mac_context "$recorded" "$r_label" "$stored" "$psha" "$pbytes" "$blsha" "$csha" "$cbytes" "$enc" "$key" "$status" "$key_source_field" "$key_id_field" \
+            | perl "$HMAC_HELPER" --key-file "$PASSPHRASE_FILE" --key-mode passphrase --data "$data" --context-file - --check "$cmac" >/dev/null 2>&1; then
+            die "ciphertext MAC verification failed for '$name' (wrong passphrase or tampered ciphertext/manifest)"
+        fi
     fi
 }
 
@@ -657,7 +740,7 @@ prepare_writable_dir() {
 }
 
 validate_record_fields() {
-    local recorded=$1 label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11} mac_alg=${12} cmac=${13}
+    local recorded=$1 label=$2 stored=$3 psha=$4 pbytes=$5 blsha=$6 csha=$7 cbytes=$8 enc=$9 key=${10} status=${11} mac_alg=${12} cmac=${13} key_source_field=${14:-} key_id_field=${15:-}
     validate_timestamp "$recorded" "recorded_at_utc"
     validate_label "$label"
     if [ "$stored" != "$OBJECT_NAME" ]; then
@@ -686,11 +769,17 @@ validate_record_fields() {
     if ! is_mac_hex "$cmac"; then
         die "missing/invalid ciphertext_mac in basebackup manifest for '$label' (expected 64 hex)"
     fi
+    if [ -n "$key_source_field" ] || [ -n "$key_id_field" ]; then
+        if [ -z "$key_source_field" ] || [ -z "$key_id_field" ]; then
+            die "incomplete mac_key_source/mac_key_id fields in basebackup manifest for '$label'"
+        fi
+        mac_key_validate_meta "$key_source_field" "$key_id_field" || die "$MAC_KEY_ERROR in basebackup manifest for '$label'"
+    fi
 }
 
 parse_manifest() {
     local manifest=$1 expected_label=${2:-}
-    local tab=$'\t' re line line_no=0 first_line
+    local tab=$'\t' re re_v3 line line_no=0 first_line
     if [ -L "$manifest" ]; then
         die "basebackup manifest is a symlink: $manifest"
     fi
@@ -701,20 +790,35 @@ parse_manifest() {
         die "basebackup manifest is not a regular readable file: $manifest"
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=$MANIFEST_FORMAT" ]; then
-        die "invalid basebackup manifest header (expected '# format=$MANIFEST_FORMAT'): $manifest"
-    fi
+    case "$first_line" in
+        "# format=$MANIFEST_FORMAT")
+            MANIFEST_FORMAT_ACTIVE=$MANIFEST_FORMAT
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        "# format=$MANIFEST_FORMAT_V3")
+            MANIFEST_FORMAT_ACTIVE=$MANIFEST_FORMAT_V3
+            re_v3="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        *)
+            die "invalid basebackup manifest header (expected '# format=$MANIFEST_FORMAT' or '# format=$MANIFEST_FORMAT_V3'): $manifest"
+            ;;
+    esac
     M_COUNT=0
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([0-9a-fA-F]{64})${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
             ''|'#'*) continue ;;
         esac
-        if [[ ! "$line" =~ $re ]]; then
-            die "invalid basebackup manifest record at line $line_no: $manifest"
+        if [ "$MANIFEST_FORMAT_ACTIVE" = "$MANIFEST_FORMAT_V3" ]; then
+            if [[ ! "$line" =~ $re_v3 ]]; then
+                die "invalid basebackup manifest record at line $line_no: $manifest"
+            fi
+        else
+            if [[ ! "$line" =~ $re ]]; then
+                die "invalid basebackup manifest record at line $line_no: $manifest"
+            fi
         fi
-        local f_recorded f_label f_stored f_psha f_pbytes f_blsha f_csha f_cbytes f_enc f_key f_status f_mac_alg f_cmac
+        local f_recorded f_label f_stored f_psha f_pbytes f_blsha f_csha f_cbytes f_enc f_key f_status f_mac_alg f_cmac f_source f_id
         f_recorded=${BASH_REMATCH[1]}
         f_label=${BASH_REMATCH[2]}
         f_stored=${BASH_REMATCH[3]}
@@ -728,7 +832,14 @@ parse_manifest() {
         f_status=${BASH_REMATCH[11]}
         f_mac_alg=${BASH_REMATCH[12]}
         f_cmac=$(lower_hex "${BASH_REMATCH[13]}")
-        validate_record_fields "$f_recorded" "$f_label" "$f_stored" "$f_psha" "$f_pbytes" "$f_blsha" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status" "$f_mac_alg" "$f_cmac"
+        if [ "$MANIFEST_FORMAT_ACTIVE" = "$MANIFEST_FORMAT_V3" ]; then
+            f_source=${BASH_REMATCH[14]}
+            f_id=${BASH_REMATCH[15]}
+        else
+            f_source=""
+            f_id=""
+        fi
+        validate_record_fields "$f_recorded" "$f_label" "$f_stored" "$f_psha" "$f_pbytes" "$f_blsha" "$f_csha" "$f_cbytes" "$f_enc" "$f_key" "$f_status" "$f_mac_alg" "$f_cmac" "$f_source" "$f_id"
         if [ -n "$expected_label" ] && [ "$f_label" != "$expected_label" ]; then
             die "basebackup manifest record label '$f_label' does not match expected '$expected_label': $manifest"
         fi
@@ -749,6 +860,8 @@ parse_manifest() {
         M_STATUS=$f_status
         M_MAC_ALG=$f_mac_alg
         M_CMAC=$f_cmac
+        M_MAC_SOURCE=$f_source
+        M_MAC_ID=$f_id
     done < "$manifest"
     if [ "$M_COUNT" -ne 1 ]; then
         die "basebackup manifest must contain exactly one record (found $M_COUNT): $manifest"
@@ -769,11 +882,20 @@ parse_immutable_manifest() {
         die "immutable basebackup manifest is not a regular readable file: $manifest"
     fi
     IFS= read -r first_line < "$manifest" || true
-    if [ "$first_line" != "# format=$IMMUTABLE_MANIFEST_FORMAT" ]; then
-        die "invalid immutable basebackup manifest header (expected '# format=$IMMUTABLE_MANIFEST_FORMAT'): $manifest"
-    fi
+    case "$first_line" in
+        "# format=$IMMUTABLE_MANIFEST_FORMAT")
+            IMMUTABLE_MANIFEST_FORMAT_ACTIVE=$IMMUTABLE_MANIFEST_FORMAT
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}(0?[0-7]{3,4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        "# format=$IMMUTABLE_MANIFEST_FORMAT_V3")
+            IMMUTABLE_MANIFEST_FORMAT_ACTIVE=$IMMUTABLE_MANIFEST_FORMAT_V3
+            re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}(0?[0-7]{3,4})${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)$"
+            ;;
+        *)
+            die "invalid immutable basebackup manifest header (expected '# format=$IMMUTABLE_MANIFEST_FORMAT' or '# format=$IMMUTABLE_MANIFEST_FORMAT_V3'): $manifest"
+            ;;
+    esac
     I_COUNT=0
-    re="^([^${tab}]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}([0-9a-fA-F]{64})${tab}([0-9]+)${tab}([^${tab}]+)${tab}([^${tab}]+)${tab}(0?[0-7]{3,4})${tab}([^${tab}]+)${tab}([^${tab}]+)$"
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no + 1))
         case "$line" in
@@ -782,7 +904,7 @@ parse_immutable_manifest() {
         if [[ ! "$line" =~ $re ]]; then
             die "invalid immutable basebackup manifest record at line $line_no: $manifest"
         fi
-        local f_verified f_label f_stored f_csha f_cbytes f_enc f_key f_mode f_mac_alg f_cmac
+        local f_verified f_label f_stored f_csha f_cbytes f_enc f_key f_mode f_mac_alg f_cmac f_source f_id
         f_verified=${BASH_REMATCH[1]}
         f_label=${BASH_REMATCH[2]}
         f_stored=${BASH_REMATCH[3]}
@@ -793,6 +915,13 @@ parse_immutable_manifest() {
         f_mode=${BASH_REMATCH[8]}
         f_mac_alg=${BASH_REMATCH[9]}
         f_cmac=$(lower_hex "${BASH_REMATCH[10]}")
+        if [ "$IMMUTABLE_MANIFEST_FORMAT_ACTIVE" = "$IMMUTABLE_MANIFEST_FORMAT_V3" ]; then
+            f_source=${BASH_REMATCH[11]}
+            f_id=${BASH_REMATCH[12]}
+        else
+            f_source=""
+            f_id=""
+        fi
         validate_timestamp "$f_verified" "verified_at_utc"
         validate_label "$f_label"
         if [ -n "$expected_label" ] && [ "$f_label" != "$expected_label" ]; then
@@ -806,6 +935,9 @@ parse_immutable_manifest() {
         fi
         if [ "$f_mac_alg" != "$MAC_ALG" ] || ! is_mac_hex "$f_cmac"; then
             die "missing/invalid mac_alg or ciphertext_mac in immutable basebackup manifest for '$f_label'"
+        fi
+        if [ -n "$f_source" ] || [ -n "$f_id" ]; then
+            mac_key_validate_meta "$f_source" "$f_id" || die "$MAC_KEY_ERROR in immutable basebackup manifest for '$f_label'"
         fi
         if mode_has_write_bits "$f_mode"; then
             die "immutable manifest record has write bits (mode $f_mode) for '$f_label'"
@@ -824,6 +956,8 @@ parse_immutable_manifest() {
         I_MODE=$f_mode
         I_MAC_ALG=$f_mac_alg
         I_CMAC=$f_cmac
+        I_MAC_SOURCE=$f_source
+        I_MAC_ID=$f_id
     done < "$manifest"
     if [ "$I_COUNT" -ne 1 ]; then
         die "immutable basebackup manifest must contain exactly one record (found $I_COUNT): $manifest"
@@ -831,13 +965,20 @@ parse_immutable_manifest() {
 }
 
 manifest_record_line() {
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
-        "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" \
-        "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC"
+    if [ -n "$M_MAC_SOURCE" ] || [ -n "$M_MAC_ID" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+            "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" \
+            "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC" \
+            "$M_MAC_SOURCE" "$M_MAC_ID"
+    else
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+            "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" \
+            "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC"
+    fi
 }
 
 write_manifest_new() {
-    local dir=$1 manifest=$2 line=$3 tmp
+    local dir=$1 manifest=$2 line=$3 tmp line_fields
     if [ -L "$manifest" ]; then
         die "manifest is a symlink: $manifest"
     fi
@@ -845,9 +986,17 @@ write_manifest_new() {
         die "manifest already exists (refusing to overwrite): $manifest"
     fi
     tmp=$(mktemp "$dir/.${MANIFEST_NAME}.new.XXXXXX") || die "cannot create temporary manifest in $dir"
+    IFS=$'\t' read -r -a line_fields <<< "$line"
     {
-        printf '# format=%s\n' "$MANIFEST_FORMAT"
-        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
+        if [ "${#line_fields[@]}" -eq 15 ]; then
+            printf '# format=%s\n' "$MANIFEST_FORMAT_V3"
+            printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\tmac_key_source\tmac_key_id\n'
+        elif [ "${#line_fields[@]}" -eq 13 ]; then
+            printf '# format=%s\n' "$MANIFEST_FORMAT"
+            printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\n'
+        else
+            die "internal error: unexpected basebackup manifest record field count ${#line_fields[@]}"
+        fi
         printf '%s\n' "$line"
     } > "$tmp" || die "cannot write temporary manifest: $tmp"
     chmod 600 "$tmp" 2>/dev/null || true
@@ -917,7 +1066,7 @@ verify_local_label() {
     if [ "$actual_bytes" != "$M_CBYTES" ]; then
         die "ciphertext bytes mismatch for '$label': manifest=$M_CBYTES actual=$actual_bytes"
     fi
-    verify_basebackup_mac "$obj" "$label" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC"
+    verify_basebackup_mac "$obj" "$label" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC" "$M_MAC_SOURCE" "$M_MAC_ID"
 }
 
 verify_offsite_label() {
@@ -958,49 +1107,76 @@ verify_offsite_label() {
     if [ "$actual_bytes" != "$M_CBYTES" ]; then
         die "offsite ciphertext bytes mismatch for '$label': manifest=$M_CBYTES actual=$actual_bytes"
     fi
-    verify_basebackup_mac "$obj" "$label" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC"
+    verify_basebackup_mac "$obj" "$label" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC" "$M_MAC_SOURCE" "$M_MAC_ID"
     if [ "$immutable_mode" -eq 1 ]; then
         parse_immutable_manifest "$label_dir" "$label"
         if [ -z "$I_VERIFIED" ]; then
             die "immutable basebackup manifest missing verified_at_utc for '$label'"
         fi
-        if [ "$I_LABEL" != "$label" ] || [ "$I_STORED" != "$M_STORED" ] || [ "$I_CSHA" != "$M_CSHA" ] || [ "$I_CBYTES" != "$M_CBYTES" ] || [ "$I_ENC" != "$M_ENC" ] || [ "$I_KEY" != "$M_KEY" ] || [ "$I_MAC_ALG" != "$M_MAC_ALG" ] || [ "$I_CMAC" != "$M_CMAC" ]; then
+        if [ "$I_LABEL" != "$label" ] || [ "$I_STORED" != "$M_STORED" ] || [ "$I_CSHA" != "$M_CSHA" ] || [ "$I_CBYTES" != "$M_CBYTES" ] || [ "$I_ENC" != "$M_ENC" ] || [ "$I_KEY" != "$M_KEY" ] || [ "$I_MAC_ALG" != "$M_MAC_ALG" ] || [ "$I_CMAC" != "$M_CMAC" ] || [ "$I_MAC_SOURCE" != "$M_MAC_SOURCE" ] || [ "$I_MAC_ID" != "$M_MAC_ID" ]; then
             die "immutable basebackup manifest record does not match offsite manifest for '$label'"
         fi
     fi
 }
 
 immutable_precheck_conflict() {
-    local label_dir=$1 label=$2 csha=$3 cbytes=$4 enc=$5 key=$6 mac_alg=${7:-} cmac=${8:-}
+    local label_dir=$1 label=$2 csha=$3 cbytes=$4 enc=$5 key=$6 mac_alg=${7:-} cmac=${8:-} source=${9:-} id=${10:-}
     local manifest="$label_dir/$IMMUTABLE_MANIFEST_NAME"
+    local existing_source existing_id
     I_RECORD_EXISTS=0
     if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
         return 0
     fi
+    IMMUTABLE_MANIFEST_FORMAT_ACTIVE=""
     parse_immutable_manifest "$label_dir" "$label"
-    if [ "$I_CSHA" != "$csha" ] || [ "$I_CBYTES" != "$cbytes" ] || [ "$I_ENC" != "$enc" ] || [ "$I_KEY" != "$key" ] || [ "$I_MAC_ALG" != "$mac_alg" ] || [ "$I_CMAC" != "$(lower_hex "$cmac")" ] || mode_has_write_bits "$I_MODE"; then
+    existing_source=$I_MAC_SOURCE
+    existing_id=$I_MAC_ID
+    if [ "$IMMUTABLE_MANIFEST_FORMAT_ACTIVE" = "$IMMUTABLE_MANIFEST_FORMAT" ]; then
+        existing_source=""
+        existing_id=""
+    fi
+    if [ "$I_CSHA" != "$csha" ] || [ "$I_CBYTES" != "$cbytes" ] || [ "$I_ENC" != "$enc" ] || [ "$I_KEY" != "$key" ] || [ "$I_MAC_ALG" != "$mac_alg" ] || [ "$I_CMAC" != "$(lower_hex "$cmac")" ] || [ "$existing_source" != "$source" ] || [ "$existing_id" != "$id" ] || mode_has_write_bits "$I_MODE"; then
         die "conflicting immutable basebackup manifest record for '$label' (stored object sha256=$I_CSHA bytes=$I_CBYTES); refusing to overwrite immutable record"
     fi
     I_RECORD_EXISTS=1
 }
 
 immutable_append_record() {
-    local dir=$1 label=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7 mode=$8 mac_alg=$9 cmac=${10}
-    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at
+    local dir=$1 label=$2 stored=$3 csha=$4 cbytes=$5 enc=$6 key=$7 mode=$8 mac_alg=$9 cmac=${10} source=${11:-} id=${12:-}
+    local manifest="$dir/$IMMUTABLE_MANIFEST_NAME" verified_at existing_fmt
     if [ -L "$manifest" ]; then
         die "immutable basebackup manifest is a symlink: $manifest"
     fi
     if [ ! -e "$manifest" ]; then
-        {
-            printf '# format=%s\n' "$IMMUTABLE_MANIFEST_FORMAT"
-            printf '# verified_at_utc\tbackup_label\tstored_name\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tmode\tmac_alg\tciphertext_mac\n'
-        } > "$manifest" || die "cannot create immutable basebackup manifest: $manifest"
+        if [ -n "$source" ] || [ -n "$id" ]; then
+            {
+                printf '# format=%s\n' "$IMMUTABLE_MANIFEST_FORMAT_V3"
+                printf '# verified_at_utc\tbackup_label\tstored_name\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tmode\tmac_alg\tciphertext_mac\tmac_key_source\tmac_key_id\n'
+            } > "$manifest" || die "cannot create immutable basebackup manifest: $manifest"
+        else
+            {
+                printf '# format=%s\n' "$IMMUTABLE_MANIFEST_FORMAT"
+                printf '# verified_at_utc\tbackup_label\tstored_name\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tmode\tmac_alg\tciphertext_mac\n'
+            } > "$manifest" || die "cannot create immutable basebackup manifest: $manifest"
+        fi
         chmod 600 "$manifest" 2>/dev/null || true
     fi
+    IFS= read -r existing_fmt < "$manifest" || true
     verified_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$verified_at" "$label" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
-        || die "cannot append immutable basebackup manifest record: $manifest"
+    if [ "$existing_fmt" = "# format=$IMMUTABLE_MANIFEST_FORMAT_V3" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$verified_at" "$label" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mode" "$mac_alg" "$cmac" "$source" "$id" >> "$manifest" \
+            || die "cannot append immutable basebackup manifest record: $manifest"
+    elif [ "$existing_fmt" = "# format=$IMMUTABLE_MANIFEST_FORMAT" ]; then
+        if [ -n "$source" ] || [ -n "$id" ]; then
+            die "existing immutable basebackup manifest uses '$IMMUTABLE_MANIFEST_FORMAT' without MAC key source/id columns; cannot append independent MAC-key record: $manifest"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$verified_at" "$label" "$stored" "$csha" "$cbytes" "$enc" "$key" "$mode" "$mac_alg" "$cmac" >> "$manifest" \
+            || die "cannot append immutable basebackup manifest record: $manifest"
+    else
+        die "invalid immutable basebackup manifest header: $manifest"
+    fi
     fsync_path "$manifest" || die "failed to fsync immutable basebackup manifest: $manifest"
     fsync_path "$dir" || die "failed to fsync offsite directory after immutable manifest append: $dir"
 }
@@ -1094,14 +1270,14 @@ offsite_copy_verified() {
 }
 
 cross_check_local_offsite_record() {
-    local label=$1 l_rec=$2 l_lab=$3 l_st=$4 l_ps=$5 l_pb=$6 l_bl=$7 l_cs=$8 l_cb=$9 l_en=${10} l_ke=${11} l_sta=${12} l_mac_alg=${13} l_cmac=${14}
-    if [ "$l_lab" != "$M_LABEL" ] || [ "$l_st" != "$M_STORED" ] || [ "$l_ps" != "$M_PSHA" ] || [ "$l_pb" != "$M_PBYTES" ] || [ "$l_bl" != "$M_BLSHA" ] || [ "$l_cs" != "$M_CSHA" ] || [ "$l_cb" != "$M_CBYTES" ] || [ "$l_en" != "$M_ENC" ] || [ "$l_ke" != "$M_KEY" ] || [ "$l_sta" != "$M_STATUS" ] || [ "$l_rec" != "$M_RECORDED" ] || [ "$l_mac_alg" != "$M_MAC_ALG" ] || [ "$l_cmac" != "$M_CMAC" ]; then
+    local label=$1 l_rec=$2 l_lab=$3 l_st=$4 l_ps=$5 l_pb=$6 l_bl=$7 l_cs=$8 l_cb=$9 l_en=${10} l_ke=${11} l_sta=${12} l_mac_alg=${13} l_cmac=${14} l_source=${15:-} l_id=${16:-}
+    if [ "$l_lab" != "$M_LABEL" ] || [ "$l_st" != "$M_STORED" ] || [ "$l_ps" != "$M_PSHA" ] || [ "$l_pb" != "$M_PBYTES" ] || [ "$l_bl" != "$M_BLSHA" ] || [ "$l_cs" != "$M_CSHA" ] || [ "$l_cb" != "$M_CBYTES" ] || [ "$l_en" != "$M_ENC" ] || [ "$l_ke" != "$M_KEY" ] || [ "$l_sta" != "$M_STATUS" ] || [ "$l_rec" != "$M_RECORDED" ] || [ "$l_mac_alg" != "$M_MAC_ALG" ] || [ "$l_cmac" != "$M_CMAC" ] || [ "$l_source" != "$M_MAC_SOURCE" ] || [ "$l_id" != "$M_MAC_ID" ]; then
         die "local and offsite basebackup manifests disagree for label '$label'"
     fi
 }
 
 publish_offsite() {
-    local label=$1 local_obj=$2 local_recorded=$3 local_label=$4 local_stored=$5 local_psha=$6 local_pbytes=$7 local_blsha=$8 local_csha=$9 local_cbytes=${10} local_enc=${11} local_key=${12} local_status=${13} local_mac_alg=${14} local_cmac=${15}
+    local label=$1 local_obj=$2 local_recorded=$3 local_label=$4 local_stored=$5 local_psha=$6 local_pbytes=$7 local_blsha=$8 local_csha=$9 local_cbytes=${10} local_enc=${11} local_key=${12} local_status=${13} local_mac_alg=${14} local_cmac=${15} local_source=${16:-} local_id=${17:-}
     local off_label_dir="$OFFSITE_CANON/$label"
     local line off_obj tmp actual mode
     line=$(manifest_record_line)
@@ -1109,15 +1285,20 @@ publish_offsite() {
 
     if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
         if [ -e "$off_label_dir/$IMMUTABLE_MANIFEST_NAME" ] || [ -L "$off_label_dir/$IMMUTABLE_MANIFEST_NAME" ]; then
-            immutable_precheck_conflict "$off_label_dir" "$label" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "$local_mac_alg" "$local_cmac"
+            immutable_precheck_conflict "$off_label_dir" "$label" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "$local_mac_alg" "$local_cmac" "$local_source" "$local_id"
         fi
     fi
     if [ -e "$off_label_dir/$MANIFEST_NAME" ] || [ -L "$off_label_dir/$MANIFEST_NAME" ]; then
         if [ -L "$off_label_dir/$MANIFEST_NAME" ]; then
             die "offsite manifest is a symlink: $off_label_dir/$MANIFEST_NAME"
         fi
+        local expected_fmt
+        if [ -n "$local_source" ] || [ -n "$local_id" ]; then expected_fmt=$MANIFEST_FORMAT_V3; else expected_fmt=$MANIFEST_FORMAT; fi
         parse_manifest "$off_label_dir/$MANIFEST_NAME" "$label"
-        cross_check_local_offsite_record "$label" "$local_recorded" "$local_label" "$local_stored" "$local_psha" "$local_pbytes" "$local_blsha" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "$local_status" "$local_mac_alg" "$local_cmac"
+        if [ "$MANIFEST_FORMAT_ACTIVE" != "$expected_fmt" ]; then
+            die "offsite basebackup manifest format '$MANIFEST_FORMAT_ACTIVE' does not match expected '$expected_fmt' for label '$label'"
+        fi
+        cross_check_local_offsite_record "$label" "$local_recorded" "$local_label" "$local_stored" "$local_psha" "$local_pbytes" "$local_blsha" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "$local_status" "$local_mac_alg" "$local_cmac" "$local_source" "$local_id"
     fi
     if [ -e "$off_label_dir" ] || [ -L "$off_label_dir" ]; then
         if [ -L "$off_label_dir" ]; then
@@ -1139,7 +1320,7 @@ publish_offsite() {
         ensure_readonly_file "$off_obj"
         fsync_path "$off_label_dir" || die "failed to fsync offsite label directory after chmod 0444"
         if [ "${I_RECORD_EXISTS:-0}" -eq 0 ]; then
-            immutable_append_record "$off_label_dir" "$label" "$local_stored" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "0444" "$local_mac_alg" "$local_cmac"
+            immutable_append_record "$off_label_dir" "$label" "$local_stored" "$local_csha" "$local_cbytes" "$local_enc" "$local_key" "0444" "$local_mac_alg" "$local_cmac" "$local_source" "$local_id"
         else
             info "immutable manifest record already present for $label; not appending duplicate"
         fi
@@ -1189,6 +1370,8 @@ backup_mode() {
     validate_passphrase_file "$PASSPHRASE_FILE"
     resolve_openssl
     resolve_hmac_helper
+    mac_key_resolve_create "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+        || die "$MAC_KEY_ERROR"
     pg_basebackup=$(resolve_tool pg_basebackup)
     check_pg_tool pg_basebackup "$pg_basebackup"
     pg_verifybackup=$(resolve_tool pg_verifybackup)
@@ -1229,7 +1412,7 @@ backup_mode() {
             die "label directory does not exist or is not a directory: $label_dir"
         fi
         verify_local_label "$BACKUP_CANON" "$LABEL"
-        local id_rec=$M_RECORDED id_lab=$M_LABEL id_st=$M_STORED id_ps=$M_PSHA id_pb=$M_PBYTES id_bl=$M_BLSHA id_cs=$M_CSHA id_cb=$M_CBYTES id_en=$M_ENC id_ke=$M_KEY id_sta=$M_STATUS id_ma=$M_MAC_ALG id_cm=$M_CMAC
+        local id_rec=$M_RECORDED id_lab=$M_LABEL id_st=$M_STORED id_ps=$M_PSHA id_pb=$M_PBYTES id_bl=$M_BLSHA id_cs=$M_CSHA id_cb=$M_CBYTES id_en=$M_ENC id_ke=$M_KEY id_sta=$M_STATUS id_ma=$M_MAC_ALG id_cm=$M_CMAC id_msource=$M_MAC_SOURCE id_mid=$M_MAC_ID
         if [ "$DRY_RUN" -eq 1 ]; then
             info "dry-run: validation OK (existing backup label '$LABEL' is valid and idempotent)"
             if [ -n "$OFFSITE_DIR" ]; then
@@ -1238,7 +1421,7 @@ backup_mode() {
                         die "offsite label directory is a symlink (refusing): $OFFSITE_CANON/$LABEL"
                     fi
                     verify_offsite_label "$OFFSITE_CANON" "$LABEL" "$OFFSITE_IMMUTABLE"
-                    cross_check_local_offsite_record "$LABEL" "$id_rec" "$id_lab" "$id_st" "$id_ps" "$id_pb" "$id_bl" "$id_cs" "$id_cb" "$id_en" "$id_ke" "$id_sta" "$id_ma" "$id_cm"
+                    cross_check_local_offsite_record "$LABEL" "$id_rec" "$id_lab" "$id_st" "$id_ps" "$id_pb" "$id_bl" "$id_cs" "$id_cb" "$id_en" "$id_ke" "$id_sta" "$id_ma" "$id_cm" "$id_msource" "$id_mid"
                 else
                     info "dry-run: would replicate verified backup to offsite directory: $OFFSITE_CANON/$LABEL"
                 fi
@@ -1246,7 +1429,7 @@ backup_mode() {
             return 0
         fi
         if [ -n "$OFFSITE_DIR" ]; then
-            publish_offsite "$LABEL" "$label_dir/$id_st" "$id_rec" "$id_lab" "$id_st" "$id_ps" "$id_pb" "$id_bl" "$id_cs" "$id_cb" "$id_en" "$id_ke" "$id_sta" "$id_ma" "$id_cm"
+            publish_offsite "$LABEL" "$label_dir/$id_st" "$id_rec" "$id_lab" "$id_st" "$id_ps" "$id_pb" "$id_bl" "$id_cs" "$id_cb" "$id_en" "$id_ke" "$id_sta" "$id_ma" "$id_cm" "$id_msource" "$id_mid"
         fi
         info "basebackup label '$LABEL' already present and valid; idempotent (no new backup)"
         return 0
@@ -1271,8 +1454,12 @@ backup_mode() {
         fi
         info "dry-run: validation OK"
         info "dry-run: would take pg_basebackup label=$LABEL into temp plaintext workdir, run pg_verifybackup, tar, and encrypt -> $label_dir/$OBJECT_NAME"
-        info "dry-run: encryption=$ENC_MODE cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST key_id=$KEY_ID mac_alg=$MAC_ALG (passphrase file configured, value not printed)"
-        info "dry-run: would publish $label_dir/$MANIFEST_NAME (format=$MANIFEST_FORMAT)"
+        info "dry-run: encryption=$ENC_MODE cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST key_id=$KEY_ID mac_alg=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID (passphrase file configured, value not printed)"
+        if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+            info "dry-run: would publish $label_dir/$MANIFEST_NAME (format=$MANIFEST_FORMAT_V3)"
+        else
+            info "dry-run: would publish $label_dir/$MANIFEST_NAME (format=$MANIFEST_FORMAT)"
+        fi
         if [ -n "$OFFSITE_DIR" ]; then
             info "dry-run: would replicate verified encrypted basebackup to offsite label directory: $OFFSITE_CANON/$LABEL"
             if [ "$OFFSITE_IMMUTABLE" -eq 1 ]; then
@@ -1382,7 +1569,14 @@ backup_mode() {
     M_KEY=$KEY_ID
     M_STATUS=$RECORD_STATUS
     M_MAC_ALG=$MAC_ALG
-    cipher_mac=$(basebackup_mac_context "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" \
+    if [ "$MAC_KEY_RESOLVED_SOURCE" = independent ]; then
+        M_MAC_SOURCE=independent
+        M_MAC_ID=$MAC_KEY_RESOLVED_ID
+    else
+        M_MAC_SOURCE=""
+        M_MAC_ID=""
+    fi
+    cipher_mac=$(basebackup_mac_context "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_SOURCE" "$M_MAC_ID" \
         | compute_basebackup_mac "$tmp") \
         || die "failed to compute ciphertext HMAC-SHA256; no base backup published"
     is_mac_hex "$cipher_mac" || die "HMAC helper returned invalid ciphertext MAC; no base backup published"
@@ -1416,10 +1610,10 @@ backup_mode() {
     write_manifest_new "$label_dir" "$manifest" "$record_line"
     PUBLISHED_OBJECT=""
     CREATED_LABEL_DIR=""
-    info "basebackup encrypted and published: $label_dir/$OBJECT_NAME (plaintext_tar_sha256=$plain_sha bytes=$plain_bytes ciphertext_sha256=$cipher_sha bytes=$cipher_bytes encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$MAC_ALG)"
+    info "basebackup encrypted and published: $label_dir/$OBJECT_NAME (plaintext_tar_sha256=$plain_sha bytes=$plain_bytes ciphertext_sha256=$cipher_sha bytes=$cipher_bytes encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$MAC_ALG mac_key_source=$MAC_KEY_RESOLVED_SOURCE mac_key_id=$MAC_KEY_RESOLVED_ID)"
 
     if [ -n "$OFFSITE_DIR" ]; then
-        publish_offsite "$LABEL" "$label_dir/$OBJECT_NAME" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC"
+        publish_offsite "$LABEL" "$label_dir/$OBJECT_NAME" "$M_RECORDED" "$M_LABEL" "$M_STORED" "$M_PSHA" "$M_PBYTES" "$M_BLSHA" "$M_CSHA" "$M_CBYTES" "$M_ENC" "$M_KEY" "$M_STATUS" "$M_MAC_ALG" "$M_CMAC" "$M_MAC_SOURCE" "$M_MAC_ID"
     fi
     info "backup complete: label=$LABEL stored_name=$OBJECT_NAME"
     return 0
@@ -1454,7 +1648,7 @@ resolve_restore_source() {
     local label=$1
     local local_root="" label_dir manifest obj
     local have_local_record=0
-    local l_rec l_lab l_st l_ps l_pb l_bl l_cs l_cb l_en l_ke l_sta l_ma l_cm
+    local l_rec l_lab l_st l_ps l_pb l_bl l_cs l_cb l_en l_ke l_sta l_ma l_cm l_msource l_mid
     local need_offsite=0 actual_sha actual_bytes
 
     if [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; then
@@ -1484,6 +1678,8 @@ resolve_restore_source() {
                 l_sta=$M_STATUS
                 l_ma=$M_MAC_ALG
                 l_cm=$M_CMAC
+                l_msource=$M_MAC_SOURCE
+                l_mid=$M_MAC_ID
                 have_local_record=1
                 obj="$label_dir/$l_st"
                 if [ -e "$obj" ] || [ -L "$obj" ]; then
@@ -1496,12 +1692,14 @@ resolve_restore_source() {
                     if [ "$actual_sha" != "$l_cs" ] || [ "$actual_bytes" != "$l_cb" ]; then
                         die "ciphertext sha256/bytes mismatch for '$label': manifest=$l_cs/$l_cb actual=$actual_sha/$actual_bytes"
                     fi
-                    verify_basebackup_mac "$obj" "$label" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm"
+                    verify_basebackup_mac "$obj" "$label" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm" "$l_msource" "$l_mid"
                     SRC_OBJ=$obj
                     SRC_PSHA=$l_ps
                     SRC_PBYTES=$l_pb
                     SRC_BLSHA=$l_bl
                     SRC_MAC_ALG=$l_ma
+                    SRC_MAC_SOURCE=${l_msource:-derived}
+                    SRC_MAC_ID=${l_mid:-none}
                     SRC_FROM_OFFSITE=0
                     return 0
                 fi
@@ -1528,13 +1726,15 @@ resolve_restore_source() {
     OFFSITE_CANON=$(resolve_existing_dir "$OFFSITE_DIR" "offsite directory")
     verify_offsite_label "$OFFSITE_CANON" "$label" "$OFFSITE_IMMUTABLE"
     if [ "$have_local_record" -eq 1 ]; then
-        cross_check_local_offsite_record "$label" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm"
+        cross_check_local_offsite_record "$label" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm" "$l_msource" "$l_mid"
     fi
     SRC_OBJ="$OFFSITE_CANON/$label/$M_STORED"
     SRC_PSHA=$M_PSHA
     SRC_PBYTES=$M_PBYTES
     SRC_BLSHA=$M_BLSHA
     SRC_MAC_ALG=$M_MAC_ALG
+    SRC_MAC_SOURCE=${M_MAC_SOURCE:-derived}
+    SRC_MAC_ID=${M_MAC_ID:-none}
     SRC_FROM_OFFSITE=1
 }
 
@@ -1548,6 +1748,8 @@ restore_mode() {
     validate_passphrase_file "$PASSPHRASE_FILE"
     resolve_openssl
     resolve_hmac_helper
+    mac_key_resolve_create "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+        || die "$MAC_KEY_ERROR"
     pg_verifybackup=$(resolve_tool pg_verifybackup)
     check_pg_tool pg_verifybackup "$pg_verifybackup"
 
@@ -1593,7 +1795,7 @@ restore_mode() {
     if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: validation OK"
         info "dry-run: would decrypt and restore label=$label into $target_final from $( [ "$SRC_FROM_OFFSITE" -eq 1 ] && printf 'offsite' || printf 'local' ) object ($SRC_OBJ)"
-        info "dry-run: plaintext_tar_sha256=$SRC_PSHA plaintext_tar_bytes=$SRC_PBYTES encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$SRC_MAC_ALG (passphrase file configured, MAC verified, value not printed)"
+        info "dry-run: plaintext_tar_sha256=$SRC_PSHA plaintext_tar_bytes=$SRC_PBYTES encryption=$ENC_MODE key_id=$KEY_ID mac_alg=$SRC_MAC_ALG mac_key_source=$SRC_MAC_SOURCE mac_key_id=$SRC_MAC_ID (passphrase file configured, MAC verified, value not printed)"
         return 0
     fi
 
@@ -1719,17 +1921,19 @@ restore_mode() {
     fi
     STAGING_DIR=""
     fsync_path "$parent_canon" || die "failed to fsync restore target parent directory"
-    info "basebackup restored: label=$label target=$target_final source=$( [ "$SRC_FROM_OFFSITE" -eq 1 ] && printf 'offsite' || printf 'local' ) (plaintext_tar_sha256=$SRC_PSHA bytes=$SRC_PBYTES mac_alg=$SRC_MAC_ALG)"
+    info "basebackup restored: label=$label target=$target_final source=$( [ "$SRC_FROM_OFFSITE" -eq 1 ] && printf 'offsite' || printf 'local' ) (plaintext_tar_sha256=$SRC_PSHA bytes=$SRC_PBYTES mac_alg=$SRC_MAC_ALG mac_key_source=$SRC_MAC_SOURCE mac_key_id=$SRC_MAC_ID)"
     return 0
 }
 
 verify_mode() {
     local backup_root off_root entry base count=0
-    local l_rec l_lab l_st l_ps l_pb l_bl l_cs l_cb l_en l_ke l_sta l_ma l_cm
+    local l_rec l_lab l_st l_ps l_pb l_bl l_cs l_cb l_en l_ke l_sta l_ma l_cm l_msource l_mid
     local labels="" off_labels=""
 
     validate_passphrase_file "$PASSPHRASE_FILE"
     resolve_hmac_helper
+    mac_key_resolve_create "$MAC_KEY_FILE" "$MAC_KMS_UNWRAP_COMMAND" "$MAC_KMS_ENVELOPE_FILE" "$MAC_KEY_ID_OPT" \
+        || die "$MAC_KEY_ERROR"
     backup_root=$(resolve_existing_dir "$BACKUP_DIR" "backup directory")
     if [ -n "$OFFSITE_DIR" ]; then
         off_root=$(resolve_existing_dir "$OFFSITE_DIR" "offsite directory")
@@ -1754,9 +1958,11 @@ verify_mode() {
         l_sta=$M_STATUS
         l_ma=$M_MAC_ALG
         l_cm=$M_CMAC
+        l_msource=$M_MAC_SOURCE
+        l_mid=$M_MAC_ID
         if [ -n "$OFFSITE_DIR" ]; then
             verify_offsite_label "$off_root" "$LABEL" "$OFFSITE_IMMUTABLE"
-            cross_check_local_offsite_record "$LABEL" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm"
+            cross_check_local_offsite_record "$LABEL" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm" "$l_msource" "$l_mid"
         fi
         if [ "$LIST_MODE" -eq 1 ]; then
             printf 'verified label=%s stored_name=%s ciphertext_bytes=%s\n' "$LABEL" "$OBJECT_NAME" "$l_cb"
@@ -1790,8 +1996,10 @@ verify_mode() {
             l_sta=$M_STATUS
             l_ma=$M_MAC_ALG
             l_cm=$M_CMAC
+            l_msource=$M_MAC_SOURCE
+            l_mid=$M_MAC_ID
             verify_offsite_label "$off_root" "$base" "$OFFSITE_IMMUTABLE"
-            cross_check_local_offsite_record "$base" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm"
+            cross_check_local_offsite_record "$base" "$l_rec" "$l_lab" "$l_st" "$l_ps" "$l_pb" "$l_bl" "$l_cs" "$l_cb" "$l_en" "$l_ke" "$l_sta" "$l_ma" "$l_cm" "$l_msource" "$l_mid"
         fi
         labels="${labels}${base}"$'\n'
         if [ "$LIST_MODE" -eq 1 ]; then
@@ -1934,6 +2142,44 @@ while [ $# -gt 0 ]; do
             PASSPHRASE_FILE=${1#*=}
             shift
             ;;
+        --mac-key-file)
+            need_value "$1" "$#"
+            MAC_KEY_FILE=$2
+            shift 2
+            ;;
+        --mac-key-file=*)
+            MAC_KEY_FILE=${1#*=}
+            shift
+            ;;
+        --mac-kms-unwrap-command)
+            need_value "$1" "$#"
+            MAC_KMS_UNWRAP_COMMAND=$2
+            shift 2
+            ;;
+        --mac-kms-unwrap-command=*)
+            MAC_KMS_UNWRAP_COMMAND=${1#*=}
+            shift
+            ;;
+        --mac-kms-envelope-file)
+            need_value "$1" "$#"
+            MAC_KMS_ENVELOPE_FILE=$2
+            shift 2
+            ;;
+        --mac-kms-envelope-file=*)
+            MAC_KMS_ENVELOPE_FILE=${1#*=}
+            shift
+            ;;
+        --mac-key-id)
+            need_value "$1" "$#"
+            MAC_KEY_ID_OPT=$2
+            MAC_KEY_ID_ARG_SET=1
+            shift 2
+            ;;
+        --mac-key-id=*)
+            MAC_KEY_ID_OPT=${1#*=}
+            MAC_KEY_ID_ARG_SET=1
+            shift
+            ;;
         --offsite-dir)
             need_value "$1" "$#"
             OFFSITE_DIR=$2
@@ -2029,6 +2275,15 @@ case "$OFFSITE_CHATTR" in
 esac
 
 [ -n "$MODE" ] || usage_error "missing subcommand (backup, restore, verify, or --verify-backup)"
+if [ -n "$MAC_KEY_FILE" ] && [ -n "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-key-file and --mac-kms-unwrap-command are mutually exclusive"
+fi
+if [ -n "$MAC_KMS_ENVELOPE_FILE" ] && [ -z "$MAC_KMS_UNWRAP_COMMAND" ]; then
+    usage_error "--mac-kms-envelope-file requires --mac-kms-unwrap-command"
+fi
+if [ "$MAC_KEY_ID_ARG_SET" -eq 1 ] || [ -n "$MAC_KEY_ID_OPT" ]; then
+    mac_key_validate_key_id "$MAC_KEY_ID_OPT" || usage_error "$MAC_KEY_ERROR"
+fi
 if [ "$OFFSITE_PRUNE_ARG" -eq 1 ]; then
     usage_error "--offsite-prune is not supported"
 fi

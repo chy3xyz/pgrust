@@ -1104,12 +1104,146 @@ run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" \
     --offsite-verify-immutable --offsite-dir "$IMM_NEG7"
 expect_fail_substr "immutable-verify-unaccounted-sidecar" "unaccounted sidecar"
 
+# --- W230 independent MAC key with KMS-envelope + rekey ---------------------
+
+MAC_SECRET="W230-kms-independent-mac-key-do-not-leak-0123456789abcdef"
+MAC_NEW_SECRET="W230-kms-rotated-mac-key-do-not-leak-fedcba9876543210abcdef"
+MAC_KEY="$TMPROOT/w230-mac.key"
+MAC_NEW_KEY="$TMPROOT/w230-mac-new.key"
+MAC_WRONG_KEY="$TMPROOT/w230-mac-wrong.key"
+umask 077
+printf '%s' "$MAC_SECRET" > "$MAC_KEY"
+printf '%s' "$MAC_NEW_SECRET" > "$MAC_NEW_KEY"
+printf '%s' "W230-kms-wrong-mac-key-do-not-leak-1111222233334444" > "$MAC_WRONG_KEY"
+chmod 600 "$MAC_KEY" "$MAC_NEW_KEY" "$MAC_WRONG_KEY"
+umask 022
+
+MAC_LOCAL="$TMPROOT/w230-kms-ind-local"
+MAC_OFF="$TMPROOT/w230-kms-ind-off"
+MAC_BASE="appdb_20261224T020000Z.dump.enc"
+MAC_FILE="$MAC_LOCAL/$MAC_BASE"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    STUB_TS=20261224T020000Z STUB_ISO=2026-12-24T02:00:00Z \
+    STUB_EPOCH=1798077600 STUB_DUMP_PAYLOAD="w230-kms-ind-payload" \
+    OPENSSL_BIN="$OPENSSL_WRAP" \
+    bash "$BACKUP" "${COMMON_BACKUP_ARGS[@]}" --output-dir "$MAC_LOCAL" \
+    --encrypt kms-envelope --kms-wrap-command "$KMS_WRAP_CMD" --kms-key-id key1 \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1 \
+    --offsite-dir "$MAC_OFF" --offsite-immutable
+expect_ok "w230-kms-backup-independent-mac"
+assert_file_contains "w230-kms-backup-independent-mac" "$MAC_FILE.meta" "mac_key_source=independent"
+assert_file_contains "w230-kms-backup-independent-mac" "$MAC_FILE.meta" "mac_key_id=mac-key-1"
+assert_file_contains "w230-kms-backup-immutable-v3" "$MAC_OFF/immutable-manifest.tsv" "# format=pgrust-immutable-offsite-manifest-v3"
+if [ "$(awk -F '\t' '$0 !~ /^#/ && $2 == "'"$MAC_BASE"'" { print $10 "|" $11; exit }' "$MAC_OFF/immutable-manifest.tsv")" != "independent|mac-key-1" ]; then
+    fail "w230-kms-backup-immutable-v3" "immutable v3 key source/id wrong"
+fi
+pass "w230-kms-backup-immutable-v3-fields"
+assert_no_secret "w230-kms-backup-no-secret" "$ALL_LOG" "$MAC_LOCAL" "$MAC_OFF"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$MAC_LOCAL" "$MAC_OFF" 2>/dev/null; then
+    fail "w230-kms-backup-no-secret" "independent MAC key leaked"
+fi
+pass "w230-kms-backup-mac-no-leak"
+
+# Independent MAC verification does not need the KMS DEK unwrap command.
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_OFF" --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1
+expect_ok "w230-immutable-verify-independent-no-kms-unwrap"
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_OFF" --mac-key-file "$MAC_WRONG_KEY" --mac-key-id mac-key-1
+expect_fail_substr "w230-immutable-verify-wrong-mac-key" "ciphertext MAC verification failed"
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_OFF" --mac-key-file "$MAC_KEY" --mac-key-id wrong-id
+expect_fail_substr "w230-immutable-verify-wrong-key-id" "MAC key id mismatch"
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_OFF" --kms-unwrap-command "$KMS_UNWRAP_CMD"
+expect_fail_substr "w230-immutable-verify-missing-mac-key" "MAC key source mismatch"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --kms-unwrap-command "$KMS_UNWRAP_CMD" \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1 --dry-run
+expect_ok "w230-kms-restore-independent-mac"
+assert_contains "w230-kms-restore-independent-mac" "$LAST_OUT" "mac_key_source=independent"
+assert_tmp_empty "w230-kms-restore-independent-mac" "$RUN_TMP"
+
+# Rekey preserves/recomputes independent MAC and rotates independent MAC key.
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$REKEY" --meta "$MAC_FILE.meta" \
+    --old-unwrap-command "$KMS_UNWRAP_CMD" \
+    --new-wrap-command "$KMS_WRAP_CMD" --new-key-id key2 \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1
+expect_ok "w230-rekey-preserve-independent-mac"
+assert_file_contains "w230-rekey-preserve-independent-mac" "$MAC_FILE.meta" "mac_key_source=independent"
+assert_file_contains "w230-rekey-preserve-independent-mac" "$MAC_FILE.meta" "mac_key_id=mac-key-1"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --kms-unwrap-command "$KMS_UNWRAP_CMD" --kms-key-id key2 \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1 --dry-run
+expect_ok "w230-rekey-preserve-restore"
+assert_tmp_empty "w230-rekey-preserve-restore" "$RUN_TMP"
+
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$REKEY" --meta "$MAC_FILE.meta" \
+    --old-unwrap-command "$KMS_UNWRAP_CMD" \
+    --new-wrap-command "$KMS_WRAP_CMD" --new-key-id key3 \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1 \
+    --new-mac-key-file "$MAC_NEW_KEY" --new-mac-key-id mac-key-2
+expect_ok "w230-rekey-rotate-independent-mac"
+assert_file_contains "w230-rekey-rotate-independent-mac" "$MAC_FILE.meta" "mac_key_id=mac-key-2"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --kms-unwrap-command "$KMS_UNWRAP_CMD" --kms-key-id key3 \
+    --mac-key-file "$MAC_NEW_KEY" --mac-key-id mac-key-2 --dry-run
+expect_ok "w230-rekey-rotated-restore-new-key"
+assert_tmp_empty "w230-rekey-rotated-restore-new-key" "$RUN_TMP"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$RESTORE" --pg-bin "$RESTORE_PG_BIN" --dump "$MAC_FILE" \
+    --require-checksum --kms-unwrap-command "$KMS_UNWRAP_CMD" --kms-key-id key3 \
+    --mac-key-file "$MAC_KEY" --mac-key-id mac-key-1 --dry-run
+expect_fail_substr "w230-rekey-rotated-old-key-fails" "MAC key id mismatch"
+assert_tmp_empty "w230-rekey-rotated-old-key-fails" "$RUN_TMP"
+
+# Incompatible/missing rekey MAC config is refused.
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$REKEY" --meta "$MAC_FILE.meta" \
+    --old-unwrap-command "$KMS_UNWRAP_CMD" \
+    --new-wrap-command "$KMS_WRAP_CMD" --new-key-id key1
+expect_fail_substr "w230-rekey-missing-independent-mac-key" "requires an independent MAC key"
+assert_tmp_empty "w230-rekey-missing-independent-mac-key" "$RUN_TMP"
+run_cmd env PATH="$STUB_PATH:$PATH" TMPDIR="$RUN_TMP" \
+    bash "$REKEY" --meta "$REKEY_META" \
+    --old-unwrap-command "$KMS_UNWRAP_CMD" \
+    --new-wrap-command "$KMS_WRAP_CMD" --new-key-id key1 \
+    --new-mac-key-file "$MAC_KEY"
+expect_fail_substr "w230-rekey-refuses-derived-to-independent" "refusing to change MAC key source"
+assert_tmp_empty "w230-rekey-refuses-derived-to-independent" "$RUN_TMP"
+
+# Tampered immutable metadata mac_key_id fails closed.
+MAC_TAMPER="$TMPROOT/w230-imm-tamper-mac-key"
+cp -R "$MAC_OFF" "$MAC_TAMPER"
+chmod 600 "$MAC_TAMPER/$MAC_BASE.meta"
+sed 's/^mac_key_id=.*/mac_key_id=other-id/' "$MAC_TAMPER/$MAC_BASE.meta" > "$MAC_TAMPER/$MAC_BASE.meta.tmp"
+mv "$MAC_TAMPER/$MAC_BASE.meta.tmp" "$MAC_TAMPER/$MAC_BASE.meta"
+chmod 444 "$MAC_TAMPER/$MAC_BASE.meta"
+run_cmd env PATH="$STUB_PATH:$PATH" bash "$BACKUP" --offsite-verify-immutable \
+    --offsite-dir "$MAC_TAMPER" --mac-key-file "$MAC_NEW_KEY" --mac-key-id mac-key-2
+expect_fail_substr "w230-immutable-tampered-key-id" "MAC key source/id do not match"
+
 # Final secret sweep over logs/argv/generated dirs (DEK is random per run, so
 # also ensure passphrase file value never appears anywhere).
 assert_no_secret "final-secret-sweep" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$KMS_ARGV_LOG" \
     "$KMS_DIR_OUT" "$KMS_AUTO_OUT" "$KMS_FAIL_OUT" "$REKEY_TARGET" \
     "$IMM_LOCAL" "$IMM_OFF" "$IMM2_LOCAL" "$IDEM_LOCAL" "$IDEM_OFF" \
-    "$CONFLICT_LOCAL" "$CHATTR_LOCAL" "$CHATTR_OFF" "$RO_LOCAL" "$KMS_NEG"
+    "$CONFLICT_LOCAL" "$CHATTR_LOCAL" "$CHATTR_OFF" "$RO_LOCAL" "$KMS_NEG" \
+    "$MAC_LOCAL" "$MAC_OFF" "$MAC_TAMPER"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$KMS_ARGV_LOG" \
+    "$MAC_LOCAL" "$MAC_OFF" "$MAC_TAMPER" 2>/dev/null; then
+    fail "final-secret-sweep" "independent MAC key leaked"
+fi
+if grep -a -R -Fq -- "$MAC_NEW_SECRET" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$KMS_ARGV_LOG" \
+    "$MAC_LOCAL" "$MAC_OFF" "$MAC_TAMPER" 2>/dev/null; then
+    fail "final-secret-sweep" "rotated MAC key leaked"
+fi
 if grep -a -q -- "$DEK_HEX" "$ALL_LOG" "$OPENSSL_ARGV_LOG" "$KMS_ARGV_LOG"; then
     fail "final-secret-sweep" "DEK hex leaked in logs/argv"
 fi

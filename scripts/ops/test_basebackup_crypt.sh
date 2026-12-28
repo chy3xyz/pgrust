@@ -1288,6 +1288,135 @@ else
     printf 'SKIP tar traversal fixtures (python3 unavailable)\n'
 fi
 
+# --- W230 independent MAC key / KMS hook / v3 manifests --------------------
+
+MAC_SECRET="W230-bb-independent-mac-key-do-not-leak-0123456789abcdef"
+MAC_WRONG_SECRET="W230-bb-wrong-mac-key-do-not-leak-fedcba9876543210abcdef"
+MAC_KEY="$TMPROOT/bb-mac.key"
+MAC_WRONG="$TMPROOT/bb-mac-wrong.key"
+MAC_SHORT="$TMPROOT/bb-mac-short.key"
+MAC_BADPERM="$TMPROOT/bb-mac-badperm.key"
+MAC_LINK="$TMPROOT/bb-mac-link.key"
+umask 077
+printf '%s' "$MAC_SECRET" > "$MAC_KEY"
+printf '%s' "$MAC_WRONG_SECRET" > "$MAC_WRONG"
+printf 'short-bb-mac' > "$MAC_SHORT"
+chmod 600 "$MAC_KEY" "$MAC_WRONG" "$MAC_SHORT"
+printf '%s' "$MAC_SECRET" > "$MAC_BADPERM"
+chmod 644 "$MAC_BADPERM"
+ln -s "$MAC_KEY" "$MAC_LINK"
+umask 022
+MAC_KMS_CMD="$TMPROOT/bb-mac-unwrap.sh"
+MAC_KMS_LOG="$TMPROOT/bb-mac-kms.log"
+: > "$MAC_KMS_LOG"
+cat > "$MAC_KMS_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'bb-mac-unwrap key_id=%s argv=%s\\n' "\${MAC_KEY_ID:-}" "\$*" >> "$MAC_KMS_LOG"
+cat >/dev/null || true
+printf '%s' "$MAC_SECRET"
+EOF
+chmod 700 "$MAC_KMS_CMD"
+
+MAC_BACKUP="$TMPROOT/bb-mac-backup"
+MAC_OFFSITE="$TMPROOT/bb-mac-offsite"
+MAC_LABEL="w230-mac-001"
+run_cmd bash "$BB" backup --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --pg-bin "$PG_BIN" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1 \
+    --offsite-dir "$MAC_OFFSITE" --offsite-immutable
+expect_ok "w230-bb-backup-independent-mac"
+MAC_MAN="$MAC_BACKUP/$MAC_LABEL/basebackup-manifest.tsv"
+assert_file_contains "w230-bb-manifest-v3-header" "$MAC_MAN" "# format=pgrust-basebackup-manifest-v3"
+assert_eq "w230-bb-manifest-v3-fields" "$(awk -F '\t' '!/^#/ && NF { print NF "|" $14 "|" $15; exit }' "$MAC_MAN")" "15|independent|bb-mac-1"
+assert_file_contains "w230-bb-immutable-v3-header" "$MAC_OFFSITE/$MAC_LABEL/immutable-manifest.tsv" "# format=pgrust-basebackup-immutable-manifest-v3"
+assert_eq "w230-bb-immutable-v3-fields" "$(awk -F '\t' '!/^#/ && NF { print NF "|" $11 "|" $12; exit }' "$MAC_OFFSITE/$MAC_LABEL/immutable-manifest.tsv")" "12|independent|bb-mac-1"
+assert_not_contains_file "w230-bb-mac-not-in-manifest" "$MAC_MAN" "$MAC_SECRET"
+assert_no_secret "w230-bb-mac-no-secret" "$ALL_LOG" "$MAC_BACKUP" "$MAC_OFFSITE"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$MAC_BACKUP" "$MAC_OFFSITE" 2>/dev/null; then
+    fail "w230-bb-mac-no-secret" "basebackup MAC key leaked"
+fi
+pass "w230-bb-mac-no-leak"
+
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --offsite-dir "$MAC_OFFSITE" \
+    --offsite-immutable --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_ok "w230-bb-verify-independent-mac-offsite-immutable"
+run_cmd bash "$BB" restore --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --target "$TMPROOT/bb-mac-restored" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_ok "w230-bb-restore-independent-mac"
+assert_file "w230-bb-restore-target" "$TMPROOT/bb-mac-restored/PG_VERSION"
+
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --passphrase-file "$PASS_FILE"
+expect_fail_substr "w230-bb-verify-missing-int-key" "MAC key source mismatch"
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_WRONG" --mac-key-id bb-mac-1
+expect_fail_substr "w230-bb-verify-wrong-int-key" "ciphertext MAC verification failed"
+run_cmd bash "$BB" verify --backup-dir "$MAC_BACKUP" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id wrong-id
+expect_fail_substr "w230-bb-verify-wrong-key-id" "MAC key id mismatch"
+run_cmd bash "$BB" verify --backup-dir "$B1" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY"
+expect_fail_substr "w230-bb-verify-derived-with-int-key" "MAC key source mismatch"
+run_cmd bash "$BB" restore --backup-dir "$MAC_BACKUP" --label "$MAC_LABEL" \
+    --target "$TMPROOT/bb-mac-wrong-restored" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_WRONG" --mac-key-id bb-mac-1
+expect_fail_substr "w230-bb-restore-wrong-int-key" "ciphertext MAC verification failed"
+assert_no_path "w230-bb-restore-wrong-no-target" "$TMPROOT/bb-mac-wrong-restored"
+
+cp -R "$MAC_BACKUP" "$TMPROOT/bb-mac-tamper-id"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $15="other-id" } { print }' "$MAC_MAN" > "$TMPROOT/bb-mac-tamper-id/$MAC_LABEL/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/bb-mac-tamper-id" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_fail_substr "w230-bb-tampered-key-id" "MAC key id mismatch"
+cp -R "$MAC_BACKUP" "$TMPROOT/bb-mac-tamper-src"
+awk -F '\t' -v OFS='\t' '!/^#/ && NF { $14="derived"; $15="none" } { print }' "$MAC_MAN" > "$TMPROOT/bb-mac-tamper-src/$MAC_LABEL/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/bb-mac-tamper-src" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_fail_substr "w230-bb-tampered-source" "MAC key source mismatch"
+cp -R "$MAC_BACKUP" "$TMPROOT/bb-mac-tamper-cipher"
+chmod 600 "$TMPROOT/bb-mac-tamper-cipher/$MAC_LABEL/basebackup.tar.enc"
+perl -e 'open(my $f, "+<:raw", $ARGV[0]) or die "open"; seek($f, 16, 0); read($f, my $b, 1) == 1 or die "read"; seek($f, 16, 0); print $f chr(ord($b) ^ 1); close($f);' \
+    "$TMPROOT/bb-mac-tamper-cipher/$MAC_LABEL/basebackup.tar.enc"
+nsha=$(sha256_of "$TMPROOT/bb-mac-tamper-cipher/$MAC_LABEL/basebackup.tar.enc")
+nbytes=$(wc -c < "$TMPROOT/bb-mac-tamper-cipher/$MAC_LABEL/basebackup.tar.enc" | tr -d ' ')
+awk -F '\t' -v OFS='\t' -v sha="$nsha" -v bytes="$nbytes" '!/^#/ && NF { $7=sha; $8=bytes } { print }' \
+    "$MAC_MAN" > "$TMPROOT/bb-mac-tamper-cipher/$MAC_LABEL/basebackup-manifest.tsv"
+run_cmd bash "$BB" verify --backup-dir "$TMPROOT/bb-mac-tamper-cipher" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$MAC_KEY" --mac-key-id bb-mac-1
+expect_fail_substr "w230-bb-tampered-ciphertext" "ciphertext MAC verification failed"
+
+# Key-file policy validation.
+run_cmd bash "$BB" backup --backup-dir "$TMPROOT/bb-mac-badperm" --label p --pg-bin "$PG_BIN" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_BADPERM" --dry-run
+expect_fail_substr "w230-bb-mac-key-0644-refused" "permissions are 644"
+run_cmd bash "$BB" backup --backup-dir "$TMPROOT/bb-mac-link" --label p --pg-bin "$PG_BIN" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_LINK" --dry-run
+expect_fail_substr "w230-bb-mac-key-symlink-refused" "is a symlink"
+run_cmd bash "$BB" backup --backup-dir "$TMPROOT/bb-mac-short" --label p --pg-bin "$PG_BIN" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$MAC_SHORT" --dry-run
+expect_fail_substr "w230-bb-mac-key-short-refused" "too short"
+
+# KMS/HSM MAC-key unwrap hook.
+MAC_KMS_BACKUP="$TMPROOT/bb-mac-kms-backup"
+MAC_KMS_LABEL="w230-mac-kms-001"
+run_cmd bash "$BB" backup --backup-dir "$MAC_KMS_BACKUP" --label "$MAC_KMS_LABEL" \
+    --pg-bin "$PG_BIN" --passphrase-file "$PASS_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-key-id kms-bb-mac-1
+expect_ok "w230-bb-backup-kms-mac-hook"
+assert_file_contains "w230-bb-backup-kms-mac-hook-manifest" "$MAC_KMS_BACKUP/$MAC_KMS_LABEL/basebackup-manifest.tsv" "kms-bb-mac-1"
+run_cmd bash "$BB" verify --backup-dir "$MAC_KMS_BACKUP" --passphrase-file "$PASS_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-key-id kms-bb-mac-1
+expect_ok "w230-bb-verify-kms-mac-hook"
+run_cmd bash "$BB" verify --backup-dir "$MAC_KMS_BACKUP" --passphrase-file "$PASS_FILE" \
+    --mac-kms-unwrap-command "$MAC_KMS_CMD" --mac-key-id wrong-id
+expect_fail_substr "w230-bb-verify-kms-wrong-id" "MAC key id mismatch"
+if grep -a -R -Fq -- "$MAC_SECRET" "$ALL_LOG" "$MAC_KMS_LOG" "$MAC_BACKUP" "$MAC_OFFSITE" "$MAC_KMS_BACKUP" 2>/dev/null; then
+    fail "w230-bb-mac-kms-no-leak" "basebackup MAC key leaked in KMS hook artifacts/logs"
+fi
+pass "w230-bb-mac-kms-no-leak"
+
 # --- Secret sweep, cleanup and summary -------------------------------------
 
 assert_no_workdirs "final-no-workdirs"
@@ -1296,8 +1425,11 @@ assert_no_partials "final-no-partials-b1" "$B1/$LABEL1"
 assert_no_partials "final-no-partials-o1" "$O1/$LABEL1"
 assert_no_partials "final-no-partials-b2" "$B2/$LABEL2"
 assert_no_partials "final-no-partials-o2" "$O2/$LABEL2"
+assert_no_partials "w230-no-partials-mac" "$MAC_BACKUP/$MAC_LABEL"
+assert_no_partials "w230-no-partials-mac-off" "$MAC_OFFSITE/$MAC_LABEL"
 assert_no_secret "secret-not-in-logs" "$ALL_LOG" "$FAKE_ARGV_LOG" "$FAKE_VERIFY_LOG"
-assert_no_secret "secret-not-in-artifacts" "$B1" "$O1" "$B2" "$O2" "$R1" "$R_EMPTY" "$R_ENV" "$R_OFF_FALLBACK" "$R_OFF_ONLY" "$R_IMM_FALLBACK"
+assert_no_secret "secret-not-in-artifacts" "$B1" "$O1" "$B2" "$O2" "$R1" "$R_EMPTY" "$R_ENV" "$R_OFF_FALLBACK" "$R_OFF_ONLY" "$R_IMM_FALLBACK" \
+    "$MAC_BACKUP" "$MAC_OFFSITE" "$MAC_KMS_BACKUP"
 assert_not_contains_file "conn-password-not-in-argv-log" "$FAKE_ARGV_LOG" "$CONN_PASSWORD"
 assert_not_contains_file "passphrase-not-in-argv-log" "$FAKE_ARGV_LOG" "$SECRET"
 assert_not_contains_file "passphrase-not-in-verify-log" "$FAKE_VERIFY_LOG" "$SECRET"

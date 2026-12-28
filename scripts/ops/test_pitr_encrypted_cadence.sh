@@ -1345,6 +1345,133 @@ expect_fail_rc_substr "pgrust-row-mismatch-fail" 1 "row count mismatch for table
 json_check "pgrust-row-mismatch-report" "$PGF_ROWS_JSON" 'd["status"] == "FAIL" and d["drill"]["verified"] is False and d["drill"]["temp_clean"] is True and any(c["name"] == "drill-assertions" and c["status"] == "FAIL" for c in d["checks"])'
 assert_no_stub_server "pgrust-row-mismatch-server-stopped"
 
+# --- W230 independent MAC key manifests / reports / negatives --------------
+
+PITR_MAC_SECRET="W230-pitr-independent-mac-key-do-not-leak-0123456789abcdef"
+PITR_MAC_WRONG="W230-pitr-wrong-mac-key-do-not-leak-fedcba9876543210abcdef"
+PITR_MAC_KEY="$TMPROOT/secrets/pitr-mac.key"
+PITR_MAC_WRONG_KEY="$TMPROOT/secrets/pitr-mac-wrong.key"
+PITR_MAC_BADPERM="$TMPROOT/secrets/pitr-mac-badperm.key"
+umask 077
+printf '%s' "$PITR_MAC_SECRET" > "$PITR_MAC_KEY"
+printf '%s' "$PITR_MAC_WRONG" > "$PITR_MAC_WRONG_KEY"
+chmod 600 "$PITR_MAC_KEY" "$PITR_MAC_WRONG_KEY"
+printf '%s' "$PITR_MAC_SECRET" > "$PITR_MAC_BADPERM"
+chmod 644 "$PITR_MAC_BADPERM"
+umask 022
+PITR_MAC_KMS_CMD="$TMPROOT/secrets/pitr-mac-unwrap.sh"
+PITR_MAC_KMS_LOG="$TMPROOT/state/pitr-mac-kms.log"
+: > "$PITR_MAC_KMS_LOG"
+cat > "$PITR_MAC_KMS_CMD" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pitr-mac-unwrap key_id=%s argv=%s\\n' "\${MAC_KEY_ID:-}" "\$*" >> "$PITR_MAC_KMS_LOG"
+cat >/dev/null || true
+printf '%s' "$PITR_MAC_SECRET"
+EOF
+chmod 700 "$PITR_MAC_KMS_CMD"
+
+make_fixture_v3() {
+    local root=$1 bts=$2 wts=$3 macid=$4
+    rm -rf "$root"
+    mkdir -p "$root/backup/$LABEL" "$root/wal"
+    {
+        printf '# format=pgrust-basebackup-manifest-v3\n'
+        printf '# recorded_at_utc\tbackup_label\tstored_name\tplaintext_tar_sha256\tplaintext_tar_bytes\tbackup_label_sha256\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\tmac_key_source\tmac_key_id\n'
+        printf '%s\t%s\tbasebackup.tar.enc\t%s\t1234\t%s\t%s\t1234\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\tindependent\t%s\n' \
+            "$bts" "$LABEL" "$H64A" "$H64B" "$H64C" "$H64C" "$macid"
+    } > "$root/backup/$LABEL/basebackup-manifest.tsv"
+    printf 'ciphertext-placeholder\n' > "$root/backup/$LABEL/basebackup.tar.enc"
+    {
+        printf '# format=pgrust-wal-archive-manifest-v3\n'
+        printf '# received_at_utc\tfilename\tstored_name\tplaintext_sha256\tplaintext_bytes\tciphertext_sha256\tciphertext_bytes\tencryption\tkey_id\tstatus\tmac_alg\tciphertext_mac\tmac_key_source\tmac_key_id\n'
+        printf '%s\t000000010000000000000001\t000000010000000000000001.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\tindependent\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C" "$macid"
+        printf '%s\t000000010000000000000002\t000000010000000000000002.enc\t%s\t1024\t%s\t1024\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\tindependent\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C" "$macid"
+        printf '%s\t000000010000000000000001.00000028.backup\t000000010000000000000001.00000028.backup.enc\t%s\t256\t%s\t256\topenssl-aes-256-cbc\tnone\tverified\thmac-sha256\t%s\tindependent\t%s\n' \
+            "$wts" "$H64A" "$H64B" "$H64C" "$macid"
+    } > "$root/wal/wal-archive-manifest.tsv"
+    printf 'wal-ciphertext-placeholder\n' > "$root/wal/000000010000000000000001.enc"
+}
+
+FIX_V3="$TMPROOT/fixtures/v3"
+make_fixture_v3 "$FIX_V3" "$TS_BASE" "$TS_WAL" "pitr-mac-1"
+V3_BACKUP="$FIX_V3/backup"
+V3_WAL="$FIX_V3/wal"
+V3_OFF="$TMPROOT/offsite-base-v3"
+V3_OFF_WAL="$TMPROOT/offsite-wal-v3"
+mkdir -p "$V3_OFF/$LABEL" "$V3_OFF_WAL"
+cp "$V3_BACKUP/$LABEL/basebackup-manifest.tsv" "$V3_OFF/$LABEL/basebackup-manifest.tsv"
+cp "$V3_BACKUP/$LABEL/basebackup.tar.enc" "$V3_OFF/$LABEL/basebackup.tar.enc"
+cp "$V3_WAL/wal-archive-manifest.tsv" "$V3_OFF_WAL/wal-archive-manifest.tsv"
+cp "$V3_WAL/000000010000000000000001.enc" "$V3_OFF_WAL/000000010000000000000001.enc"
+
+V3_OUT="$TMPROOT/out/v3"
+mkdir -p "$V3_OUT"
+V3_HIST="$V3_OUT/history.jsonl"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --offsite-dir "$V3_OFF" --wal-offsite-dir "$V3_OFF_WAL" \
+    --mac-key-file "$PITR_MAC_KEY" --mac-key-id pitr-mac-1 \
+    --table public.marker --expect-rows public.marker=2 --verify-only \
+    --report-json "$V3_OUT/report.json" --report-markdown "$V3_OUT/report.md" \
+    --history-file "$V3_HIST"
+expect_ok "w230-pitr-v3-verify-only-with-independent-mac"
+json_check "w230-pitr-v3-report-encryption" "$V3_OUT/report.json" \
+    'd["status"]=="PASS" and d["encryption"]["mac_alg"]=="hmac-sha256" and d["encryption"]["mac_key_source"]=="independent" and d["encryption"]["mac_key_id"]=="pitr-mac-1" and d["encryption"]["authenticated"] is True and any(c["name"]=="mac-key-auth" and c["status"]=="PASS" for c in d["checks"])'
+history_check "w230-pitr-v3-history-mac" "$V3_HIST" \
+    'd["schema"]=="pgrust-encrypted-pitr-cadence-history-v1" and d["mac_alg"]=="hmac-sha256" and d["mac_key_source"]=="independent" and d["mac_key_id"]=="pitr-mac-1" and d["authenticated"] is True'
+assert_file_contains "w230-pitr-v3-markdown-mac" "$V3_OUT/report.md" "mac_key_source=independent mac_key_id=pitr-mac-1"
+assert_no_secret "w230-pitr-v3-no-secret" "$ALL_LOG" "$V3_OUT/report.json" "$V3_OUT/report.md" "$V3_HIST"
+if grep -a -R -Fq -- "$PITR_MAC_SECRET" "$ALL_LOG" "$V3_OUT" "$V3_BACKUP" "$V3_WAL" "$V3_OFF" "$V3_OFF_WAL" 2>/dev/null; then
+    fail "w230-pitr-v3-no-secret" "PITR MAC key leaked"
+fi
+pass "w230-pitr-v3-mac-no-leak"
+
+# KMS/HSM MAC-key unwrap hook verify-only.
+V3_KMS_OUT="$TMPROOT/out/v3-kms"
+mkdir -p "$V3_KMS_OUT"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --mac-kms-unwrap-command "$PITR_MAC_KMS_CMD" \
+    --mac-key-id pitr-mac-1 --verify-only --report-json "$V3_KMS_OUT/report.json"
+expect_ok "w230-pitr-v3-kms-mac-hook"
+json_check "w230-pitr-v3-kms-report" "$V3_KMS_OUT/report.json" \
+    'd["status"]=="PASS" and d["encryption"]["mac_kms_hook"] is True and d["encryption"]["mac_key_id"]=="pitr-mac-1"'
+assert_file_contains "w230-pitr-v3-kms-hook-id" "$STUB_ARGV_LOG" "--mac-kms-unwrap-command"
+assert_file_contains "w230-pitr-v3-kms-hook-key-id" "$STUB_ARGV_LOG" "pitr-mac-1"
+
+# Missing/wrong/mismatched key source/id and tampered manifest metadata fail.
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --verify-only
+expect_fail_rc_substr "w230-pitr-v3-missing-mac-key" 1 "require an independent MAC key"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$PITR_MAC_WRONG_KEY" --verify-only
+expect_fail_rc_substr "w230-pitr-v3-wrong-mac-key" 1 "MAC key id mismatch"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$PITR_MAC_KEY" \
+    --mac-key-id wrong-id --verify-only
+expect_fail_rc_substr "w230-pitr-v3-wrong-key-id" 1 "MAC key id mismatch"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$PITR_MAC_KEY" --verify-only
+expect_fail_rc_substr "w230-pitr-v3-default-id-mismatch" 1 "MAC key id mismatch"
+run_cadence --backup-dir "$BACKUP_DIR" --label "$LABEL" --wal-archive-dir "$WAL_DIR" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$PITR_MAC_KEY" --verify-only
+expect_fail_rc_substr "w230-pitr-v2-derived-with-independent-key" 1 "refusing key-source mismatch"
+run_cadence --backup-dir "$V3_BACKUP" --label "$LABEL" --wal-archive-dir "$V3_WAL" \
+    --passphrase-file "$PASS_FILE" --mac-key-file "$PITR_MAC_BADPERM" --verify-only
+expect_fail_rc_substr "w230-pitr-v3-badperm-key" 1 "permissions are 644"
+
+# Inconsistent basebackup vs WAL source fails closed.
+FIX_V3_MIX="$TMPROOT/fixtures/v3-mixed"
+make_fixture_v3 "$FIX_V3_MIX" "$TS_BASE" "$TS_WAL" "pitr-mac-1"
+sed 's/\tindependent\tpitr-mac-1$/\tderived\tnone/' "$FIX_V3_MIX/wal/wal-archive-manifest.tsv" \
+    > "$FIX_V3_MIX/wal/wal-archive-manifest.tsv.tmp"
+mv "$FIX_V3_MIX/wal/wal-archive-manifest.tsv.tmp" "$FIX_V3_MIX/wal/wal-archive-manifest.tsv"
+run_cadence --backup-dir "$FIX_V3_MIX/backup" --label "$LABEL" \
+    --wal-archive-dir "$FIX_V3_MIX/wal" --passphrase-file "$PASS_FILE" \
+    --mac-key-file "$PITR_MAC_KEY" --mac-key-id pitr-mac-1 --verify-only
+expect_fail_rc_substr "w230-pitr-v3-mixed-key-source" 1 "do not match"
+
 # --- Static deploy unit / env markers --------------------------------------
 
 SERVICE="$REPO_ROOT/deploy/backup/pgrust-pitr-encrypted-verify.service"
@@ -1386,6 +1513,8 @@ for needle in \
     "PITR_ENCRYPTED_WAL_ARCHIVE_DIR=" \
     "PITR_ENCRYPTED_WAL_MANIFEST_DIR=" \
     "PITR_ENCRYPTED_PASSPHRASE_FILE=" \
+    "PITR_ENCRYPTED_MAC_KEY_FILE=" \
+    "PITR_ENCRYPTED_MAC_KEY_ID=" \
     "PITR_ENCRYPTED_OFFSITE_DIR=" \
     "PITR_ENCRYPTED_WAL_OFFSITE_DIR=" \
     "PITR_ENCRYPTED_OFFSITE_IMMUTABLE=" \

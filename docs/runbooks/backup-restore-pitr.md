@@ -105,9 +105,9 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 
 | Script | Purpose | Dry-run/check | Exit codes |
 |---|---|---|---|
-| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command with encrypt-then-MAC HMAC-SHA256 (`mac_alg`/`ciphertext_mac` in `.meta`), verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv` v2, `--offsite-verify-immutable`, optional `--offsite-chattr`, MAC verification with passphrase or `--kms-unwrap-command`), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
-| `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file (or pgrust by-reference archived columnar part `<24hex>.<8hex>.pgrc`) with OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v2`, `mac_alg`/`ciphertext_mac`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size and HMAC, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite/MAC validation (requires `--passphrase-file`); push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` v2 (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection but with `--passphrase-file` for HMAC recomputation | `0` success, `1` runtime/validation error, `2` usage error |
-| `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v2`, `mac_alg`/`ciphertext_mac`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` v2 and `--offsite-chattr` honest fallback; `restore` verifies MAC/ciphertext and stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable/MAC validation (requires `--passphrase-file`) with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
+| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`) using passphrase or KMS-envelope operator wrap command with encrypt-then-MAC HMAC-SHA256 (`mac_alg`/`ciphertext_mac` in `.meta`), optional independent MAC key file / KMS/HSM MAC-key unwrap hook (`--mac-key-file`/`--mac-kms-unwrap-command`/`--mac-key-id`, W230 v3, `.meta` `mac_key_source`/`mac_key_id`), verified offsite directory replication/manifest, immutable offsite mode (`--offsite-immutable`, 0444 files + `immutable-manifest.tsv` v2 or v3 for independent MAC key, `--offsite-verify-immutable`, optional `--offsite-chattr`, MAC verification with passphrase or `--kms-unwrap-command` plus optional independent MAC key), and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune; `--offsite-verify-immutable --offsite-dir DIR`: standalone fail-closed verification without a database connection | `0` success, `1` runtime/validation error, `2` usage error |
+| `wal_archive_crypt.sh` | PostgreSQL `archive_command`/`restore_command` helper: `push` stream-encrypts one completed WAL segment/history/backup-history file (or pgrust by-reference archived columnar part `<24hex>.<8hex>.pgrc`) with OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 into `<name>.enc`, writes fsynced `wal-archive-manifest.tsv` (format `pgrust-wal-archive-manifest-v2`, or v3 with `mac_key_source`/`mac_key_id` when an independent MAC key/KMS MAC hook is configured; `mac_alg`/`ciphertext_mac`), idempotent on identical plaintext, fails closed on differing/orphan/symlink/traversal; `fetch` verifies ciphertext hash/size and HMAC, decrypts atomically to exact `--target`, rejects wrong key/corrupt/missing, supports verified `--offsite-dir` fallback; `verify` read-only fail-closed manifest/object/offsite/MAC validation (requires `--passphrase-file`, plus optional `--mac-key-file`/`--mac-kms-unwrap-command` for independent-MAC v3 artifacts); push optionally replicates verified encrypted objects to `--offsite-dir` with mode-0444 objects and append-only `immutable-manifest.tsv` v2/v3 (`--offsite-immutable`, optional `--offsite-chattr`) | `--check` / `--dry-run`: validates arguments, tools, passphrase file, source/manifest/object state and paths without writing/encrypting/decrypting; `verify` / `--verify-archive`: read-only validation without a database connection but with `--passphrase-file` for HMAC recomputation | `0` success, `1` runtime/validation error, `2` usage error |
+| `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v2`, or v3 with `mac_key_source`/`mac_key_id` when an independent MAC key/KMS MAC hook is configured; `mac_alg`/`ciphertext_mac`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` v2/v3 and `--offsite-chattr` honest fallback; `restore` verifies MAC/ciphertext and stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable/MAC validation (requires `--passphrase-file`, plus optional `--mac-key-file`/`--mac-kms-unwrap-command` for independent-MAC v3 artifacts) with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
@@ -312,6 +312,61 @@ Notes on options and retention:
   artifacts without MAC fields are refused fail-closed; no MAC/passphrase value
   is printed or placed in argv/metadata. The helper path is the only path
   argument; the passphrase/key stays in the key file/private temp file.
+- **Independent MAC key / KMS/HSM MAC-key hook (W230):** all three encrypting
+  paths (logical `.meta`, WAL archive, basebackup) accept an optional separate
+  MAC key so the MAC key no longer has to share storage/derivation with the
+  encryption passphrase/DEK. CLI options are consistent across
+  `backup_logical.sh`, `restore_drill.sh`, `rekey_backup_envelope.sh`,
+  `backup_cadence.sh`, `wal_archive_crypt.sh`, `basebackup_crypt.sh`, and
+  `pitr_encrypted_cadence.sh`: `--mac-key-file FILE` (raw key bytes, >=32
+  bytes and <=1 MiB, regular non-symlink file with owner-only permissions such
+  as 0600/0400; empty/short/0644/symlink refused), or
+  `--mac-kms-unwrap-command CMD` (+ optional `--mac-kms-envelope-file FILE`;
+  operator command executed via `/bin/sh -c`, optional envelope bytes on stdin,
+  raw >=32-byte key on stdout, `MAC_KEY_ID` env = `--mac-key-id` or `default`,
+  stderr captured/suppressed) which writes the key only to a private 0600 temp
+  file removed on exit; optional `--mac-key-id ID` (`[A-Za-z0-9._:@-]+`) is
+  recorded as `mac_key_id` and passed to the hook. When `--mac-key-id` is
+  omitted the non-secret fingerprint `sha256:<first 16 hex of SHA-256(key)>` is
+  recorded. Env equivalents: `BACKUP_MAC_KEY_FILE`,
+  `BACKUP_MAC_KMS_UNWRAP_COMMAND`, `BACKUP_MAC_KMS_ENVELOPE_FILE`,
+  `BACKUP_MAC_KEY_ID`; `WAL_ARCHIVE_MAC_KEY_FILE`,
+  `WAL_ARCHIVE_MAC_KMS_UNWRAP_COMMAND`, `WAL_ARCHIVE_MAC_KMS_ENVELOPE_FILE`,
+  `WAL_ARCHIVE_MAC_KEY_ID`; `BASEBACKUP_MAC_KEY_FILE`,
+  `BASEBACKUP_MAC_KMS_UNWRAP_COMMAND`, `BASEBACKUP_MAC_KMS_ENVELOPE_FILE`,
+  `BASEBACKUP_MAC_KEY_ID`; `PITR_ENCRYPTED_MAC_KEY_FILE`,
+  `PITR_ENCRYPTED_MAC_KMS_UNWRAP_COMMAND`,
+  `PITR_ENCRYPTED_MAC_KMS_ENVELOPE_FILE`, `PITR_ENCRYPTED_MAC_KEY_ID`.
+  Key material is never placed in argv, logs, `.meta`, manifests, or reports
+  (the key path is allowed); there is no built-in external KMS/HSM/cloud
+  client, only the operator hook/command contract.
+  **Construction:** when no separate key is configured the W226 derived-v2
+  construction above is unchanged. With an independent key the helper uses a
+  domain-separated v3 construction:
+  `mac_key = HMAC-SHA256(key=independent_mac_key_bytes,
+  msg="pgrust-encrypt-then-mac-key-v2")`,
+  `tag = HMAC-SHA256(mac_key, "pgrust-etm-v3" || 0x00 ||
+  uint64_be(len(context)) || context || ciphertext_bytes)`.
+  Logical `.meta` records `mac_key_source=derived|independent` and
+  `mac_key_id=none|<id>` inside the authenticated context (historical W226
+  `.meta` without these fields is interpreted as derived/none). Derived
+  manifests/immutable manifests stay v2 unchanged; independent WAL/basebackup
+  records use explicit v3 formats with appended `mac_key_source`/`mac_key_id`
+  columns (WAL manifest v3 14 fields/immutable v3 12 fields; basebackup
+  manifest v3 15 fields/immutable v3 12 fields; logical immutable v3 11
+  fields) and v3 MAC context includes the two lines. Verification fails closed
+  on missing/wrong key, wrong/tampered `mac_key_source` or `mac_key_id` (id
+  mismatch or MAC failure), tampered ciphertext/metadata/manifest, and
+  supplying an independent key for a derived artifact (or vice versa). A v2
+  manifest cannot append an independent v3 record; use a new archive/offsite
+  directory. `rekey_backup_envelope.sh` preserves/recomputes the independent
+  MAC source/id when rewrapping the encryption KMS key and can rotate an
+  existing independent MAC key with `--new-mac-key-file`/`--new-mac-key-id`
+  (derived->independent source conversion refused); there is no automatic
+  rotation. `pitr_encrypted_cadence.sh` passes MAC key options to
+  basebackup/WAL verify/restore/fetch and reports `encryption.mac_key_source`,
+  `encryption.mac_key_id`, `encryption.authenticated`, `encryption.mac_alg`,
+  JSONL `mac_alg`/`mac_key_source`/`mac_key_id`/`authenticated`.
 - `--offsite-dir DIR` (or `BACKUP_OFFSITE_DIR`) copies the published dump and
   its `.sha256`/`.meta` sidecars into a second directory after the local
   artifact is complete: each file is staged in `DIR`, fsynced, SHA-256
@@ -338,8 +393,10 @@ Notes on options and retention:
   `pgrust-immutable-offsite-manifest-v2` and fields `verified_at_utc`,
   `backup_file`, `sha256`, `bytes`, `encryption`, `key_id` (`none` for non-KMS),
   `mode` (`0444`), `mac_alg`, and `ciphertext_mac` (`none`/`none` for plain
-  artifacts, `hmac-sha256`/<64 hex> for encrypted artifacts); the manifest and
-  directory are fsynced. Existing manifest lines are validated before append; a
+  artifacts, `hmac-sha256`/<64 hex> for encrypted artifacts); with an
+  independent MAC key (W230) the manifest uses
+  `pgrust-immutable-offsite-manifest-v3` and appends `mac_key_source` and
+  `mac_key_id` fields (11 fields); the manifest and directory are fsynced. Existing manifest lines are validated before append; a
   conflicting hash/record for an existing backup name fails closed, while
   identical idempotent republish does not duplicate a record.
   `--offsite-chattr` additionally attempts `chattr +i` on the three files (only
@@ -464,7 +521,9 @@ OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations), using
 either a passphrase file or a randomly generated 32-byte DEK wrapped by an
 operator KMS command (`kms-envelope`), plus W226 encrypt-then-MAC HMAC-SHA256
 (`mac_alg`/`ciphertext_mac` in `.meta` over ciphertext + authenticated
-metadata; no AEAD/GCM; MAC key derived from the same passphrase/DEK), so no
+metadata; no AEAD/GCM; by default the MAC key is derived from the same
+passphrase/DEK, and W230 adds an optional independent MAC key file or operator
+KMS/HSM MAC-key unwrap hook with v3 manifests/key source/id fields), so no
 plaintext dump is written to the backup/offsite output directories. It can also copy the dump plus
 `.sha256`/`.meta` to `--offsite-dir` with fsync, hash verification, atomic
 rename, no-overwrite protection, a replication manifest
@@ -476,10 +535,12 @@ can atomically rewrap the DEK in a local kms-envelope backup `.meta` without
 rewriting ciphertext and refuses immutable-manifest targets. The scripts still
 do **not** upload to remote object storage or provide cloud object-lock/WORM
 retention, an external KMS/HSM client (the wrap/unwrap command is an operator
-hook), AEAD/GCM encryption (W226 adds encrypt-then-MAC HMAC-SHA256 over
-ciphertext + authenticated metadata for encrypted logical/WAL/basebackup
-artifacts, keyed from the same passphrase/DEK; it is not AEAD and has no
-separate KMS/HSM MAC key or automatic rotation), or WAL archive
+hook for data-encryption keys; the optional W230 MAC-key hook is still an
+operator command, not a built-in KMS/HSM client), AEAD/GCM encryption (W226
+adds encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated metadata for
+encrypted logical/WAL/basebackup artifacts, default keyed from the same
+passphrase/DEK; W230 optionally separates the MAC key via key file/operator
+hook but it is not AEAD and has no automatic rotation), or WAL archive
 encryption/offsite beyond the W210/W214 helpers; operators must add those
 layers. A
 recommended baseline policy (adjust to business/regulatory requirements and
@@ -1095,9 +1156,11 @@ recovery_target_action = 'promote'
 
 Key handling and honest limits: encryption is passphrase-only (AES-256-CBC +
 PBKDF2, salted, with W226 encrypt-then-MAC HMAC-SHA256 over ciphertext +
-authenticated manifest fields; no AEAD/GCM, no separate KMS/HSM MAC key, no
-KMS/HSM hook or automatic WAL-archive key rotation; `--kms-*` options are
-rejected with usage error). Offsite mode is a local second directory with
+authenticated manifest fields; no AEAD/GCM; W230 adds optional independent MAC
+key file or operator KMS/HSM MAC-key unwrap hook with v3 manifests, but no
+built-in external KMS/HSM client or automatic WAL-archive key rotation;
+`--kms-*` data-encryption-key hook options are still rejected with usage
+error). Offsite mode is a local second directory with
 mode-0444 files and
 append-only local manifests (plus optional `chattr +i`), **not** cloud
 object-lock/WORM or remote transport; replication/transport, retention
@@ -1245,9 +1308,10 @@ tampered/writable immutable offsite; every failed restore left target absent).
 
 Limits: passphrase-only AES-256-CBC + PBKDF2-HMAC-SHA256 with W226
 encrypt-then-MAC HMAC-SHA256 over ciphertext + authenticated manifest fields
-(no AEAD/GCM, no separate KMS/HSM MAC key or automatic key rotation; MAC key
-derives from the same passphrase file; legacy unauthenticated v1 manifests are
-refused). Offsite
+(W230 adds optional independent MAC key file/operator KMS/HSM MAC-key hook
+with v3 manifests; no AEAD/GCM, no built-in external KMS/HSM client, no
+automatic key rotation; default MAC key derives from the same passphrase file;
+legacy unauthenticated v1 manifests are refused). Offsite
 immutable mode is local 0444 + append-only local manifests + optional
 `chattr +i`, not cloud object-lock/WORM or remote transport; retention,
 basebackup scheduling, offsite shipping, and archiver monitoring remain
@@ -1562,8 +1626,10 @@ single-host observation, not a production RTO/RPO SLA.
 **Honest limits.** This wrapper is the native PostgreSQL 18 encrypted PITR
 path; passphrase-only OpenSSL AES-256-CBC + PBKDF2-HMAC-SHA256 with W226
 encrypt-then-MAC HMAC-SHA256 (reported as `encryption.mac_alg=hmac-sha256`,
-`authenticated=true`, and JSONL `mac=hmac-sha256`; no AEAD/GCM, separate
-KMS/HSM MAC key, KMS/HSM hook, or automatic key rotation) and separate local
+`authenticated=true`, and JSONL `mac=hmac-sha256`; W230 adds optional
+independent MAC key file/operator KMS/HSM MAC-key hook and reports
+`encryption.mac_key_source`/`mac_key_id` plus JSONL fields; no AEAD/GCM,
+built-in external KMS/HSM client, or automatic key rotation) and separate local
 mode-0444/append-only immutable offsite dirs (not cloud object-lock/WORM or
 remote transport) remain. Both basebackup and WAL use the same passphrase file
 (the helpers do not implement separate key rotation); losing it makes backups
@@ -1609,9 +1675,10 @@ PITR path; gated `--mode pgrust` is small-scale arm64 single-container
 experimental evidence only (`production_supported=false`, pgrust remains beta;
 native PG18 remains production PITR path). Passphrase-only OpenSSL
 AES-256-CBC + PBKDF2-HMAC-SHA256 with W226 encrypt-then-MAC HMAC-SHA256
-authentication (no AEAD/GCM, no separate KMS/HSM MAC key/hook, no automatic
-key rotation) and separate local mode-0444/append-only immutable offsite dirs
-(not cloud object-lock/WORM or remote transport) remain. Both basebackup and
+authentication (W230 adds optional independent MAC key file/operator KMS/HSM
+MAC-key hook and v3 manifests; no AEAD/GCM, no built-in external KMS/HSM
+client, no automatic key rotation) and separate local mode-0444/append-only
+immutable offsite dirs (not cloud object-lock/WORM or remote transport) remain. Both basebackup and
 WAL use the same passphrase file (the helpers do not implement separate key
 rotation); losing it makes backups unrecoverable. Reports/history are local
 files; the systemd timer has only been statically verified, not installed or
@@ -1620,16 +1687,33 @@ existing `pitr_drill.sh`/`pitr_cadence.sh`/`backup_cadence.sh` remain
 unchanged.
 
 
-**W226 authenticated artifacts.** All three encrypting paths now store
-`mac_alg`/`ciphertext_mac` (encrypt-then-MAC HMAC-SHA256) and every
-verify/restore/fetch path recomputes it: logical `.meta` (`restore_drill.sh`,
-`backup_cadence.sh`, `backup_logical.sh --offsite-verify-immutable`,
-`rekey_backup_envelope.sh`), WAL archive manifest/immutable v2 (push/fetch/
-verify/offsite), basebackup manifest/immutable v2 (backup/restore/verify/
-offsite), and this cadence wrapper. Offline suites at W226: 45
-`test_backup_encryption.sh`, 73 `test_backup_immutable_kms.sh`, 146
-`test_wal_archive_crypt.sh`, 274 merged `test_basebackup_crypt.sh`, 300 merged
-`test_pitr_encrypted_cadence.sh`, 50 `test_backup_cadence.sh`. Live validation
+**W226 authenticated artifacts / W230 independent MAC key.** All three
+encrypting paths now store `mac_alg`/`ciphertext_mac` (encrypt-then-MAC
+HMAC-SHA256) and every verify/restore/fetch path recomputes it: logical `.meta`
+(`restore_drill.sh`, `backup_cadence.sh`, `backup_logical.sh
+--offsite-verify-immutable`, `rekey_backup_envelope.sh`), WAL archive
+manifest/immutable (v2 derived; W230 v3 with `mac_key_source`/`mac_key_id`
+for independent MAC keys), basebackup manifest/immutable (same), and this
+cadence wrapper. With no separate MAC key the W226 derived-v2 construction is
+unchanged; optional `--mac-key-file`/`--mac-kms-unwrap-command` (+
+`--mac-kms-envelope-file`/`--mac-key-id`) selects the domain-separated W230 v3
+construction, records/authenticates `mac_key_source`/`mac_key_id`, verifies
+fail-closed on key/key-source/id mismatch, and is threaded through
+`backup_cadence.sh`/`pitr_encrypted_cadence.sh` reports and history
+(`mac_key_source`, `mac_key_id`, `authenticated`, `mac_alg`). Offline suites at
+W230: 70 `test_backup_encryption.sh`, 89 `test_backup_immutable_kms.sh`, 175
+`test_wal_archive_crypt.sh`, 304 `test_basebackup_crypt.sh`, 319
+`test_pitr_encrypted_cadence.sh`, 61 `test_backup_cadence.sh` (all PASS;
+`bash -n`/`shellcheck` clean). Live validation in disposable
+`postgres:18 --network none` arm64 (PG18.7/OpenSSL 3.5.10/Perl 5.40.1):
+logical backup/restore/immutable verify + KMS MAC hook, WAL push/fetch/verify +
+immutable v3 offsite, basebackup verify/restore, cadence verify-only with
+`mac_key_source=independent`/`mac_key_id`/`authenticated=true` report/history,
+20 fail-closed negatives and secret sweep PASS; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w230-separate-mac-key/`.
+Still AES-256-CBC/PBKDF2 (no AEAD/GCM), operator-supplied MAC key/KMS hook (no
+built-in external KMS/HSM client), no automatic key rotation, local 0444 not
+cloud WORM; prior gaps unchanged. Live validation
 in disposable `postgres:18 --network none` (PG18.7/OpenSSL 3.5.10/Perl 5.40.1):
 encrypted logical backup + immutable offsite verify + restore PASS; encrypted
 WAL archive push/fetch + immutable offsite PASS; encrypted basebackup
@@ -2726,10 +2810,12 @@ Rules for every branch:
   loopback only). However the scripts do not
   upload to remote object storage, enforce cloud object-lock/WORM retention,
   implement an external KMS/HSM client or key policy, use AEAD/GCM (W226 adds
-  encrypt-then-MAC HMAC-SHA256 keyed from the same passphrase/DEK, not AEAD and
-  no separate KMS/HSM MAC key), or encrypt/replicate cluster globals.
-  Basebackup and WAL-archive encryption have no KMS hook, no automatic key
-  rotation, and no scheduled
+  encrypt-then-MAC HMAC-SHA256 default keyed from the same passphrase/DEK, not
+  AEAD; W230 adds an optional independent MAC key file/operator KMS/HSM
+  MAC-key hook with v3 manifests, still no built-in external KMS/HSM client),
+  or encrypt/replicate cluster globals. Basebackup and WAL-archive encryption
+  have no data-encryption-key KMS hook, no automatic key rotation, and no
+  scheduled
   retention/transport management; add an external versioned/immutable offsite
   transport and key-rotation/HSM policy before relying on a backup for
   disaster recovery; `backup_cadence.sh`/`pitr_cadence.sh` reports/history are

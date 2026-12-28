@@ -1477,6 +1477,47 @@ verify. It is not a verification pass.
   fired, no x86_64/hosted CI/large-scale RTO-RPO SLA or promoted-target
   `--wal-dir` checksum binding; existing `pitr_drill.sh`/`pitr_cadence.sh`/
   `backup_cadence.sh` unchanged; no pgrust Rust change.
+- W230 update: added optional independent MAC key separation and operator
+  KMS/HSM MAC-key unwrap hook for all W226 encrypt-then-MAC encrypted paths
+  via `scripts/ops/mac_key_lib.sh` + extended `hmac_sha256_file.pl`
+  (`--mac-key-file` raw >=32-byte owner-only non-symlink file; 0644/short/
+  empty/symlink refused; or `--mac-kms-unwrap-command CMD` + optional
+  `--mac-kms-envelope-file`, env `MAC_KEY_ID`, raw key on stdout only to a
+  private 0600 temp file; `--mac-key-id` or non-secret `sha256:<16hex>`
+  fingerprint; key material never in argv/logs/meta/report). Derived v2
+  construction is unchanged when no separate key is configured; independent
+  keys use `mac_key = HMAC-SHA256(independent key,
+  "pgrust-encrypt-then-mac-key-v2")` and tag prefix `pgrust-etm-v3`.
+  Logical `.meta` authenticates `mac_key_source=derived|independent` +
+  `mac_key_id=none|<id>` (historical W226 meta without fields = derived/none);
+  independent WAL/basebackup/logical immutable manifests use v3 formats
+  (`pgrust-wal-archive-manifest-v3` 14 fields / immutable-v3 12,
+  `pgrust-basebackup-manifest-v3` 15 / immutable-v3 12,
+  `pgrust-immutable-offsite-manifest-v3` 11) while derived v2 manifests remain
+  compatible. Threaded through `backup_logical.sh`, `restore_drill.sh`,
+  `rekey_backup_envelope.sh` (preserve/recompute MAC; optional independent MAC
+  key rotation via `--new-mac-key-file`/`--new-mac-key-id`, derived->
+  independent source conversion refused), `backup_cadence.sh`,
+  `wal_archive_crypt.sh`, `basebackup_crypt.sh`, and
+  `pitr_encrypted_cadence.sh` (v2/v3 parse, consistency/config checks,
+  reports/history `mac_key_source`/`mac_key_id`/`authenticated`/`mac_alg`,
+  fetch/recovery option propagation). Missing/wrong key, tampered key_source/
+  key_id/ciphertext/metadata/MAC, and v2/v3 source mismatch fail closed.
+  Offline suites now 70 `test_backup_encryption.sh`, 89
+  `test_backup_immutable_kms.sh`, 175 `test_wal_archive_crypt.sh`, 304
+  `test_basebackup_crypt.sh`, 319 `test_pitr_encrypted_cadence.sh`, 61
+  `test_backup_cadence.sh` (all PASS; `perl -c`/`bash -n`/`shellcheck` clean).
+  Disposable `postgres:18 --network none` arm64 live (PG18.7, OpenSSL 3.5.10,
+  Perl 5.40.1): logical backup/restore/immutable verify + KMS MAC hook PASS,
+  WAL push/fetch/verify + immutable v3 offsite PASS, basebackup verify/restore
+  + `pg_verifybackup` PASS, `pitr_encrypted_cadence.sh --verify-only`
+  report/Markdown/history MAC fields PASS, 20 fail-closed negatives PASS with
+  targets absent, secret sweep PASS; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w230-separate-mac-key/`.
+  Remaining: still AES-256-CBC/PBKDF2 (no AEAD/GCM); independent MAC key/KMS
+  hook is operator-supplied (no built-in external KMS/HSM/cloud client); no
+  automatic key rotation; local 0444/append-only is not cloud WORM/remote
+  transport; W203/W210/W214/W222/W226/W227 gaps unchanged.
 - W175 update: reran the unmodified 112-test SQL selection in Linux Docker on
   current main binary code (reused W168 arm64 `main_main/full` dist artifact
   from `f1f6ea6c2e`; no crate changes to `c1b403aa53`): **99 PASS / 13 FAIL /
