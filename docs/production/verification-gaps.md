@@ -3467,3 +3467,44 @@ commit SHAs (with tag comments); `check_action_pins.sh --strict --check` is
 enforced in `verify-all.sh --lane script-lint` and `supply-chain.yml` comment
 references the check. Dependabot config added previously updates pins weekly.
 Hosted Actions dispatch remains blocked (HTTP 422, owner action).
+
+## W211 update (2026-12-28): upgrade completeness (pgrust->native cutover, pgrust plan apply, extension preflight)
+
+- **Cutover drill:** W211 closes the W205 direction gap: pgrust 0.4 -> native
+  PG18.7 live small-scale cutover drill PASS on `postgres:18 --network none`
+  with a heap+`pgrcolumnar` fixture via new
+  `cutover_drill.sh --convert-columnar-to-heap` forwarding (report field
+  `convert_columnar_to_heap`, usage-refused for pgrust target), 5
+  tables/checksums, sequence/roles/extensions, target switch write visible,
+  source unchanged/serviceable/rollback_ready=1, RTO 5s/RPO 0 frozen; plus
+  columnar-without-convert, active-writer (`failed_preflight`) and
+  simulation-verification-failure rollback negatives. Native->pgrust remains
+  W205 live. Offline `test_cutover_drill.sh` **23 passed** (was 20).
+- **Apply replication plan:** live-validated `apply_replication_plan.sh`
+  against a **pgrust 0.4 target** with a native PG18.7 publisher: physical and
+  logical slots, subscription with `slot_name`/`create_slot`/`enabled`/
+  `binary`/`streaming=parallel` + owner, active `pg_stat_subscription`, initial
+  3-row sync + streamed 4th row, idempotent rerun (applied 0 skipped 3), four
+  fail-closed negatives, no secret leak. Native PG18.7 target+source remains
+  W202; 102 offline tests unchanged.
+- **Extension preflight:** compared stock postgres:18 controls (46) vs pgrust
+  0.4 share (48): native-only = none (pgrust adds `pg_cron`, `vector`), so no
+  real stock missing control exists in that image; a clearly labelled
+  synthetic SQL-only fixture `scripts/ops/fixtures/w211-test-share/extension/
+  w211_fixture_ext` exercises missing-target refusal. Live:
+  `logical_upgrade.sh`/`cutover_drill.sh` refuse with
+  `extensions_preflight_missing=1` naming `w211_fixture_ext=1.0` (dry-run and
+  live; no target/dump), `--allow-missing-extension` unsafe override warning
+  works, and `pgcrypto`/`hstore`/`uuid-ossp` pass preflight ok=4 plus a live
+  logical migration with target extension inspection (`uuid_generate_v4()`
+  works on pgrust). `test_native_pg_migrate.sh` **97 passed** (counter
+  assertions); refusal messages now carry `extensions_preflight_missing`.
+- **Still open:** local arm64 Docker small-scale only, trust auth, no
+  TLS/SCRAM/DNS/service switch, no production cutover certification, large
+  scale, x86_64 or hosted CI; synthetic fixture is not real PostGIS/plpython/
+  C-extension install evidence; apply pgrust-target fixture uses superuser
+  owner and does not verify worker health/lag or long streaming; quiescence is
+  check-time only; cutover timings whole seconds/RPO=0 frozen drill only.
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/
+  w211-upgrade-completeness/`; details `docs/production/upgrade-live-results.md`
+  W211.

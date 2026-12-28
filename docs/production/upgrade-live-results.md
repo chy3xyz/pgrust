@@ -1825,3 +1825,165 @@ direction); cutover script times are whole seconds; RPO rows=0 only for the
 frozen drill; quiescence is check-time (not write fencing); no production
 config/TLS/DNS/service switch; **production_supported=false** procedural
 evidence only; large-scale/x86_64/hosted CI remain open.
+
+## W211 upgrade completeness: pgrust->native cutover, pgrust-target plan apply, extension preflight (2026-12-28)
+
+Status: **live Linux arm64 validation** in disposable Docker
+`postgres:18 --network none` containers as non-root `postgres` (uid 999,
+official PG18.7 tools `/usr/lib/postgresql/18/bin`), reusing the pgrust
+0.4-beta arm64 artifact at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w199-nbd-fixed/art`
+(`PostgreSQL 18.6 (pgrust 0.4-beta, build f1f6ea6)`). Script/docs/tests only;
+no Rust changes. Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w211-upgrade-completeness/`
+(`README.md`, `env.log`, `logs/`, `reports/`, `fixtures/`, `scripts/`,
+`sha256sums.txt`, plus cutover report subdirectories).
+
+### Script fixes and fixture
+
+- `scripts/ops/cutover_drill.sh` gains `--convert-columnar-to-heap` (forwarded
+  to `native_pg_migrate.sh` only with `--target-mode native`; usage error with
+  a pgrust target) and records `convert_columnar_to_heap` in
+  `cutover-drill-report.json`. Previously a pgrust->native cutover drill with
+  `pgrcolumnar` tables could not forward the required conversion flag and
+  failed closed before migration.
+- `logical_upgrade.sh` and `native_pg_migrate.sh` extension-preflight
+  refusals now include `extensions_preflight_missing=<N>` alongside the
+  existing `db:ext=version` list and boundary wording.
+- Added clearly labelled synthetic SQL-only fixture
+  `scripts/ops/fixtures/w211-test-share/extension/w211_fixture_ext.control`
+  and `w211_fixture_ext--1.0.sql` (`W211 TEST FIXTURE ONLY`, not a real
+  upstream/contrib/PostGIS extension).
+
+### 1. Cutover drill pgrust 0.4 -> native PG18.7 (`logs/task1-*`)
+
+Fixture `appdb`: heap tables `accounts` (pgcrypto digests), `attrs` (hstore),
+`orders` + `order_seq` (`setval=42,true`), `cutover_probe` (1 row), and
+`pgrcolumnar` table `events` (3 rows inserted, 1 updated, 1 deleted via
+`CREATE ACCESS METHOD pgrcolumnar ... USING pgrcolumnar`); extensions
+`pgcrypto=1.3`, `hstore=1.4`, `plpgsql=1.0`.
+
+1. **Clean cutover PASS rc=0** with `--convert-columnar-to-heap`,
+   `--switch-sql "INSERT INTO cutover_probe(id,note) VALUES (100,'switched')"`
+   and read-only `--rollback-probe-sql "SELECT count(*) FROM accounts"`:
+   `CUTOVER_DRILL_OK status=passed production_supported=false source_mode=pgrust
+   target_mode=native`; report `clean-cutover/cutover-drill-report.json`
+   `status=passed`, `convert_columnar_to_heap=1`, `verification_ok=1`,
+   `source_unchanged=1`, `source_serviceable=1`, `rollback_ready=1`,
+   `switch_simulated=1`, `writes_visible_on_target=1`; timings preflight=0
+   migration=4 verify=1 switch=0 rollback_check=0 downtime=5 rto=5
+   rto_achieved=1 rpo_rows=0 total=6; counters databases=1 tables=5
+   checksums=5 sequences=1 extensions=3 switch_statements=1
+   rollback_probes=1. Target inspection: extensions
+   `hstore=1.8,pgcrypto=1.4,plpgsql=1.0`, `events` access method `heap`,
+   matching row checksums, sequence `42|t`, role `app_owner`, probe
+   `2:1:initial,100:switched` (target write visible). Source inspection after
+   all drills: `events` still `pgrcolumnar`, extensions still
+   `hstore=1.4,pgcrypto=1.3`, probe `1:1:initial`, sequence `42|t` unchanged
+   and serviceable for rollback.
+2. **Negatives:** columnar fixture without `--convert-columnar-to-heap`
+   dry-run exited 1 listing `pgrcolumnar` and remediation, creating no
+   target/dump/work/evidence; `pg_sleep(120)` open transaction made the live
+   drill exit 1 `failed_preflight` with
+   `require-quiesced found open/active client transaction(s)`, report
+   `status=failed_preflight`, no target/dump; `--simulate-verification-failure`
+   after a real migration exited 1
+   `failed_verification_rollback_source_retained`, source snapshot
+   byte-identical and serviceable, `switch_simulated=0`,
+   `writes_visible_on_target=0`, and independent target inspection showed
+   pre-switch `probe=1:1:initial` with `forbidden_rows=0` (the switch SQL's
+   `id=200` row was not inserted).
+3. Separate probe confirmed pgrust 0.4 can create `uuid-ossp` 1.1
+   (`logs/pgrust-uuid-ossp-probe.log`).
+
+### 2. `apply_replication_plan.sh` against pgrust 0.4 target (`logs/task2-*`)
+
+Native PG18.7 publisher (`wal_level=logical`, table `t(id,v)` with 3 rows,
+publication `w202_pub`, loopback trust) + pgrust 0.4 target (`wal_level=logical`,
+`app_owner` superuser role, `appdb` with empty table `t`). Plan in exact
+`pgrust-migration-replication-plan-v1` shape: physical slot `w202_phys_slot`,
+logical slot `w202_log_slot` (`test_decoding`, `appdb`), subscription
+`w202_sub` (owner `app_owner`, enabled true, slotname `w202_sub_slot`,
+publication `w202_pub`, binary false, stream parallel, `conninfo=REDACTED`);
+conninfo supplied only via mode-0600 file with a test-only password marker.
+
+- `--dry-run` printed masked `CONNECTION 'REDACTED'` SQL; `--check` printed
+  `CHECK_OK ... slots=2 subscriptions=1`; no secret leak.
+- **Apply #1 PASS** (`reports/task2-apply1-pgrust.json`): 2 slots applied and
+  1 subscription applied (`APPLY_REPLICATION_PLAN_OK ... slots_applied=2
+  slots_skipped=0 subscriptions_applied=1 subscriptions_skipped=0`). Target
+  has physical `w202_phys_slot` and logical `w202_log_slot`
+  (`test_decoding`/`appdb`); subscription `w202_sub` owned by `app_owner`,
+  enabled, slotname `w202_sub_slot`, publications `{w202_pub}`, binary false,
+  substream `p`; `pg_stat_subscription` active with matching LSNs; publisher
+  has active slot `w202_sub_slot` (`pgoutput`); initial 3 rows synced and a
+  post-subscription source insert (`id=4`) streamed to the pgrust target
+  (4 rows: `1|one,2|two,3|three,4|four`). Pgrust 0.4 supports these
+  `CREATE SUBSCRIPTION` options including `streaming=parallel`,
+  `ALTER SUBSCRIPTION ... OWNER TO`, physical/logical slot creation and
+  logical apply streaming.
+- **Apply #2 idempotent PASS** (`reports/task2-apply2-pgrust.json`): applied
+  0 skipped 3 (2 slots + 1 subscription), counts unchanged.
+- **Negatives all exit 1, no mutation:** insecure conninfo mode 0644, wrong
+  plan format v2, existing slot plugin mismatch (`test_decoding` vs
+  `pgoutput`, FAIL report `reports/task2-neg-mismatch-pgrust.json`), missing
+  target owner role `missing_owner`; target counts remained 2 slots/1
+  subscription. Secret marker scan across logs/reports/plan clean.
+- Status: live apply is now validated on **native PG18.7 target (W202) and
+  pgrust 0.4 target (W211)**. Still requires operator conninfo secrets file,
+  target `wal_level=logical`/roles/DBs/tables, publisher-side old
+  subscription/slot cleanup and subscriber resync; apply does not wait for
+  initial sync/worker health or monitor lag.
+
+### 3. Extension preflight (`logs/task3-*`)
+
+- Real control comparison: stock `postgres:18` image has **46** extension
+  controls; pgrust 0.4 artifact share has **48**; native-only controls absent
+  from pgrust = **none**; pgrust-only = `pg_cron`, `vector`
+  (`logs/task3-control-diff.txt`). Thus no real stock native PG18 extension
+  control is missing from this pgrust artifact; no PostGIS/plpython/contrib
+  install is claimed. The clearly labelled SQL-only fixture
+  `w211_fixture_ext` (mounted only into the disposable container's native
+  extension dir to create it in a source DB) exercises missing-target-control
+  refusal.
+- **Supported PASS:** source DB with `pgcrypto=1.3`, `hstore=1.4`,
+  `uuid-ossp=1.1` (plus plpgsql): both `logical_upgrade.sh` and
+  `native_pg_migrate.sh` dry-run preflight exit 0 with
+  `preflight_ok=4 preflight_missing=0` and pgcrypto/hstore version-mismatch
+  warnings. A live `logical_upgrade.sh --globals --metadata
+  --update-extensions --extension-preflight --require-quiesced` completed
+  (`LOGICAL_UPGRADE_OK ... extensions_upgraded=2 extensions_updated=0
+  extensions_preflight_ok=4 extensions_preflight_missing=0`, pgcrypto 1.3->1.4,
+  hstore 1.4->1.8, uuid-ossp 1.1); target inspection confirmed all three
+  extensions, identical crypto checksum, uuid-ossp row count 2 and
+  `uuid_generate_v4() IS NOT NULL` true, plain rows 2.
+- **Unsupported fixture refusal:** `logical_upgrade.sh --dry-run` exited 1
+  with `refusing migration: source extension(s) are not available in the
+  pgrust target ... extunsupported_fixture:w211_fixture_ext=1.0;
+  extensions_preflight_missing=1` and no target/dump. `cutover_drill.sh
+  --dry-run` exited 1 `CUTOVER_DRILL_DRY_RUN_FAIL status=failed_preflight`
+  with the same counter/name and no target/dump/work/evidence; the live
+  cutover refusal exited 1 with report `status=failed_preflight`, no
+  target/dump. `--allow-missing-extension w211_fixture_ext` dry-run exited 0
+  with `preflight_ok=1 preflight_missing=0 preflight_allowed_missing=1` and
+  the unsafe-override warning, no target/dump.
+
+### Validation and remaining gaps
+
+- Offline: `scripts/ops/test_cutover_drill.sh` **23 passed, 0 failed** (was
+  20; new `--convert-columnar-to-heap` help/usage, pgrust->native columnar
+  refusal-vs-convert dry-runs, missing-extension counter assertion, report
+  field marker); `scripts/ops/test_native_pg_migrate.sh` **97 passed, 0
+  failed** (missing-extension cases assert `extensions_preflight_missing=N`);
+  `scripts/ops/test_apply_replication_plan.sh` **102 passed, 0 failed**;
+  `bash -n`/`shellcheck` clean. Lanes `doc-paths`, `script-lint`,
+  `security-ratchet` recorded in the W211 commit.
+- Remaining (not production cutover certification): small-scale local arm64
+  Docker only; trust auth on loopback/private sockets, no TLS/SCRAM
+  production credentials, no DNS/service switch or production config;
+  large-scale/perf, x86_64, hosted CI and production cutover certification
+  remain open; cutover timings are whole seconds and RPO=0 only for the frozen
+  drill; quiescence is check-time (not fencing); unsupported-extension fixture
+  is synthetic (no real missing stock control and no live PostGIS/plpython
+  install); apply pgrust-target fixture uses a superuser subscription owner
+  and does not validate apply-worker health/lag or long-running streaming.

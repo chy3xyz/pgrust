@@ -247,6 +247,7 @@ out=$(bash "$DRILL" --help)
 case "$out" in *"Usage: cutover_drill.sh"*) ;; *) fail "help" "missing usage" ;; esac
 case "$out" in *"--extension-preflight"*) ;; *) fail "help" "missing --extension-preflight marker" ;; esac
 case "$out" in *"--require-quiesced"*) ;; *) fail "help" "missing --require-quiesced marker" ;; esac
+case "$out" in *"--convert-columnar-to-heap"*) ;; *) fail "help" "missing convert-columnar-to-heap option" ;; esac
 case "$out" in *"--simulate-verification-failure"*) ;; *) fail "help" "missing simulate-verification-failure option" ;; esac
 case "$out" in *"--switch-sql"*) ;; *) fail "help" "missing --switch-sql" ;; esac
 case "$out" in *"--rollback-probe-sql"*) ;; *) fail "help" "missing --rollback-probe-sql" ;; esac
@@ -275,6 +276,8 @@ run_expect "new-port-equals-source" 2 "must differ from source --port" -- \
     bash "$DRILL" "${BASE_ARGS[@]}" --new-port 55440 --dry-run
 run_expect "empty-switch-sql-refused" 2 "--switch-sql must not be empty" -- \
     bash "$DRILL" "${BASE_ARGS[@]}" --switch-sql "   " --dry-run
+run_expect "convert-columnar-wrong-target-refused" 2 "--convert-columnar-to-heap is only valid with --target-mode native" -- \
+    bash "$DRILL" "${BASE_ARGS[@]}" --convert-columnar-to-heap --dry-run
 assert_no_path "usage" "$NEWDATA" "$DUMPDIR" "$WORKDIR" "$EVIDENCEDIR"
 
 new_case "flavor"
@@ -349,6 +352,33 @@ case "$out" in *"CUTOVER_DRILL_DRY_RUN_OK"*"source_mode=pgrust target_mode=nativ
 pass "dryrun-pgrust-to-native"
 assert_no_path "dryrun-pgrust-to-native" "$NEWDATA" "$DUMPDIR" "$WORKDIR" "$EVIDENCEDIR"
 
+new_case "dryrun-pgrust-to-native-columnar-refused"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" STUB_COLUMNAR="public.events||r" \
+    bash "$DRILL" --source-mode pgrust --target-mode native \
+    --source-bin "$PGRUST_SRC" --target-bin "$PG_BIN" --pg-bin "$PG_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres \
+    --db appdb --source-datadir "$SRC_DATADIR" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --work-dir "$WORKDIR" --evidence-dir "$EVIDENCEDIR" --new-port 55450 --dry-run 2>&1 || true)
+case "$out" in *"refusing migration: source contains pgrcolumnar table"*"--convert-columnar-to-heap"*) ;; *) fail "dryrun-pgrust-to-native-columnar-refused" "missing columnar refusal: $out" ;; esac
+case "$out" in *"CUTOVER_DRILL_DRY_RUN_FAIL"*) ;; *) fail "dryrun-pgrust-to-native-columnar-refused" "missing fail marker: $out" ;; esac
+pass "dryrun-pgrust-to-native-columnar-refused"
+assert_no_path "dryrun-pgrust-to-native-columnar-refused" "$NEWDATA" "$DUMPDIR" "$WORKDIR" "$EVIDENCEDIR"
+
+new_case "dryrun-pgrust-to-native-columnar-convert"
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" STUB_COLUMNAR="public.events||r" \
+    bash "$DRILL" --source-mode pgrust --target-mode native \
+    --source-bin "$PGRUST_SRC" --target-bin "$PG_BIN" --pg-bin "$PG_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres \
+    --db appdb --source-datadir "$SRC_DATADIR" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --work-dir "$WORKDIR" --evidence-dir "$EVIDENCEDIR" --new-port 55450 \
+    --convert-columnar-to-heap --dry-run 2>&1) || \
+    fail "dryrun-pgrust-to-native-columnar-convert" "expected exit 0: $out"
+case "$out" in *"CUTOVER_DRILL_DRY_RUN_OK"*"source_mode=pgrust target_mode=native"*) ;; *) fail "dryrun-pgrust-to-native-columnar-convert" "missing OK markers: $out" ;; esac
+pass "dryrun-pgrust-to-native-columnar-convert"
+assert_no_path "dryrun-pgrust-to-native-columnar-convert" "$NEWDATA" "$DUMPDIR" "$WORKDIR" "$EVIDENCEDIR"
+
 new_case "dryrun-pgrust-to-native-missing-ext"
 out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\ndblink|1.0\npostgis|3.4')" \
     bash "$DRILL" --source-mode pgrust --target-mode native \
@@ -359,6 +389,7 @@ out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\ndblink|1.0\npostgis|3.4')" \
     --work-dir "$WORKDIR" --evidence-dir "$EVIDENCEDIR" --new-port 55450 --dry-run 2>&1 || true)
 case "$out" in *"refusing migration: source extension(s) are not available"*) ;; *) fail "dryrun-pgrust-to-native-missing-ext" "missing native extension refusal: $out" ;; esac
 case "$out" in *"appdb:dblink"*"appdb:postgis"*) ;; *) fail "dryrun-pgrust-to-native-missing-ext" "missing extension list: $out" ;; esac
+case "$out" in *"extensions_preflight_missing=2"*) ;; *) fail "dryrun-pgrust-to-native-missing-ext" "missing extensions_preflight_missing counter: $out" ;; esac
 pass "dryrun-pgrust-to-native-missing-ext"
 assert_no_path "dryrun-pgrust-to-native-missing-ext" "$NEWDATA" "$DUMPDIR" "$WORKDIR" "$EVIDENCEDIR"
 
@@ -384,6 +415,8 @@ assert_no_path "live-symlink-evidence-refused" "$NEWDATA" "$DUMPDIR" "$WORKDIR"
 
 grep -q 'logical_upgrade.sh' "$DRILL" || fail "static-markers" "cutover drill does not reference logical_upgrade.sh"
 grep -q 'native_pg_migrate.sh' "$DRILL" || fail "static-markers" "cutover drill does not reference native_pg_migrate.sh"
+grep -q -- '--convert-columnar-to-heap' "$DRILL" || fail "static-markers" "missing --convert-columnar-to-heap marker"
+grep -q 'convert_columnar_to_heap' "$DRILL" || fail "static-markers" "missing convert_columnar_to_heap report field"
 grep -q -- '--extension-preflight' "$DRILL" || fail "static-markers" "missing --extension-preflight marker"
 grep -q -- '--require-quiesced' "$DRILL" || fail "static-markers" "missing --require-quiesced marker"
 grep -q -- '--update-extensions' "$DRILL" || fail "static-markers" "missing --update-extensions marker"

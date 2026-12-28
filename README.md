@@ -378,11 +378,16 @@ sanitizer/live drills were not executed in this batch. See `docs/ci-matrix.md`.
   [upgrade](docs/runbooks/upgrade.md),
   [observability](docs/runbooks/observability.md), and
   [replication/failover](docs/runbooks/replication-failover.md).
-- Extension boundary and cutover drill (W205):
+- Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
-  `production_supported=false`), and live results in
-  [upgrade-live-results](docs/production/upgrade-live-results.md).
+  `production_supported=false`; W211 adds pgrust->native live validation with
+  `--convert-columnar-to-heap`, pgrust-target plan apply live validation, and
+  extension preflight `extensions_preflight_missing` refusal counter), and live
+  results in [upgrade-live-results](docs/production/upgrade-live-results.md).
+  Both cutover directions are locally live on arm64 Docker small fixtures;
+  large scale, TLS/DNS, production certification, x86_64 and hosted CI remain
+  open.
 - Security: [SECURITY.md](SECURITY.md),
   [threat model](docs/security/threat-model.md), and
   [hardening guide](docs/security/hardening.md).

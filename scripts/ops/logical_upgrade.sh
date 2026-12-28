@@ -1988,7 +1988,7 @@ EOF
     ext_idx=$((ext_idx + 1))
 done
 if [ -n "$UNSUPPORTED_EXT_LIST" ]; then
-    die "refusing migration: source extension(s) are not available in the pgrust target (share/extension or --extension-dir: ${EXTENSION_DIR:-${FOUND_SHARE_DIR:-<not found>}}/extension):$UNSUPPORTED_EXT_LIST; extension preflight is fail-closed (no C ABI/dlopen; bundled in-tree controls only; see docs/production/extension-support-boundary.md); install/use a matched pgrust build or export those objects manually; no dump or target was created"
+    die "refusing migration: source extension(s) are not available in the pgrust target (share/extension or --extension-dir: ${EXTENSION_DIR:-${FOUND_SHARE_DIR:-<not found>}}/extension):$UNSUPPORTED_EXT_LIST; extensions_preflight_missing=$EXT_PREFLIGHT_MISSING; extension preflight is fail-closed (no C ABI/dlopen; bundled in-tree controls only; see docs/production/extension-support-boundary.md); install/use a matched pgrust build or export those objects manually; no dump or target was created"
 fi
 if [ "$EXT_DEFAULT_MISMATCH_COUNT" -gt 0 ]; then
     warn "extension default_version mismatch (preflight):$EXT_DEFAULT_MISMATCH; restored extensions are created at the target default_version by pg_restore; pass --update-extensions to explicitly ALTER EXTENSION UPDATE any restored extension not at the target default (fail-closed)"
