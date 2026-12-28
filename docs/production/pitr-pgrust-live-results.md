@@ -2642,7 +2642,8 @@ Result `W188_LIVE_RESULT: PASS`; evidence
 `evidence/`). Containers/temp were removed; no host packages installed.
 
 Remaining limits: the recovery/standby checks used `DB_SHUTDOWNED_IN_RECOVERY`
-state-patched copies of a real stopped PGDATA, not a separately built live
+state-patched copies of a real stopped PGDATA (a real live standby stop
+is now covered by W200 at the end of this document), not a separately built live
 hot-standby/PITR stop; recovery in-progress still fails closed (upstream could
 commit); WAL epochs are correlated conservatively via `nextXid`/`oldestXid` +
 post-`TABLE_DIR_GEN` LSN (+ primary checkpoint bound) because WAL carries no
@@ -2845,3 +2846,40 @@ The pgrust source, native reference source, disposable restore targets, all
 temporary directories under `/tmp` inside the container, and the `w43-ops`
 container were removed after capturing the evidence above. No other running
 containers or host artifacts were modified.
+
+## W200 real stopped hot-standby PGDATA pg_checksums (2026-12-28)
+
+W200 closes the W188 remaining gap ("recovery/standby evidence used
+state-patched real PGDATA copies, no separately built live standby stop").
+
+- **Code:** read-only `pg_checksums --check` (including `--wal-dir` checks)
+  now accepts `DB_IN_ARCHIVE_RECOVERY` (state 5, immediate/crash-stopped
+  standby) with a loud `cluster is in archive recovery state` warning while
+  still running all checksum/columnar/WALGEN/WAL checks; mutating modes
+  (`--enable`/`--disable`/`--repair-walgen`) still require clean shutdown
+  states. `XactStatusOracle` trusts explicit CLOG `COMMITTED`/`ABORTED` in
+  archive-recovery state while `IN_PROGRESS` remains fail-closed. Tests:
+  `pg_checksums_cli` **26 unit + 74 CLI** (2 new CLI tests), fmt/clippy
+  `-D warnings` clean, security-ratchet OK.
+- **Live drill** (`scripts/ops/standby_pgchecksums_drill.sh`, offline
+  `test_standby_pgchecksums_drill.sh` 9 PASS wired into script-dry-runs;
+  disposable `postgres:18 --network none`, W168 pgrust arm64 artifact,
+  official PG18 pg_basebackup/pg_verifybackup/psql, fixed binary SHA-256
+  `e5797c57...853f3c`): primary -> physical hot standby with
+  `pgrcolumnar`/`pgrc_flush` and heap committed, rolled-back, and open-txn
+  workload; standby replayed to LSN `0/40000F8`, matching rows
+  (`heap=[1:committed,2:committed-2]`,
+  `columnar=[1:base1,2:base2,3:committed-flush]`), WALGEN/CURRENT=9 agree.
+  **11 checks + 7 negatives PASS**: fast-stop (SIGTERM, state 2),
+  immediate-stop (SIGQUIT, state 5) and crash-kill (SIGKILL, state 5)
+  copies pass `--check --wal-dir` and plain `--check` read-only
+  (before/after tree hashes equal, 0 bad checksums/columnar files/WAL
+  generations, state-5 warning present, `--enable` refused with
+  `cluster must be shut down`, byte-identical); negatives corrupt heap
+  page, corrupt columnar part, corrupt WAL magic (`invalid WAL page
+  magic`), truncated WAL, empty `--wal-dir`, missing `--wal-dir` path all
+  fail closed (rc=1). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w200-standby-pgchecksums/`.
+  Still single-host small-scale experimental evidence
+  (`production_supported=false`); multi-node/fencing/scale, x86_64/hosted
+  CI and online recovery checks remain open.

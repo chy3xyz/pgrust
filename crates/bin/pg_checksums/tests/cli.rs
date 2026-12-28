@@ -9,9 +9,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use controldata_utils::{
-    crc_of_image, ControlFileData, CATALOG_VERSION_NO, DB_IN_PRODUCTION, DB_SHUTDOWNED,
-    DB_SHUTDOWNED_IN_RECOVERY, OFFSETOF_CRC, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION,
-    SIZEOF_CONTROL_FILE_DATA,
+    crc_of_image, ControlFileData, CATALOG_VERSION_NO, DB_IN_ARCHIVE_RECOVERY, DB_IN_PRODUCTION,
+    DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, OFFSETOF_CRC, PG_CONTROL_FILE_SIZE,
+    PG_CONTROL_VERSION, SIZEOF_CONTROL_FILE_DATA,
 };
 use pgrc_format::bankstats::{build_image, ColInput, PartIdent};
 use pgrc_format::facts::{FactsHeader, FactsImage};
@@ -953,6 +953,63 @@ fn control_file_errors_match_c() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stderr, "");
     assert!(stdout.contains("Checksum operation completed\n"));
+}
+
+#[test]
+fn check_accepts_archive_recovery_state_read_only_but_mutating_modes_refuse() {
+    let dir = TempDir::new("archive-recovery-control");
+    let mut cf = sample_control_file(1);
+    cf.state = DB_IN_ARCHIVE_RECOVERY;
+    write_control_file_data(dir.path(), &cf);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let before = snapshot_tree(dir.path());
+    let warning = "pg_checksums: warning: cluster is in archive recovery state; running read-only --check on an offline (stopped/crashed) standby copy (all checks remain enabled, but interrupted recovery may leave torn pages)\n";
+    let quoted = dir.path_str();
+    for args in [vec!["--check", quoted], vec![quoted]] {
+        let (stdout, stderr, code) = run(&args);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stderr, warning);
+        assert!(
+            stdout.contains("Checksum operation completed\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Bad checksums:  0\n"), "{stdout}");
+    }
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "archive-recovery check must be read-only"
+    );
+
+    let wal_dir = dir.path().join("pg_wal");
+    let wal_dir_str = wal_dir.to_str().expect("wal dir");
+    for (label, args) in [
+        ("enable", vec!["--enable", "--no-sync", quoted]),
+        ("disable", vec!["--disable", quoted]),
+        (
+            "repair-walgen",
+            vec!["--repair-walgen", "--wal-dir", wal_dir_str, quoted],
+        ),
+    ] {
+        let (_, stderr, code) = run(&args);
+        assert_eq!(code, 1, "{label}: {stderr}");
+        assert_eq!(
+            stderr, "pg_checksums: error: cluster must be shut down\n",
+            "{label}"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(dir.path()),
+            "{label}: refused mode must not write"
+        );
+    }
+
+    let mut running_cf = sample_control_file(1);
+    running_cf.state = DB_IN_PRODUCTION;
+    write_control_file_data(dir.path(), &running_cf);
+    let (_, stderr, code) = run(&["--check", quoted]);
+    assert_eq!(code, 1);
+    assert_eq!(stderr, "pg_checksums: error: cluster must be shut down\n");
 }
 
 #[test]
@@ -5568,6 +5625,85 @@ fn walgen_check_recovery_state_classifies_committed_aborted_and_in_progress() {
     assert!(
         stderr.contains("publisher fxid 10 status in-progress")
             && stderr.contains("not a clean primary shutdown"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn walgen_check_archive_recovery_state_uses_explicit_status_and_fails_closed_in_progress() {
+    // Crash-stopped standby copy (DB_IN_ARCHIVE_RECOVERY) is accepted by
+    // read-only --check, with the same fail-closed publisher classification
+    // as DB_SHUTDOWNED_IN_RECOVERY: explicit CLOG/WAL terminal evidence is
+    // trusted, in-progress remains InProgress, and no crash-implicit abort.
+    let warning_prefix =
+        "pg_checksums: warning: cluster is in archive recovery state; running read-only --check";
+
+    let fx = walgen_fixture("walgen-archive-recovery-aborted", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_archive_recovery",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_IN_ARCHIVE_RECOVERY);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 2);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.starts_with(warning_prefix), "{stderr}");
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 1\n"),
+        "{stdout}"
+    );
+    let (_, verbose_err, verbose_code) = run_check_wal(fx.dir.path(), &wal_dir, true);
+    assert_eq!(verbose_code, 0, "{verbose_err}");
+    assert!(
+        verbose_err.starts_with(warning_prefix)
+            && verbose_err.contains("pg_xact marks xid 10 aborted")
+            && verbose_err.contains("[evidence: CLOG]"),
+        "{verbose_err}"
+    );
+
+    let fx = walgen_fixture("walgen-archive-recovery-committed", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_archive_recovery",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_IN_ARCHIVE_RECOVERY);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 1);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.starts_with(warning_prefix), "{stderr}");
+    assert!(
+        stderr.contains("missing_generation")
+            && stderr.contains("publisher fxid 10 status committed"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    let fx = walgen_fixture("walgen-archive-recovery-in-progress", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_archive_recovery_inprogress",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_IN_ARCHIVE_RECOVERY);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 0);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.starts_with(warning_prefix), "{stderr}");
+    assert!(
+        stderr.contains("publisher fxid 10 status in-progress")
+            && stderr.contains("not a clean primary shutdown (state 5)"),
         "{stderr}"
     );
     assert!(

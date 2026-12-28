@@ -17,10 +17,11 @@
 //!   aborted, and `SUB_COMMITTED` is resolved through `pg_subtrans` parent
 //!   links when complete (otherwise unknown). In a clean primary
 //!   `DB_SHUTDOWNED` image, CLOG `IN_PROGRESS` with no matching prepared file
-//!   is a crash-implicit abort; in `DB_SHUTDOWNED_IN_RECOVERY` (standby/PITR)
-//!   explicit CLOG `COMMITTED`/`ABORTED` statuses remain durable and are
-//!   trusted, while `IN_PROGRESS` could still commit upstream and stays
-//!   `InProgress`.
+//!   is a crash-implicit abort; in `DB_SHUTDOWNED_IN_RECOVERY` (cleanly
+//!   stopped standby/PITR) and read-only `DB_IN_ARCHIVE_RECOVERY`
+//!   (crash-stopped standby copy) explicit CLOG `COMMITTED`/`ABORTED`
+//!   statuses remain durable and are trusted, while `IN_PROGRESS` could still
+//!   commit upstream and stays `InProgress`.
 //! - Standard `RM_XACT_ID` WAL records (`COMMIT`, `ABORT`, `PREPARE`,
 //!   `COMMIT_PREPARED`, `ABORT_PREPARED`) decoded while scanning `--wal-dir`.
 //!   WAL records carry only the bare 32-bit xid; a record is correlated to a
@@ -45,7 +46,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use controldata_utils::{ControlFileData, DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY};
+use controldata_utils::{
+    ControlFileData, DB_IN_ARCHIVE_RECOVERY, DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY,
+};
 use types_core::xact::{
     TRANSACTION_STATUS_ABORTED, TRANSACTION_STATUS_COMMITTED, TRANSACTION_STATUS_IN_PROGRESS,
     TRANSACTION_STATUS_SUB_COMMITTED,
@@ -658,11 +661,14 @@ impl XactStatusOracle {
     /// recovery/standby publisher returns `Unknown` or `InProgress` so callers
     /// keep the conservative refusal.
     pub(crate) fn verdict(&self, fxid: u64) -> PublisherVerdict {
-        if self.control_state != DB_SHUTDOWNED && self.control_state != DB_SHUTDOWNED_IN_RECOVERY {
+        if self.control_state != DB_SHUTDOWNED
+            && self.control_state != DB_SHUTDOWNED_IN_RECOVERY
+            && self.control_state != DB_IN_ARCHIVE_RECOVERY
+        {
             return PublisherVerdict::new(
                 PublisherStatus::Unknown,
                 format!(
-                    "pg_control state {} is not a shut-down state; offline publisher status is unavailable",
+                    "pg_control state {} is not a shutdown or recovery state; offline publisher status is unavailable",
                     self.control_state
                 ),
                 EvidenceSource::None,
@@ -1479,6 +1485,24 @@ mod tests {
         let inprog = oracle.verdict(12);
         assert_eq!(inprog.status, PublisherStatus::InProgress);
         assert!(inprog.reason.contains("not a clean primary shutdown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_recovery_state_trusts_explicit_status_and_keeps_in_progress_fail_closed() {
+        let dir = temp_datadir("archive-recovery-explicit");
+        let datadir = dir.to_string_lossy().into_owned();
+        write_xact_stat(&dir, 10, 1);
+        write_xact_stat(&dir, 11, 2);
+        write_xact_stat(&dir, 12, 0);
+        let oracle = XactStatusOracle::new(&datadir, &control(DB_IN_ARCHIVE_RECOVERY, 20));
+        assert_eq!(oracle.verdict(10).status, PublisherStatus::Committed);
+        assert_eq!(oracle.verdict(11).status, PublisherStatus::Aborted);
+        let inprog = oracle.verdict(12);
+        assert_eq!(inprog.status, PublisherStatus::InProgress);
+        assert!(inprog
+            .reason
+            .contains("not a clean primary shutdown (state 5)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
