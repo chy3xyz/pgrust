@@ -847,6 +847,38 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   Byzantine consensus), remote SSH process kill fence (not STONITH/hardware/
   cloud fence), management SSH unpartitioned, small fixture, no HA soak/high-
   load/multi-region/power-loss/hosted CI; HA remains `production_supported=false`.
+- Real 3-node etcd HA coordination lab (W249): installed official etcd
+  v3.5.37 (`etcd-v3.5.37-linux-amd64.tar.gz` SHA-256 `0efac60d...` verified
+  against release `SHA256SUMS`) on VPS1/VPS2/VPS3 as unprivileged
+  `pgrustlab`, with TLS/mTLS CA + per-node server/peer certs (SANs
+  localhost/127.0.0.1 + all three VPS public IPs), `client-cert-auth` and
+  `peer-client-cert-auth`, auth/RBAC (`root`, `pgrust` role `pgrust-ha` rw
+  prefix `/pgrust/`, no-password CN user `pgrust-controller`), random
+  passwords stored only remote `/opt/pgrust-lab/etcd/secrets/*.pw` mode 0600,
+  and firewall rules restricting 2379/2380 to the three peer IPs (VPS1/VPS2
+  iptables `PGRUST_ETCD_GUARD`; VPS3 ufw six peer allows; non-peer probes
+  dropped; SSH 22 unaffected). Validated from VPS3: JSON gateway **24/24
+  PASS** (token auth, put/range, txn CAS create/mod revision success/failure,
+  lease grant/keepalive/expiry deletion/revoke, watch PUT events, outside
+  `/pgrust/` and `/pgrust2/` denied, no-token/wrong-password/no-cert/
+  non-empty-CN negatives, root admin); documented etcd v3.5.37 auth+mTLS
+  gateway behavior (empty-CN `gateway-client.crt` + token required;
+  server cert needs `serverAuth,clientAuth` EKU; default simple tokens TTL
+  300 s need re-auth on 401). gRPC/etcdctl auth matrix + TLSv1.3 client/peer
+  verification PASS. Quorum test: stopped only VPS3 etcd process (SSH stayed
+  up) -> VPS1+VPS2 2/3 quorum accepted linearizable write/read and lease
+  grant/put/keepalive/revoke; stopped endpoint refused; restarted VPS3
+  caught up and 3/3 healthy. Helpers
+  `scripts/ha/etcd_lab_setup.sh`, `scripts/ha/etcd_lab_validate.sh`; doc
+  `docs/production/etcd-ha-lab.md`; remote README
+  `/opt/pgrust-lab/etcd/README.lab.md`; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w249-etcd-lab/`. Cluster left
+  running for pgrust HA live integration; test keys deleted (`/pgrust/`
+  empty). **Caveats:** lab-only/no systemd persistence (VPS1/2 iptables
+  runtime-only; VPS3 ufw rules persist until cleanup), only one-node stop
+  tested (no 2-node no-quorum/firewall-partition test), simple unsigned
+  tokens/no JWT, no cert rotation/CRL/HSM/KMS, no multi-region/24 h soak;
+  supervisor/pgrust integration with this cluster not yet run.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
