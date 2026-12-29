@@ -5105,3 +5105,51 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   VPS4 24 h 3000-connection clean soak was untouched and still running.
   pgrust HA remains `production_supported=false`; native PG18 remains source of
   truth.
+
+## W251 update (2026-12-29): production-oriented HA deployment artifacts (systemd + config/GUC)
+
+- **Delivered:** hardened `deploy/ha/pgrust-ha.service` (`Type=notify`,
+  `NotifyAccess=main`, `WatchdogSec=45s` chosen for 500 ms poll/2 s renew/2500 ms
+  request timeout/3 s fence budget across 3 endpoints, `Restart=on-failure`
+  `RestartSec=5s` with 10-start/300 s limit, `TimeoutStart/StopSec=30s`,
+  `User/Group=postgres`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+  `PrivateDevices`, `NoNewPrivileges`, empty caps, `RestrictAddressFamilies=AF_UNIX
+  AF_INET AF_INET6`, `MemoryDenyWriteExecute`, `ReadOnlyPaths=/etc/pgrust
+  /opt/pgrust`, `ReadWritePaths=/var/lib/pgrust-ha` only, `StateDirectory=pgrust-ha`
+  0700, explicit `ExecStart=/opt/pgrust/bin/pgrust-ha run --config
+  /etc/pgrust/ha-supervisor.json`, no secrets inline), exact-schema
+  `deploy/ha/pgrust-ha-supervisor.json.example` (`pgrust-ha-supervisor-config-v1`;
+  13 root/8 etcd/5 aux fields, TTL 10 s, renew 2000 ms, request 2500 ms, fence
+  3 s, poll 500 ms, auth password file path only, fencing placeholder), and
+  `deploy/ha/pgrust.ha.conf.example` (`instance_aux=on` mTLS, cluster/instance/
+  incarnation, `ha_lease_file=/var/lib/pgrust-ha/lease.state`, safety margin
+  500 ms, 0600/0700 ownership and `include_if_exists` guidance). Added
+  `deploy/ha/README.md` fencing-command contract and hardware
+  `RuntimeWatchdogSec`/`RebootWatchdogSec` guidance (lab SSH pkill explicitly
+  not production fencing; fencing provider implementations remain W252 scope),
+  `scripts/ha/check_ha_units.sh` (static schema/unit/GUC validation,
+  installed-state perms/owner/placeholder checks, dry-run-friendly install that
+  never creates active config), `scripts/ha/test_ha_systemd_units.sh`, and
+  `docs/runbooks/ha-production-deployment.md` (install order, etcd/PKI
+  dependency, systemd behavior, fencing contract, upgrade, cert rotation,
+  rejoin, failure modes, monitoring, cleanup, honest gaps).
+- **Validation:** offline `test_ha_systemd_units.sh` **145 passed / 0 failed**
+  host (**152 passed** with real `pgrust-ha check` against generated
+  fixtures); `bash -n`/shellcheck clean; helper static + installed permission
+  negatives pass. Live disposable privileged arm64 Docker
+  `w238-systemd-prune:local` (systemd 257) with current-worktree arm64
+  `pgrust-ha` (loopback endpoint port 1; no etcd/aux/fence execution):
+  `systemd-analyze verify` PASS, `systemd-analyze security --offline=yes` PASS,
+  enable/start active with READY/WATCHDOG stable 3 s and `NRestarts=0`,
+  mode-0600 postgres standby `pgrust-ha-lease-v1` lease state, `/proc`
+  `NoNewPrivs=1`/zero caps, graceful stop `STOPPING=1` exit 0
+  `shutdown_complete`, SIGKILL restart via `Restart=on-failure` (`NRestarts=1`
+  ~5 s), secret sweep clean (**190 passed / 0 failed** live combined run).
+- **Still open:** disposable container/systemd 257 with loopback-only supervisor
+  loop, not a real host/VM boot or live etcd/aux/failover/fence-failure drill in
+  this worker; no real BMC/IPMI/Redfish/cloud STONITH provider or destructive
+  fence/hardware-watchdog power-cycle validation (W252 owns providers);
+  multi-fault-domain etcd/data placement, cert rotation/CRL, HA load/partition
+  soak, SI certification and hosted CI remain open. `verify-all.sh`/workflows
+  untouched (main agent wires the new test); pgrust HA remains
+  `production_supported=false`, native PG18 remains source of truth.

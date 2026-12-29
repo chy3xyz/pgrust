@@ -1,0 +1,144 @@
+# /etc/systemd/system/pgrust-ha.service
+#
+# Hardened systemd unit for the pgrust etcd-backed HA supervisor
+# (`pgrust-ha run --config /etc/pgrust/ha-supervisor.json`).
+#
+# pgrust HA is NOT production-supported yet (`production_supported=false`).
+# This unit only supervises the `pgrust-ha` process: it does not provide an
+# etcd cluster, a fencing provider, a hardware watchdog, or STONITH. See
+# docs/runbooks/ha-production-deployment.md and docs/production/etcd-ha-supervisor.md.
+#
+# Install from deploy/ha/ (validated by scripts/ha/check_ha_units.sh):
+#   install -m 0644 deploy/ha/pgrust-ha.service /etc/systemd/system/pgrust-ha.service
+#   install -d -m 0755 /etc/pgrust
+#   install -m 0600 -o postgres -g postgres deploy/ha/pgrust-ha-supervisor.json.example \
+#       /etc/pgrust/ha-supervisor.json
+#   $EDITOR /etc/pgrust/ha-supervisor.json   # replace placeholder hosts/paths
+#   pgrust-ha check --config /etc/pgrust/ha-supervisor.json
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-ha
+#
+# Required owner-only inputs (validated by pgrust-ha before READY=1):
+#   * /etc/pgrust/ha-supervisor.json: non-symlink regular file, mode 0600
+#     (owner must be the service user, default postgres);
+#   * etcd auth password file and TLS private keys: regular non-symlink
+#     files readable by postgres; keep private keys mode 0600/0640;
+#   * external fencing executable: absolute path, regular executable file,
+#     invoked directly with argv (no shell) and a safe PGRUST_FENCE_* env.
+#
+# Why these values:
+#   * Type=notify matches the supervisor's sd_notify contract: READY=1 after
+#     initial standby lease-state publication, WATCHDOG=1 after each poll
+#     iteration, STOPPING=1 during graceful shutdown.
+#   * WatchdogSec=45s: the example config polls every 500 ms and renews every
+#     2 s with request_timeout_ms=2500 and a 3 s fencing timeout. Even with a
+#     follower step doing two linearizable etcd reads across three unreachable
+#     endpoints (2 * 3 * 2.5 s = 15 s), or a failover with fence + promote
+#     polling, 45 s leaves margin without waiting minutes to detect a wedged
+#     loop. If you add endpoints, raise request_timeout_ms, or raise
+#     fencing_timeout_seconds, raise WatchdogSec in a drop-in (and keep it
+#     larger than the worst-case single engine step). Keep
+#     fencing_timeout_seconds well below lease_ttl_seconds: the fence runs
+#     after lease acquisition and before keepalive, so a fence that outlasts
+#     the lease guarantees fail-closed `FENCE_UNCONFIRMED`/expiry.
+#   * This WatchdogSec is a *software liveness* watchdog for the supervisor
+#     loop only. It is not a hardware watchdog and does not power-cycle a
+#     failed node. Configure systemd RuntimeWatchdogSec/RebootWatchdogSec for
+#     host watchdog hardware, and configure a real BMC/PDU/cloud STONITH
+#     provider behind fencing_command for old-node fencing.
+#   * Restart=on-failure: clean SIGTERM/SIGINT shutdown exits 0 after
+#     revoking/fencing and writing standby lease state, so only abnormal exits
+#     (config failure, panic, SIGKILL, systemd watchdog kill) restart. Bounded
+#     StartLimit* stops a crash loop; after fixing the cause run
+#     `systemctl reset-failed pgrust-ha` before starting again.
+#   * NoNewPrivileges + empty capability sets + ProtectSystem=strict: the
+#     supervisor needs only network access to etcd/aux, read access to
+#     /etc/pgrust TLS/config material, and write access to its own state dir
+#     for the atomic 0600 lease file. It never needs root or device access.
+#   * ReadWritePaths is limited to /var/lib/pgrust-ha (StateDirectory). The
+#     lease_state_file in /etc/pgrust/ha-supervisor.json must stay inside that
+#     directory; pgrust's lease reader only needs read access to the 0600
+#     file. Do not point it into PGDATA or /var/lib/pgrust.
+#   * The supervisor runs `fencing_command` as User=postgres with
+#     NoNewPrivileges=yes and no capabilities. The operator-supplied provider
+#     must work as this unprivileged user (for example an API/IPMI/cloud
+#     client with an owner-only credential file), not via setuid helpers.
+#   * pgrust.service has no ordering dependency on this unit. Start pgrust
+#     first so its instance_aux listener exists, then pgrust-ha; on pgrust
+#     restart the supervisor steps down/fails closed and reconnects.
+
+[Unit]
+Description=pgrust etcd-backed HA supervisor
+Documentation=file:/opt/pgrust/docs/runbooks/ha-production-deployment.md
+Documentation=file:/opt/pgrust/docs/production/etcd-ha-supervisor.md
+After=network-online.target pgrust.service
+Wants=network-online.target
+# Bounded crash-loop protection: at most 10 starts in 5 minutes, matching
+# pgrust.service. Run `systemctl reset-failed pgrust-ha` after a start-limit hit.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=postgres
+Group=postgres
+
+# Optional non-secret environment file (systemd reads it before dropping
+# privileges; never put passwords/keys in it). The supervisor config itself is
+# passed explicitly below and is never loaded from the environment.
+EnvironmentFile=-/etc/pgrust/ha-supervisor.env
+
+# Explicit foreground mode; no shell expansion, no wrapper, no secrets in argv.
+ExecStart=/opt/pgrust/bin/pgrust-ha run --config /etc/pgrust/ha-supervisor.json
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+KillMode=mixed
+SendSIGKILL=yes
+
+Restart=on-failure
+RestartSec=5s
+# WATCHDOG=1 is sent after each poll iteration (see comment above).
+WatchdogSec=45s
+
+# /var/lib/pgrust-ha owns the atomic 0600 lease-state file; /etc/pgrust is
+# mounted read-only below and holds the supervisor config, auth password path
+# and TLS materials.
+WorkingDirectory=/var/lib/pgrust-ha
+StateDirectory=pgrust-ha
+StateDirectoryMode=0700
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust-ha
+
+# ---------------------------------------------------------------------------
+# Filesystem and privilege hardening
+# ---------------------------------------------------------------------------
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=/etc/pgrust /opt/pgrust
+ReadWritePaths=/var/lib/pgrust-ha
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
