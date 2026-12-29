@@ -35,9 +35,12 @@ provider + in-tree pgrust lease/fencing enforcement**:
 
 1. **etcd** stores monotonic `term`, lease-attached `leader`, and
    `last_leader` keys under an operator prefix and provides CAS/linearizable
-   reads and lease expiry. etcd is a coordination dependency, not pgrust
-   consensus. A Kubernetes Lease backend is a possible optional second backend
-   later; Consul and self-built DCS are deferred.
+   reads and lease expiry. `last_leader` is updated to the new candidate only
+   after the previous leader is confirmed fenced (or was self/none) and the
+   acquisition leader/term keys are still verified; the acquire transaction
+   itself never overwrites it (W254 safety fix). etcd is a coordination
+   dependency, not pgrust consensus. A Kubernetes Lease backend is a possible
+   optional second backend later; Consul and self-built DCS are deferred.
 2. **`pgrust-ha`** (`crates/bin/ha_supervisor`) acquires leadership with an
    etcd lease and CAS-incremented term, records `last_leader`, requires a
    confirmed external fence of any previous leader from another node before it
@@ -111,11 +114,14 @@ Invariants:
   transition on a primary sets the sticky fenced state and terminates sessions;
   renewal cannot clear it. A primary that starts without a valid lease fences
   itself.
-- **S3 (fence before promote).** When a node acquires a term whose
+- **S3 (fence before promote).** When a node acquires a term whose persisted
   `last_leader` is another node, it must obtain a confirmed fencing outcome
-  for that old node before writing a primary lease state, unfencing, or calling
-  `/v1/promote`. Fence failure/timeout yields `FENCE_UNCONFIRMED`, restores
-  `last_leader` best-effort, keeps the node standby, and never promotes.
+  for that old node before writing a primary lease state, unfencing, calling
+  `/v1/promote`, or recording itself in `last_leader`. Fence failure/timeout
+  yields `FENCE_UNCONFIRMED` with the old `last_leader` still intact, keeps the
+  node standby, and never promotes; even if the acquisition lease expires
+  during a slow fence, the next attempt still fences the real old leader
+  (W254 regression fix/evidence).
 - **S4 (term monotonicity).** Term updates use etcd compare-and-swap on the
   term/leader revisions; stale terms and ambiguous transactions fail closed
   and are read back before any promotion. A primary whose lease term regresses
@@ -169,7 +175,7 @@ confirmed fencing of the other, contradicting S1/S3/S4/S5 or A2/A3.
 | Supervisor crashes/stops renewing | Lease deadline passes; old primary fences locally and rejects writes even before any remote action; peers acquire new term only after etcd lease expiry and confirmed fence. |
 | etcd minority/unreachable | No new leadership; existing primary fails closed as its lease cannot be renewed before deadline; clients get write rejection; no split brain. |
 | Old primary partitioned but running | Its local lease expires (S1/S2) and it stops committing; new leader fences it before promotion; when the partition heals it must not auto-rejoin as primary (rebuild as standby/verify term/timeline). |
-| Fencing provider fails/times out/unknown output | No promotion (`FENCE_UNCONFIRMED`); node stays standby, revokes/restores `last_leader` best-effort; operator investigates, no automatic bypass. |
+| Fencing provider fails/times out/unknown output | No promotion (`FENCE_UNCONFIRMED`); `last_leader` stays the real old leader even if the acquisition lease expires during fencing, retries fence it again, node stays standby; operator investigates, no automatic bypass. |
 | Aux unreachable or identity mismatch | Acquisition/promotion fails closed; no primary lease claim without aux status/unfence/promote confirmation. |
 | Stale/tampered lease file or bad permissions/symlink | Parser rejects; primary fences; standby may serve reads but cannot promote. |
 | Reboot/stale data dir | Primary starts without valid lease and self-fences; old primary must be rebuilt from the current primary (or verified) as standby; no automatic unfence. |

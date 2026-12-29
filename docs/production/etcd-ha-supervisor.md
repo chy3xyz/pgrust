@@ -163,8 +163,11 @@ Keys under `key_prefix`:
    `last_leader`, then issues one CAS transaction:
    - compare `leader` `CREATE == 0`;
    - compare `term` `CREATE == 0` (absent) or `MOD == observed mod_revision`;
-   - success puts `term = observed+1` (persistent), `leader = {node_id, term,
-     lease_id}` with the lease, and `last_leader = {node_id, term}`.
+   - success puts `term = observed+1` (persistent) and `leader = {node_id,
+     term, lease_id}` with the lease. It deliberately does **not** overwrite
+     `last_leader` yet: the previous `last_leader` must stay intact until the
+     old leader is confirmed fenced so a failed/expired acquisition can never
+     make a retry think the old leader was self.
 3. A conflict returns to the follower loop. A transport/ambiguous transaction
    result triggers a best-effort linearizable readback of leader/term for
    logging only: the node **never** assumes leadership or promotes, revokes the
@@ -181,17 +184,19 @@ Keys under `key_prefix`:
 ### Fencing and promotion sequence
 
 Before promotion, the supervisor reads the persisted `last_leader` from before
-its acquisition transaction:
+its acquisition transaction (still untouched by that transaction):
 
 - Old leader node != self: run `fencing_command` directly with safe env only:
   `PGRUST_FENCE_NODE`, `PGRUST_FENCE_TERM`, `PGRUST_FENCE_NEW_TERM`,
   `PGRUST_FENCE_CLUSTER`, `PGRUST_FENCE_REASON`. stdin/stdout/stderr are
   discarded (raw output never reaches logs); only exit status/timeout summary is
   logged. Exit 0 within `fencing_timeout_seconds` = confirmed. Nonzero, timeout,
-  missing command or spawn failure = `FENCE_UNCONFIRMED`: fail closed by
-  restoring `last_leader` to the previous value via a CAS transaction, revoking
-  the lease, writing standby/invalid state, logging, and retrying later. No aux
-  promote call is made.
+  missing command or spawn failure = `FENCE_UNCONFIRMED`: fail closed without
+  changing `last_leader`, revoking the lease, writing standby/invalid state,
+  logging, and retrying later. No aux promote call is made. Even if the
+  acquisition lease expires during a slow fence (so a restore CAS would fail),
+  the old `last_leader` remains recorded and every retry fences the real old
+  leader again.
 - Old leader == self with local aux already `primary`: write primary lease
   state, unfence (`POST /v1/fence` with `fenced:false`), verify status, no
   external fence/promote needed.
@@ -199,7 +204,10 @@ its acquisition transaction:
   fence local pgrust (`fenced:true`), restore `last_leader`, revoke lease, write
   standby, never unfence or promote.
 - Confirmed fence (or self-old-leader handling): re-validate lease with
-  keepalive and verify leader/term ownership, pick
+  keepalive, verify leader/term ownership and aux status/identity, then CAS
+  `last_leader = {node_id, term}` only while the `leader` value (exact bytes)
+  and `term` value still match this acquisition; if that CAS is rejected or
+  ambiguous the node fails closed with no promotion. Pick
   `epoch = max(term, aux status epoch, observed epoch)`, write primary lease
   state, call aux `POST /v1/fence` with `fenced:false` + `epoch` + incarnation,
   then call aux `POST /v1/promote` with `epoch`, `incarnation`,
@@ -208,6 +216,16 @@ its acquisition transaction:
   promote or status failure/timeout writes standby/invalid state, fences local
   pgrust, restores `last_leader` where applicable, revokes the lease and stops
   leading.
+
+If the fencing phase outlasts `lease_ttl_seconds`, the etcd acquisition lease
+can expire during fencing. Promotion then fails closed (`verify_leader_and_term`
+or the `last_leader` CAS fails), `last_leader` still points at the old leader,
+and the next attempt uses a higher term and fences the old leader again. Size
+`lease_ttl_seconds` above the configured fencing duration plus margin to avoid
+repeated retries (liveness, not safety). The W254 lab intentionally exercised a
+fence longer than the 8 s TTL and verified repeated `FENCE_UNCONFIRMED`
+fail-closed retries until fencing was allowed to succeed
+(`docs/production/ha-fault-injection-live.md`).
 
 On leader loss the supervisor writes standby/invalid lease state, queries aux
 status for the current epoch, sends aux `POST /v1/fence` with `fenced:true` and
@@ -297,7 +315,8 @@ No SI or safety-integrity claim is made.
   endpoint failover/timeouts/malformed responses, CAS conflict, monotonic term
   across lease expiry, follower term observation/fencing, keepalive and lost
   leader-key step-down, ambiguous txn fail-closed, FENCE_UNCONFIRMED no-promote
-  with `last_leader` restore, local-primary/old-leader cases, promotion
+  with `last_leader` ordering/fail-closed retry under lease expiry during
+  fencing, local-primary/old-leader cases, promotion
   failure/timeout fencing, shutdown idempotence, direct-argv fencing env/timeout
   with secret-free logs, watchdog notify (filesystem + Linux abstract), real
   mTLS aux client handshake/hostname/client-cert rejections, and CLI
@@ -315,19 +334,25 @@ No SI or safety-integrity claim is made.
 
 ## Honest limitations / remaining gaps
 
-- Not production-supported (`production_supported=false`); no multi-node live
-  pgrust + real etcd cluster failover lab, no real IPMI/cloud/STONITH fence
-  provider integration, no SI certification, no long-duration HA/network
-  partition soak, and no hosted CI run recorded for this crate.
+- Not production-supported (`production_supported=false`); W250 and W254 did
+  live multi-node lab failover/fault injection against a real 3-node etcd
+  cluster with a hardened SSH process-fence adapter, but there is still no real
+  IPMI/cloud/STONITH hardware fence integration, no SI certification, no
+  long-duration HA soak, no hardware watchdog/power-loss qualification, and no
+  hosted CI run recorded for this crate.
 - Real etcd v3.5.17 JSON shapes were validated manually/with a local probe; the
   committed test suite uses a fake etcd server and does not spin up Docker/etcd.
   Real etcd TLS cluster / auth-enabled cluster failover is not exercised by the
   offline suite.
-- `last_leader` restore on `FENCE_UNCONFIRMED` is a CAS transaction done while
-  the acquisition lease/key is still present; if etcd becomes unreachable at the
-  exact time fencing fails, the restore and revoke are best-effort and the lease
-  expiry path applies. Operators should treat etcd durability/quorum and the
-  fencing provider as part of the safety case.
+- W254 fixed the acquisition ordering so `last_leader` is **not** written by
+  the acquire transaction; it is CAS-updated to the new candidate only after
+  fencing is confirmed (or old leader was self/none) and leader/term/aux status
+  are still valid. A `FENCE_UNCONFIRMED` leaves the real old leader in
+  `last_leader`, so even if the acquisition lease expires during a slow fence
+  (making a restore CAS moot) retries keep fencing the old leader and never
+  promote. A post-update failure still restores `last_leader` best-effort when
+  the leader/term CAS is still valid; operators should treat etcd
+  durability/quorum and the fencing provider as part of the safety case.
 - Fencing command correctness, credentials, audit logging and provider
   availability are operator responsibilities; the supervisor only enforces
   direct argv, safe env, timeout and fail-closed status handling.

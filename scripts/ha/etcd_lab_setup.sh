@@ -242,7 +242,7 @@ cmd_install() {
     fi
     local tmpdir
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/etcd-install.XXXXXX")
-    trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
+    trap 'rm -rf "${tmpdir:-}"' EXIT HUP INT TERM
     tar -xzf "$tarball" -C "$tmpdir"
     local src_etcd src_ctl
     src_etcd=$(find "$tmpdir" -maxdepth 2 -type f -name etcd | head -1)

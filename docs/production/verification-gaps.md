@@ -5194,3 +5194,67 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   `verify-all.sh`/workflows untouched (main agent wires the new test lane);
   pgrust HA remains `production_supported=false`; native PG18 remains the
   source of truth.
+
+## W254 update (2026-12-29/30): live etcd HA fault injection + last_leader safety fix
+
+- **Delivered / realized:** fresh real 3-node etcd v3.5.37 lab (VPS1/2/3;
+  VPS4 untouched) with TLS/mTLS + auth/RBAC and peer firewall; W250 x86_64
+  `postgres` + W252 hardened `fence_provider_ssh.sh` (strict `known_hosts`,
+  dedicated owner-only key, `pkill`+`pgrep` verify) driven by fixed x86_64
+  `pgrust-ha` (SHA-256 `504c783c...`). Also fixed `scripts/ha/etcd_lab_setup.sh`
+  install EXIT trap `tmpdir` unbound under `set -u` and re-validated install.
+- **Scenario A (etcd quorum loss):** stopped etcd on VPS2 (T
+  `1798562652324`) and VPS3 (`1798562656740`) -> VPS2 supervisor
+  `leader_verify_failed` (`1798562660981`), `leadership_lost`/`fence_local
+  confirmed` (`1798562661177`), aux `fenced=true` reason
+  `leader_verify_failed`; write attempt `1798562701569` got
+  `FATAL: the database system is fenced` (row 911 absent); VPS1 `fail_closed
+  etcd_unavailable`, no promote. Restart quorum -> VPS2 `acquired
+  old_leader=vps2 old_term=1 term=2` (`1798562716070`),
+  `fencing_old_leader_self`, `leader_ready epoch=2 term=2` (`1798562716970`);
+  row 912 written, rows 900/901/910/912 present.
+- **Scenario C (fence-failure negative + safety bug):** first run with
+  VPS1→VPS2 SSH:22 dropped + SIGKILL VPS2 supervisor exposed a real bug: the
+  acquire txn wrote `last_leader=self/term3`; the fence provider timed out
+  ~13 s (>8 s lease TTL); restore CAS failed (`restore_last_leader_failed
+  compare_failed`); next term4 read `last_leader=vps1` as self and promoted
+  without confirming the real old leader (VPS2 was already locally fenced by
+  W247, so no dual write). **Fix:** acquire txn writes only term/leader;
+  `last_leader` is CAS-updated to the candidate only after confirmed fencing
+  (or self/none) + keepalive/leader/term/aux status verification;
+  `FENCE_UNCONFIRMED` leaves old `last_leader` intact; added regression test
+  `fence_failure_with_lease_expiry_keeps_old_leader_and_retries_fence_never_promotes`
+  (`cargo test --locked --offline -p pgrust_ha_supervisor` 28 integration tests
+  pass; clippy/fmt pass). Fixed rerun: terms 2–8 all `fence_unconfirmed`
+  with `old_leader=vps2 old_term=1`, aux standby, no `leader_ready`
+  (pre-fix logs kept as `logs/bug-prefix-*`); unblock SSH -> term9 fence
+  confirmed via W252 provider (`1798563656442`), `leader_ready epoch=9 term=9`
+  (`1798563656978`), aux primary fenced=false timeline 3; sync-acked rows
+  920/921 preserved + row 922 written (RPO 0 small fixture), VPS2 postgres
+  killed, etcd term=9 leader=vps1.
+- **Scenario B (primary isolated from etcd):** VPS2 rebuilt standby via PG18
+  `pg_basebackup` TLS/SCRAM timeline 3; VPS1 local etcd stopped + OUTPUT drop
+  2379/2380 at T0 `1798563836829` (VPS2+VPS3 kept 2/3 quorum). VPS1 probe:
+  first fenced at `1798563842006` (+5.18 s), 21 fenced results, first
+  `Connection refused` `1798563847517`; VPS1 supervisor `keepalive_failed`
+  (`1798563846062`), `leadership_lost`, `fence_local confirmed`
+  (`1798563846131`), then `fail_closed etcd_unavailable`; VPS1 postgres gone.
+  VPS2 supervisor `acquired old_leader=vps1 old_term=9 term=10`
+  (`1798563845683`), `fence_old_leader confirmed` (`1798563848903`),
+  `leader_ready epoch=10 term=10` (`1798563849657`), aux primary timeline 4;
+  row 923 written, rows 900–923 intact; etcd term=10 leader=vps2.
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w254-ha-fault-injection/`
+  (sanitized logs/config mention/public hashes; no secrets); doc
+  `docs/production/ha-fault-injection-live.md`; updated
+  `docs/production/etcd-ha-supervisor.md`, `docs/architecture/ha-safety-adr.md`,
+  `docs/production/ha-qualification-checklist.md`, GOALS/README rows.
+- **Honest limits:** fencing is W252 hardened SSH `pkill` on lab hosts, not
+  BMC/IPMI/Redfish/cloud STONITH or hardware power-off; no hardware
+  watchdog/power-loss, separate witness/AZ/region, etcd disk-loss/snapshot
+  restore/member join/cert rotation/CRL, packet-loss/latency/clock-skew, HA
+  write-load soak or hosted CI; lease TTL 8 s < blocked fence ~13 s causes
+  repeated higher-term fail-closed retries (liveness; size TTL above fence
+  budget); fixed Scenario C VPS2 probe file was overwritten during Scenario B
+  rebuild (VPS1 supervisor log retained); Scenario A probe script failed due
+  transient SSH setup timeout so only direct fenced write timestamp captured;
+  pgrust HA remains `production_supported=false`; native PG18 source of truth.

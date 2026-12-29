@@ -897,6 +897,27 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   watchdog), shared 3-VPS placement/no separate witness, no partition/clock
   skew/2-node etcd loss, no fence-failure live run, no systemd/reboot/cert
   rotation/CRL/HA soak/hosted CI.
+- Live HA fault injection on real 3-node etcd (W254, 2026-12-29/30): ran the
+  W247/W248 pgrust HA stack with W252 hardened SSH fencing adapter against a
+  fresh real 3-node etcd v3.5.37 cluster. etcd quorum loss (2/3 members
+  stopped): primary supervisor lost leadership and fenced locally, aux fenced,
+  writes `FATAL: the database system is fenced`, standby failed closed
+  `etcd_unavailable` with no promotion; quorum restore reacquired term+1.
+  Firewall-blocked SSH fence negative first exposed a real safety bug (acquire
+  transaction wrote `last_leader=self`; a ~13 s fence outlived the 8 s lease
+  TTL, restore CAS failed and the next higher term skipped remote fencing);
+  fixed so `last_leader` is CAS-updated only after confirmed fencing and
+  lease/term/aux verification, with a lease-expiry-during-fence regression
+  test; fixed rerun kept terms 2–8 `FENCE_UNCONFIRMED` on the real old leader
+  and never promoted, then term 9 confirmed fence/promoted timeline 3 with
+  sync-acked rows preserved (RPO 0 small fixture). Isolating the primary from
+  etcd only made the old primary self-fence at +5.18 s while the standby took
+  term 10 timeline 4 with confirmed fence and row 923 (rows 900–923 intact).
+  Doc `docs/production/ha-fault-injection-live.md`; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w254-ha-fault-injection/`.
+  **Not production_supported:** lab SSH process fence (not BMC/IPMI/Redfish/
+  cloud STONITH), shared 3-VPS placement, no hardware watchdog/power-loss/
+  disk-loss/restore/cert rotation/CRL/clock-skew/HA load soak/hosted CI.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

@@ -668,3 +668,59 @@ fn shutdown_revokes_fences_writes_standby_and_is_idempotent() {
     assert_eq!(node.aux.calls().len(), fence_calls_before);
     assert_eq!(node.log_events().len(), events_before);
 }
+
+#[test]
+fn fence_failure_with_lease_expiry_keeps_old_leader_and_retries_fence_never_promotes() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-fence-expiry");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let fence = MockFence::outcome(FenceOutcome::NonZero(1))
+        .with_hook(move || expire_all_leases_in(&state));
+    let mut node = Node::new(&pki, &fake, "node-a", 20, 1, MockAux::new(), fence);
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(!node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Standby);
+    assert_eq!(st.lease_remaining_ms, 0);
+    assert_eq!(st.term, 2);
+    assert!(node.aux.promote_calls().is_empty());
+    assert!(node.aux.fence_calls().is_empty());
+    let reqs = node.fence.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].old_node_id, "old-node");
+    assert_eq!(reqs[0].old_term, 1);
+    assert_eq!(reqs[0].new_term, 2);
+    // Lease expiry during fencing makes any restore compare fail, but
+    // last_leader must still be the real old leader (never overwritten by self).
+    let last: Value =
+        serde_json::from_slice(&fake.key("/pgrust/test-cluster/ha/last_leader").unwrap()).unwrap();
+    assert_eq!(last["node_id"], "old-node");
+    assert_eq!(last["term"].as_u64(), Some(1));
+    assert!(fake.key("/pgrust/test-cluster/ha/leader").is_none());
+    assert_eq!(fake.key("/pgrust/test-cluster/ha/term").unwrap(), b"2");
+    assert!(!node.log_text().contains("leader_ready"));
+
+    // A retry must fence old-node again, not skip fencing because last_leader
+    // was clobbered with self.
+    node.engine.step();
+    assert!(!node.engine.is_leader());
+    assert!(node.aux.promote_calls().is_empty());
+    let reqs = node.fence.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].old_node_id, "old-node");
+    assert_eq!(reqs[1].old_term, 1);
+    assert_eq!(reqs[1].new_term, 3);
+    let last: Value =
+        serde_json::from_slice(&fake.key("/pgrust/test-cluster/ha/last_leader").unwrap()).unwrap();
+    assert_eq!(last["node_id"], "old-node");
+    assert_eq!(last["term"].as_u64(), Some(1));
+    assert_eq!(fake.key("/pgrust/test-cluster/ha/term").unwrap(), b"3");
+    assert!(!node.log_text().contains("leader_ready"));
+}

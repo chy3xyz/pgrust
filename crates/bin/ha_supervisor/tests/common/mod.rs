@@ -514,12 +514,7 @@ impl FakeEtcd {
     }
 
     pub fn expire_all_leases(&self) {
-        self.with_state(|s| {
-            let ids: Vec<i64> = s.leases.keys().copied().collect();
-            for id in ids {
-                s.lease_revoke(id);
-            }
-        });
+        expire_all_leases_in(&self.state);
     }
 
     pub fn seed_key(&self, key: &str, value: &[u8]) {
@@ -555,6 +550,14 @@ impl FakeEtcd {
 
     pub fn clear_requests(&self) {
         self.with_state(|s| s.requests.clear());
+    }
+}
+
+pub fn expire_all_leases_in(state: &Arc<Mutex<FakeEtcdState>>) {
+    let mut s = state.lock().unwrap();
+    let ids: Vec<i64> = s.leases.keys().copied().collect();
+    for id in ids {
+        s.lease_revoke(id);
     }
 }
 
@@ -1083,10 +1086,20 @@ impl AuxControl for MockAux {
     }
 }
 
-#[derive(Clone)]
 pub struct MockFence {
     pub outcome: FenceOutcome,
     pub calls: Arc<Mutex<Vec<FenceRequest>>>,
+    pub on_run: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+}
+
+impl Clone for MockFence {
+    fn clone(&self) -> Self {
+        MockFence {
+            outcome: self.outcome.clone(),
+            calls: self.calls.clone(),
+            on_run: self.on_run.clone(),
+        }
+    }
 }
 
 impl MockFence {
@@ -1094,6 +1107,7 @@ impl MockFence {
         MockFence {
             outcome: FenceOutcome::Confirmed,
             calls: Arc::new(Mutex::new(Vec::new())),
+            on_run: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1101,7 +1115,13 @@ impl MockFence {
         MockFence {
             outcome,
             calls: Arc::new(Mutex::new(Vec::new())),
+            on_run: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_hook(self, hook: impl FnMut() + Send + 'static) -> Self {
+        *self.on_run.lock().unwrap() = Some(Box::new(hook));
+        self
     }
 
     pub fn requests(&self) -> Vec<FenceRequest> {
@@ -1112,6 +1132,9 @@ impl MockFence {
 impl FenceRunner for MockFence {
     fn run(&mut self, req: &FenceRequest) -> FenceOutcome {
         self.calls.lock().unwrap().push(req.clone());
+        if let Some(hook) = self.on_run.lock().unwrap().as_mut() {
+            hook();
+        }
         self.outcome.clone()
     }
 }

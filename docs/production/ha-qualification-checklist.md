@@ -17,18 +17,18 @@ code alone.
 | etcd v3 supervisor with term/CAS/lease/fail-closed (W248) | YES (offline tests + W250 live) | 27 offline integration tests; W250 real 3-node etcd bootstrap/failover/rejoin. |
 | Real 3-node etcd TLS/mTLS + auth/RBAC lab (W249) | YES (lab) | `docs/production/etcd-ha-lab.md`; 24/24 JSON gateway checks; one-member stop quorum test. |
 | Live pgrust supervisor + lease gate failover/rejoin (W250) | YES (lab) | `docs/production/etcd-ha-live.md`; term 1→2, timeline 2→3, RPO 0 for acked row, 409 negative promote. |
-| External fencing provider contract/adapters (W252) | PARTIAL (offline only) | `scripts/ha/fence_provider_{redfish,ipmi,ssh}.sh` + fake-tool tests; **no real BMC/IPMI/Redfish hardware validation**. |
+| External fencing provider contract/adapters (W252) | PARTIAL (offline + W254 SSH live lab) | `scripts/ha/fence_provider_{redfish,ipmi,ssh}.sh` + fake-tool tests; W254 live-validated hardened `fence_provider_ssh.sh` (strict known_hosts/identity) fail-closed and confirmed fence in supervisor flow; **no real BMC/IPMI/Redfish hardware validation**. |
 | Production systemd units/hardening/watchdog (W251) | PARTIAL | `deploy/ha/*`, validation/tests; real host/VM + hardware watchdog validation still required. |
 | HA architecture/safety ADR + failure modes | PARTIAL | ADR proposed; external audit/ratification pending qualification. |
 | Real BMC/IPMI/Redfish or cloud STONITH live fencing | OPEN / OWNER | Credentials/access/hardware absent; must test confirmed power-off and fence-failure/timeout/indeterminate negatives, idempotent re-fence, dual control/audit. |
-| Live fence-failure/timeout fail-closed (no promotion) | PARTIAL | Offline `FENCE_UNCONFIRMED` tests only; no live hardware/network-negative run. |
+| Live fence-failure/timeout fail-closed (no promotion) | PARTIAL (W254 lab) | W254 (2026-12-29/30) live firewall-blocked SSH fence failed closed (`FENCE_UNCONFIRMED`) through 7 terms with no promote; fixed a lease-expiry-during-fence `last_leader` bug found by the first run; real BMC/cloud fence-failure live still OPEN. |
 | Hardware watchdog + power-loss/VM reset | OPEN / OWNER | Requires server hardware/hypervisor; systemd watchdog notify exists but no real hardware watchdog/reboot/power-cut qualification. |
 | Independent failure domains (etcd vs data nodes, AZ/region) | OPEN / OWNER | W250/W249 shared the same 3 VPS; no separate witness/arbiter or cross-AZ/region deployment. |
-| Network partition / latency / packet loss / clock skew | PARTIAL | W245/W167 historical simulations; not run for etcd+`pgrust-ha`+pgrust live path. |
-| etcd 2-node loss / no-quorum / member replacement / restore | OPEN | Only one-member stop tested; no 2/3 loss, snapshot restore, member join/remove/cert rotation drill. |
+| Network partition / latency / packet loss / clock skew | PARTIAL (W254 lab etcd isolation) | W254 isolated primary from etcd (stopped local etcd member + blocked egress 2379/2380): old primary fenced locally, standby took term+1 with confirmed fence; still no latency/packet-loss/clock-skew or full management-plane partition tests. |
+| etcd 2-node loss / no-quorum / member replacement / restore | PARTIAL (W254 lab quorum loss) | W254 stopped 2/3 etcd members: primary fenced locally/rejected writes, standby failed closed `etcd_unavailable`, no promote; quorum restore re-acquired term+1; still no snapshot restore/member join/remove/cert rotation and lab only. |
 | Clock/VM suspend (STW) safety validation | OPEN | Monotonic deadline design exists; no suspend/clock-skew fault injection. |
 | HA write-load + 24–72 h soak | OPEN | W250 was short fixture failover; no sustained write/OLTP HA soak under failovers. |
-| Sync replication RPO=0 HA combination | PARTIAL | W245 W245 sync lab earlier; not integrated with W247/W248/W250 on etcd path. |
+| Sync replication RPO=0 HA combination | PARTIAL (W254 lab) | W254 ran `ANY 1 (vps1)` sync replication on the etcd+`pgrust-ha` path; sync-acked rows 920/921 survived two failovers (rows 900–923 intact, acked RPO 0 for small fixture); no sync HA soak/large workload/upgrade drill. |
 | Systemd boot/restart/reload/stop persistence | OPEN | No host/VM boot or systemd-managed live HA cluster test yet. |
 | Cert rotation/CRL/revocation; auth token policy | OPEN | etcd simple tokens documented; no rotation/CRL/HSM/KMS; no JWT/config hardening drill. |
 | Fencing/etcd credential custody/rotation/dual control | OPEN / OWNER | Operator-owned; needs secrets management, least privilege, audit trail, rotation/revocation. |

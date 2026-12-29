@@ -667,17 +667,6 @@ impl Engine {
                 return;
             }
         };
-        let last_doc = json!({
-            "node_id": self.cfg.node_id,
-            "term": new_term,
-        });
-        let last_bytes = match serde_json::to_vec(&last_doc) {
-            Ok(b) => b,
-            Err(e) => {
-                self.abort_acquire("acquire_encode_failed", &e.to_string(), lease_id);
-                return;
-            }
-        };
         let txn = TxnRequest {
             compare: vec![Compare::create_revision(self.leader_key(), 0), term_compare],
             success: vec![
@@ -690,11 +679,6 @@ impl Engine {
                     key: self.leader_key(),
                     value: leader_bytes.clone(),
                     lease: Some(lease_id),
-                },
-                TxnOp::Put {
-                    key: self.last_leader_key(),
-                    value: last_bytes,
-                    lease: None,
                 },
             ],
             failure: Vec::new(),
@@ -771,6 +755,92 @@ impl Engine {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Record the newly acquired candidate as `last_leader` only after the
+    /// previous leader has been confirmed fenced (or was self/none) and the
+    /// lease/leader/term keys are still verified as ours. Keeping the old
+    /// last_leader untouched until this point means a failed fence (including
+    /// one where the acquisition lease expired during fencing and restore
+    /// would fail) can never overwrite the real old leader with self and make
+    /// a later retry skip the external fence.
+    fn record_last_leader(
+        &mut self,
+        new_term: u64,
+        lease_id: i64,
+        old_last: &Option<LastLeader>,
+        leader_bytes: &[u8],
+    ) -> bool {
+        let last_doc = json!({
+            "node_id": self.cfg.node_id,
+            "term": new_term,
+        });
+        let last_bytes = match serde_json::to_vec(&last_doc) {
+            Ok(b) => b,
+            Err(e) => {
+                self.log.warn(
+                    "last_leader_update_failed",
+                    json!({"role":"standby","term":new_term,"reason":"encode_failed","error":truncate_err(&e.to_string())}),
+                );
+                self.fail_acquired(
+                    "last_leader_encode_failed",
+                    new_term,
+                    lease_id,
+                    old_last,
+                    leader_bytes,
+                    false,
+                    true,
+                );
+                return false;
+            }
+        };
+        let txn = TxnRequest {
+            compare: vec![
+                Compare::value(self.leader_key(), leader_bytes.to_vec()),
+                Compare::value(self.term_key(), new_term.to_string().into_bytes()),
+            ],
+            success: vec![TxnOp::Put {
+                key: self.last_leader_key(),
+                value: last_bytes,
+                lease: None,
+            }],
+            failure: Vec::new(),
+        };
+        match self.etcd.kv_txn(&txn) {
+            Ok(resp) if resp.succeeded => true,
+            Ok(_) => {
+                self.log.warn(
+                    "last_leader_update_failed",
+                    json!({"role":"standby","term":new_term,"reason":"compare_failed"}),
+                );
+                self.fail_acquired(
+                    "last_leader_update_failed",
+                    new_term,
+                    lease_id,
+                    old_last,
+                    leader_bytes,
+                    false,
+                    true,
+                );
+                false
+            }
+            Err(e) => {
+                self.log.warn(
+                    "last_leader_update_failed",
+                    json!({"role":"standby","term":new_term,"reason":"etcd_error","error":truncate_err(&e)}),
+                );
+                self.fail_acquired(
+                    "last_leader_update_ambiguous",
+                    new_term,
+                    lease_id,
+                    old_last,
+                    leader_bytes,
+                    false,
+                    true,
+                );
+                false
+            }
+        }
     }
 
     fn restore_last_leader(
@@ -962,7 +1032,7 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
                 return;
             }
@@ -1081,6 +1151,9 @@ impl Engine {
                 true,
                 true,
             );
+            return;
+        }
+        if !self.record_last_leader(new_term, lease_id, &old_last, &leader_bytes) {
             return;
         }
         let epoch = self.epoch.max(new_term).max(status1.epoch).max(1);
