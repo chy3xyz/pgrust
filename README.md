@@ -734,6 +734,41 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   temporary restore target Unix-socket trust; independent-MAC verify-only does
   not decrypt (wrong passphrase fails at restore/fetch/full drill); no
   multi-host/DNS/x86_64/hosted CI/scale SLA.
+- KMS/HSM key rotation lifecycle for encrypted backup stores (W242): new
+  `scripts/ops/backup_keyring.sh` + `scripts/ops/test_backup_keyring.sh`
+  (**145 offline cases PASS**) provide a non-secret owner-only `0600`
+  `pgrust-backup-keyring-v1` TSV keyring (refs-only key ids/roles/provider
+  file or operator wrap/unwrap/MAC hooks/status active|retiring|retired; no
+  command execution in `check`/`status`/dry-run), read-only `status`
+  classification/ref/count reports, fail-closed `verify-all` over mixed key
+  epochs (v2 passphrase trial, exact KMS/independent-MAC ids, existing
+  basebackup/WAL/immutable-logical verifiers + read-only local logical
+  verification, decrypt-to-`/dev/null` checks, atomic 0600 no-secret JSON),
+  batch local logical `kms-envelope` `rekey-logical` via
+  `rekey_backup_envelope.sh` (dry-run default, `--apply --confirm-rotation`,
+  optional independent MAC key file/KMS hook rotation, immutable/offsite
+  refused, idempotent, ciphertext/.sha256 unchanged, batch `.meta` rollback),
+  and safe `retire` (refuses while refs remain or verification fails;
+  `--apply --confirm-retire` atomically rewrites keyring status mode 0600
+  fsync; never deletes key material/commands). Live-validated in a disposable
+  arm64 `postgres:18 --network none --user postgres` container (PG18.7/OpenSSL
+  3.5.10/Perl 5.40.1, no python3): real KMS-envelope logical, WAL
+  `archive_command` and basebackup epoch1 (pass-1/mac-1 v3, immutable offsites)
+  rotated to epoch2 (pass-2/mac-2/mac-hook-2); rekey apply/idempotent/immutable
+  refusal PASS, `verify-all` **21/21** mixed artifacts PASS, retire refused
+  for old refs + safe fixture PASS (key material retained), wrong/missing-key
+  FAIL reports, 7 fail-closed negatives, secret sweep PASS
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w242-keyring-rotation/`); see
+  `docs/production/kms-hsm-key-rotation.md` and
+  [backup runbook](docs/runbooks/backup-restore-pitr.md) §3.4. Limits: manual
+  operator keyring/rotation (no automatic scheduler/`retire_after_utc`
+  enforcement), no built-in external KMS/HSM/cloud client (operator hooks/key
+  files only; keyring integrity not authenticated/HSM-backed),
+  AES-256-CBC/PBKDF2 + W226/W230 HMAC-SHA256 (no AEAD/GCM), immutable/offsite
+  WORM artifacts cannot be rekeyed in place (forward epoch rotation), WAL
+  epoch dirs per MAC key id, no cloud WORM/remote transport/real HSM
+  validation, single arm64 small container/no x86_64/hosted CI, prior gaps
+  unchanged.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
