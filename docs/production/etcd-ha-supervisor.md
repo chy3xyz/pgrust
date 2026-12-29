@@ -331,5 +331,9 @@ No SI or safety-integrity claim is made.
 - Fencing command correctness, credentials, audit logging and provider
   availability are operator responsibilities; the supervisor only enforces
   direct argv, safe env, timeout and fail-closed status handling.
+- External fencing provider contract and reference Redfish/IPMI/SSH adapters
+  (W252, offline fake-stub tests only) are documented in
+  `docs/production/ha-fencing-providers.md`; no real BMC/hardware or cloud
+  provider was live-validated.
 - `pgrust-ha` requires the pgrust lease-gate/lease-state consumer (W247
   contract) in pgrust; it does not itself accept SQL or write WAL.
