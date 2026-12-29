@@ -5153,3 +5153,44 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   soak, SI certification and hosted CI remain open. `verify-all.sh`/workflows
   untouched (main agent wires the new test); pgrust HA remains
   `production_supported=false`, native PG18 remains source of truth.
+## W252 update (2026-12-29): external fencing provider contract + hardened adapters
+
+- **Delivered:** `docs/production/ha-fencing-providers.md` (contract v1:
+  direct-argv/no-shell/env_clear supervisor hook with exactly
+  `PGRUST_FENCE_CLUSTER/NODE/TERM/NEW_TERM/REASON`, strict owner-only 0600
+  non-symlink JSON/key=value config with node/cluster mapping and credential
+  file references only, TLS verification requirements, explicit lab-only
+  `insecure_tls` opt-in default false, credential handling/rotation, and
+  operator-owned fencing/dual-control/audit/STONITH/SI caveats).
+  `scripts/ha/fence_provider_lib.sh` plus reference adapters
+  `fence_provider_redfish.sh` (curl `-K -` stdin basic-auth config, CA/system
+  trust or explicit insecure lab flag, idempotent GET `PowerState=Off`, POST
+  `ComputerSystem.Reset` `ForceOff`/`PowerOff`, bounded GET verification),
+  `fence_provider_ipmi.sh` (`ipmitool -I lanplus -C N -E` with child-only
+  `IPMI_PASSWORD`, status/power off/verify `Chassis Power is off`), and
+  `fence_provider_ssh.sh` (strict `-F /dev/null`, `StrictHostKeyChecking=yes`,
+  required non-symlink known_hosts, 0600 identity, `BatchMode=yes`,
+  `IdentitiesOnly=yes`, `ConnectTimeout`/`ServerAliveInterval`, allowlist
+  validated `pkill -KILL -u`/`pgrep` absent verification); placeholder examples
+  `scripts/ha/fence-providers.example.json` and
+  `scripts/ha/fence-providers.example.conf`; fake stubs under
+  `scripts/ha/fixtures/`. Offline `scripts/ha/test_fence_providers.sh`:
+  **188 passed / 0 failed** host and disposable `postgres:18 --network none` container (bash 3.2+/Perl core JSON::PP; env contract
+  including `env -i`, unknown node/cluster, config/secret/CA/identity/
+  known_hosts 0644/0666/symlink/missing negatives, JSON/key=value parsing,
+  injection rejection, Redfish/IPMI/SSH success/failure/timeout/indeterminate/
+  idempotent logic, strict SSH options, auth stdin/env SHA-256 checks, secret
+  canary sweep); `bash -n`/`shellcheck` clean; `doc-paths`, `script-lint`,
+  `security-ratchet`, `git diff --check` validated locally.
+- **Honest limits / remaining gaps:** fake stubs only — **no real
+  Redfish/BMC/IPMI/SSH/cloud/power hardware validation** (W252 performs no live
+  fence against real hardware and does not modify the W250 lab); no cloud
+  provider adapters (AWS/GCP/Azure/OpenStack/PDU operator-owned); SSH adapter
+  is hardened process fencing, not node power/STONITH; no live `pgrust-ha`
+  Rust integration rerun in W252 (crate tests already cover the supervisor
+  runner); fencing provider correctness, dual control/authorization, audit
+  sink/log retention, management-network isolation, credential lifecycle, and
+  STONITH/SI certification are operator-owned; `insecure_tls=true` is lab-only;
+  `verify-all.sh`/workflows untouched (main agent wires the new test lane);
+  pgrust HA remains `production_supported=false`; native PG18 remains the
+  source of truth.

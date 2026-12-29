@@ -26,6 +26,10 @@ Owned elsewhere (handoff pointers, not duplicated here):
 - **Metrics, alerts, health-check automation, optional instance aux JSON:**
   `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`,
   `deploy/monitoring/queries.sql`, and `docs/runbooks/observability.md` (W5).
+- **HA supervisor / external fencing providers:** `docs/production/etcd-ha-supervisor.md`
+  and `docs/production/ha-fencing-providers.md` plus `scripts/ha/` (W252
+  Redfish/IPMI/SSH adapters; offline stubs only, operator-owned
+  STONITH/credentials/audit, `production_supported=false`).
 - **Replication / failover validation:** `docs/runbooks/replication-failover.md`
   and `scripts/replication/` (W6); pgrust replication/failover paths remain
   **NEEDS-VERIFICATION** and native PostgreSQL 18 stays the source of truth.

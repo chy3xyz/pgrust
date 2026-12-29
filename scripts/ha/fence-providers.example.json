@@ -1,0 +1,76 @@
+{
+  "schema": "pgrust-ha-fencing-providers-v1",
+  "providers": {
+    "redfish": {
+      "username": "fence-bot",
+      "password_file": "/etc/pgrust/ha/secrets/redfish-password",
+      "ca_file": "/etc/pgrust/ha/tls/bmc-ca.crt",
+      "insecure_tls": false,
+      "reset_type": "ForceOff",
+      "request_timeout_seconds": 10,
+      "verify_timeout_seconds": 30,
+      "poll_interval_seconds": 2,
+      "clusters": {
+        "prod-main": {
+          "nodes": {
+            "prod-main-1": {
+              "endpoint": "https://bmc1.example.invalid",
+              "system_id": "/redfish/v1/Systems/1"
+            },
+            "prod-main-2": {
+              "endpoint": "https://bmc2.example.invalid",
+              "system_id": "/redfish/v1/Systems/1"
+            }
+          }
+        }
+      }
+    },
+    "ipmi": {
+      "username": "fence-bot",
+      "password_file": "/etc/pgrust/ha/secrets/ipmi-password",
+      "interface": "lanplus",
+      "cipher_suite": 17,
+      "power_action": "off",
+      "request_timeout_seconds": 10,
+      "verify_timeout_seconds": 30,
+      "poll_interval_seconds": 2,
+      "clusters": {
+        "prod-main": {
+          "nodes": {
+            "prod-main-1": {
+              "host": "bmc1.example.invalid"
+            },
+            "prod-main-2": {
+              "host": "bmc2.example.invalid"
+            }
+          }
+        }
+      }
+    },
+    "ssh": {
+      "user": "fence",
+      "identity_file": "/etc/pgrust/ha/secrets/ssh-fence-id_ed25519",
+      "known_hosts_file": "/etc/pgrust/ha/ssh-known_hosts",
+      "process_user": "postgres",
+      "process_name": "postgres",
+      "request_timeout_seconds": 10,
+      "connect_timeout_seconds": 5,
+      "verify_timeout_seconds": 30,
+      "poll_interval_seconds": 2,
+      "clusters": {
+        "prod-main": {
+          "nodes": {
+            "prod-main-1": {
+              "host": "node1.example.invalid",
+              "port": 22
+            },
+            "prod-main-2": {
+              "host": "node2.example.invalid",
+              "port": 22
+            }
+          }
+        }
+      }
+    }
+  }
+}

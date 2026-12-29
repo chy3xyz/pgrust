@@ -7,6 +7,13 @@ the analytical-replica wedge and the reproduction harness in
 `docs/runbooks/operations.md` (server runtime baseline), and
 `docs/production/GOALS.md` (production-readiness goals).
 
+External fencing helper adapters for the experimental etcd-backed HA
+supervisor (`pgrust-ha`) are documented in
+`docs/production/ha-fencing-providers.md` (W252; Redfish/IPMI/SSH
+provider contract + scripts under `scripts/ha/`; offline fake-stub
+tests only, no real BMC/cloud/STONITH validation, operator-owned
+provider correctness/audit/dual control, `production_supported=false`).
+
 **Production posture:** native PostgreSQL 18 is the source of truth. pgrust
 `v0.4-beta` is a **read-only analytical replica / query engine** fed from that
 native source. pgrust is **not** a production primary and **not** a supported
