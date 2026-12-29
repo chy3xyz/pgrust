@@ -1,0 +1,49 @@
+# pgrust HA production qualification checklist
+
+Status: **not qualified; pgrust HA is `production_supported=false`**. This
+checklist separates what exists from what must still be demonstrated for any
+production HA claim. Native PostgreSQL 18 remains the production source of
+truth. Architecture and safety argument:
+[`docs/architecture/ha-safety-adr.md`](../architecture/ha-safety-adr.md).
+
+Legend: **YES** = implemented/validated with recorded evidence; **PARTIAL** =
+code or lab evidence exists but production gate is not met; **OPEN** = not
+implemented/validated; **OWNER/EXTERNAL** = cannot be closed by repository
+code alone.
+
+| Gate | Status | Evidence / remaining work |
+| --- | --- | --- |
+| In-tree lease gate + data-plane write rejection (W247) | YES (unit/e2e + W250 live) | `instaux/src/ha.rs`, commit/statement/admission gates, e2e 13/13; W250 live local fence at +5.79 s with no stale writes. |
+| etcd v3 supervisor with term/CAS/lease/fail-closed (W248) | YES (offline tests + W250 live) | 27 offline integration tests; W250 real 3-node etcd bootstrap/failover/rejoin. |
+| Real 3-node etcd TLS/mTLS + auth/RBAC lab (W249) | YES (lab) | `docs/production/etcd-ha-lab.md`; 24/24 JSON gateway checks; one-member stop quorum test. |
+| Live pgrust supervisor + lease gate failover/rejoin (W250) | YES (lab) | `docs/production/etcd-ha-live.md`; term 1→2, timeline 2→3, RPO 0 for acked row, 409 negative promote. |
+| External fencing provider contract/adapters (W252) | PARTIAL (offline only) | `scripts/ha/fence_provider_{redfish,ipmi,ssh}.sh` + fake-tool tests; **no real BMC/IPMI/Redfish hardware validation**. |
+| Production systemd units/hardening/watchdog (W251) | PARTIAL | `deploy/ha/*`, validation/tests; real host/VM + hardware watchdog validation still required. |
+| HA architecture/safety ADR + failure modes | PARTIAL | ADR proposed; external audit/ratification pending qualification. |
+| Real BMC/IPMI/Redfish or cloud STONITH live fencing | OPEN / OWNER | Credentials/access/hardware absent; must test confirmed power-off and fence-failure/timeout/indeterminate negatives, idempotent re-fence, dual control/audit. |
+| Live fence-failure/timeout fail-closed (no promotion) | PARTIAL | Offline `FENCE_UNCONFIRMED` tests only; no live hardware/network-negative run. |
+| Hardware watchdog + power-loss/VM reset | OPEN / OWNER | Requires server hardware/hypervisor; systemd watchdog notify exists but no real hardware watchdog/reboot/power-cut qualification. |
+| Independent failure domains (etcd vs data nodes, AZ/region) | OPEN / OWNER | W250/W249 shared the same 3 VPS; no separate witness/arbiter or cross-AZ/region deployment. |
+| Network partition / latency / packet loss / clock skew | PARTIAL | W245/W167 historical simulations; not run for etcd+`pgrust-ha`+pgrust live path. |
+| etcd 2-node loss / no-quorum / member replacement / restore | OPEN | Only one-member stop tested; no 2/3 loss, snapshot restore, member join/remove/cert rotation drill. |
+| Clock/VM suspend (STW) safety validation | OPEN | Monotonic deadline design exists; no suspend/clock-skew fault injection. |
+| HA write-load + 24–72 h soak | OPEN | W250 was short fixture failover; no sustained write/OLTP HA soak under failovers. |
+| Sync replication RPO=0 HA combination | PARTIAL | W245 W245 sync lab earlier; not integrated with W247/W248/W250 on etcd path. |
+| Systemd boot/restart/reload/stop persistence | OPEN | No host/VM boot or systemd-managed live HA cluster test yet. |
+| Cert rotation/CRL/revocation; auth token policy | OPEN | etcd simple tokens documented; no rotation/CRL/HSM/KMS; no JWT/config hardening drill. |
+| Fencing/etcd credential custody/rotation/dual control | OPEN / OWNER | Operator-owned; needs secrets management, least privilege, audit trail, rotation/revocation. |
+| Operator rejoin/runbook + failure drills | PARTIAL | W250 rejoin rebuilt via `pg_basebackup`; broader runbooks/W252/W251 docs; needs tabletop + fault drills. |
+| Monitoring/alerts for HA term/lease/fence/etcd | PARTIAL | Existing aux metrics/health; no dedicated HA lease-age/fence-failure/etcd-quorum alert drills. |
+| Hosted CI | OPEN / OWNER | GitHub Actions disabled (HTTP 422) on fork; evidence is local/VPS only. |
+| External security/safety audit + STONITH/SI certification | OPEN / OWNER | Not performed; required before production claim. |
+| Backup/PITR + HA interaction; major upgrade while HA active | OPEN | Existing backup/PITR drills not combined with etcd/supervisor failover; upgrade procedure while HA active unvalidated. |
+| Multi-client routing / LB primary discovery | OPEN / OWNER | No built-in proxy; clients depend on external router/LB keyed to role/term. |
+| pgrust row-level/columnar compatibility under HA failover | PARTIAL | Small heap fixture in W250; columnar/DDL/prepared-xact failover consistency not drilled. |
+| Native PG18 source of truth + rollback path | YES (policy) | Keep native PG18 for data you cannot afford to lose; pgrust remains beta/`production_supported=false`. |
+
+Exit rule: all **OWNER/EXTERNAL** and **OPEN** safety-critical gates
+(fencing hardware/credentials, watchdog/power-loss, fault domains, partition/
+clock fault injection, soak, audit, hosted CI) must be closed with recorded
+evidence before changing `production_supported` or making production HA/SLA
+claims. Until then, this repository provides experimental/lab HA code and
+evidence only.
