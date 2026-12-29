@@ -112,6 +112,8 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | `basebackup_crypt.sh` | Encrypted basebackup: `backup` runs official PG18 `pg_basebackup -w -X none -c fast\|spread` into a private temp dir, `pg_verifybackup` fail-closed, deterministic tar, stream OpenSSL AES-256-CBC/PBKDF2 + encrypt-then-MAC HMAC-SHA256 to 0600 temp, atomic no-overwrite `<label>/basebackup.tar.enc` + fsynced `basebackup-manifest.tsv` (`pgrust-basebackup-manifest-v2`, or v3 with `mac_key_source`/`mac_key_id` when an independent MAC key/KMS MAC hook is configured; `mac_alg`/`ciphertext_mac`), deletes plaintext temp dir, idempotent/conflict-refusing, optional verified `--offsite-dir` with `--offsite-immutable` 0444 + append-only `immutable-manifest.tsv` v2/v3 and `--offsite-chattr` honest fallback; `restore` verifies MAC/ciphertext and stream-decrypts through tar (safe member validation, no plaintext tar) into staging, `pg_verifybackup`, atomic target publish (failed restore leaves target absent; `--offsite-dir` verified fallback); `verify`/`--verify-backup` read-only fail-closed manifest/object/offsite/immutable/MAC validation (requires `--passphrase-file`, plus optional `--mac-key-file`/`--mac-kms-unwrap-command` for independent-MAC v3 artifacts) with optional `--list` | `--check` / `--dry-run`: validates arguments, tools, passphrase file, paths and existing manifest/object state without backup/encryption/decryption/target writes; `verify` is always read-only | `0` success, `1` runtime/validation error, `2` usage error |
 | `prune_backup_stores.sh` | Local mutable encrypted basebackup/WAL retention (W236): validates all local v2/v3 basebackup/WAL manifests and ciphertext SHA-256/byte integrity before any mutation; basebackup retention by `--keep-last N` (default 1, newest protected), `--max-age-seconds S`, repeatable `--protect-label`/`--protect-labels FILE`; WAL pruning requires `--basebackup-dir` and keeps every WAL entry `received_at_utc >= oldest_retained_basebackup_recorded_at_utc - --wal-safety-margin-seconds` (default 3600; `--wal-protect-since-time` can only expand protection), always keeps `*.history` and the newest `*.backup`, keeps `*.pgrc` whose 24-hex prefix matches a kept segment, and refuses to prune all WAL entries; `--apply --confirm-retention` quarantines selected label dirs/WAL objects under the same store root, atomically rewrites the WAL manifest with kept records, then deletes quarantine (failures roll back; leftover quarantine fails closed); `--report-json` atomic mode-0600 report (`pgrust-backup-store-prune-report-v1`); refuses immutable/offsite stores, `immutable-manifest.tsv`, 0444/read-only files, symlinks, malformed manifests and `--offsite-dir`; local mutable stores only | `--check` / `--dry-run` (default report-only without `--apply`): validates arguments/stores/manifests/ciphertext hashes and prints the plan; no store mutation or database connection; report written only if explicitly requested; `--apply` requires `--confirm-retention` | `0` success, `1` validation/runtime error, `2` usage error |
 | `prune_backup_stores_systemd.sh` | W238 systemd wrapper for the scheduled `pgrust-backup-prune.service`: validates non-secret `PRUNE_*` knobs from `/etc/pgrust/backup.env` (required `PRUNE_BASEBACKUP_DIR`/`PRUNE_KEEP_LAST`/`PRUNE_REPORT_JSON`; optional WAL dir, max age, safety margin, protect label/labels file; rejects `PRUNE_EXTRA_ARGS`, `PRUNE_NOW_EPOCH`, and `PRUNE_*OFFSITE*`/immutable overrides fail closed), then execs sibling `prune_backup_stores.sh` with fixed `--apply --confirm-retention` and one argv element per value (no eval/shell splitting; no secrets read/logged) | config/knob validation fails before invoking the prune tool; the tool itself is only ever called with `--apply --confirm-retention` (no dry-run/offsite/immutable modes accepted from env) | `0` prune success, `1` prune validation/runtime error, `2` wrapper config error or prune usage error |
+| `offsite_worm.sh` | W243 offsite/WORM provider contract manager: validates local immutable offsite source (`immutable-manifest.tsv` v2/v3 + encrypted objects/manifests, no symlinks/unsafe paths/extra files) and ships via provider contract (`put`/`stat`/`get`/`list`), validates proof fields/retention/sha256/bytes, appends mode-0600 JSONL journal (`pgrust-offsite-worm-journal-v1`) and writes mode-0600 reports (`pgrust-offsite-worm-report-v1`); `verify` is read-only stat+get+sha/bytes/proof check; `status` summarizes journal (`pgrust-offsite-worm-status-v1`); `--require-worm` rejects local 0444/non-WORM/expired/short proofs and defaults requested lock mode to `COMPLIANCE` | `ship` default/`--dry-run`/`--check`: validates source/config/provider/journal/report integrity and prints plan; no provider calls/journal/provider mutation; `--apply [--confirm-ship]` ships idempotently; verify executes read-only | `0` success/PASS/PLANNED, `1` validation/runtime/provider failure, `2` usage error |
+| `offsite_worm_local_provider.sh` | W243 reference local provider implementing the offsite/WORM provider contract over a local directory (not WORM): write-once mode-0444 objects, append-only mode-0600 provider journal, refuses overwrite/conflict/symlink/traversal, verifies sha256/bytes on stat/get/list, always reports `object_lock_mode:"none"`, `retain_until_utc:null`, `worm_proven:false` | provider CLI `put`/`stat`/`get`/`list`; `--help`; config parsed only after mode-0600 non-symlink security validation | `0` success, `1` operation/validation error, `2` usage/config error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file` for openssl-aes-256-cbc or `--kms-unwrap-command` for kms-envelope; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, KMS metadata/command or passphrase, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `rekey_backup_envelope.sh` | Atomically rewrap the wrapped DEK in a local kms-envelope backup `.meta` (`--old-unwrap-command`, `--new-wrap-command`, `--new-key-id`; ciphertext/.sha256 unchanged, no plaintext), refusing read-only `.meta` unless `--force-readonly` and refusing backups recorded in `immutable-manifest.tsv` | `--dry-run` / `--check`: validates arguments/options/metadata/checksum/immutability rules; no KMS command or metadata write | `0` success, `1` runtime/validation error, `2` usage error |
 | `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
@@ -647,6 +649,86 @@ remote transports) are refused/untouched and remain operator/cloud-lifecycle
 managed. It does not verify HMAC MACs (run `basebackup_crypt.sh verify` /
 `wal_archive_crypt.sh verify` with the passphrase/MAC key separately) and does
 not schedule itself directly; the optional hardened `deploy/backup/pgrust-backup-prune.service` + `.timer` (W238, §5.1.4) schedule it with fixed `--apply --confirm-retention` using only non-secret `PRUNE_*` env knobs. Always dry-run manually and keep the safety margin at least as large as your longest basebackup + WAL-archive latency.
+
+**Offsite/WORM provider contract and manager (W243).** Local immutable
+offsite directories (`--offsite-immutable`: mode `0444`/append-only/chattr) are
+**not** WORM and do **not** provide cloud object-lock retention. The W243
+manager `scripts/ops/offsite_worm.sh` ships a validated local immutable-style
+offsite directory to an external provider executable implementing
+`docs/production/offsite-worm-provider-contract.md`, and verifies remote
+objects/proofs read-only. The backup scripts themselves still have no remote
+transport and never read cloud credentials; the manager passes only a
+mode-`0600` operator-owned provider config path (provider-specific non-secret
+settings plus credential references; standard provider credential chains/
+environment are inherited and never logged/copied).
+
+- **Local reference provider** (`scripts/ops/offsite_worm_local_provider.sh`)
+  stores write-once `0444` objects under a local root and always reports
+  `object_lock_mode:"none"`, `retain_until_utc:null`, `worm_proven:false`.
+  Use it for local reference/staging tests only; it is never WORM.
+- **WORM-capable provider** must return `object_lock_mode:"COMPLIANCE"` (or
+  `"GOVERNANCE"`), a future `retain_until_utc` covering at least the requested
+  retention, a stable `version_id`, and `worm_proven:true`. `--require-worm`
+  fails closed on `worm_proven:false`, `mode:none`, missing/expired/short
+  retention, missing version ID, malformed JSON, or provider failure. A local
+  fake/stub WORM fixture exists only for offline/live testing
+  (`scripts/ops/test_offsite_worm_fixture_provider.sh`); it is not cloud WORM.
+  A real AWS S3 Object Lock adapter (W244/owner credentials) and real cloud
+  live validation are not part of W243; no cloud WORM certification is
+  claimed. Without `--require-worm`, a non-WORM result is accepted only if no
+  object-lock mode was requested, and is recorded with a warning and
+  `worm_proven:false`. Never label local `0444` directories as cloud WORM.
+- **Ship (dry-run default):**
+
+```bash
+scripts/ops/offsite_worm.sh ship \
+  --source-dir /var/backups/pgrust/offsite-immutable \
+  --provider-command /opt/pgrust/backup/provider \
+  --provider-config /etc/pgrust/offsite-provider.conf \
+  --key-prefix siteA/2026-12-29 \
+  --journal /var/backups/pgrust/offsite-ship.jsonl \
+  --retention-days 30 --require-worm \
+  --report-json /var/backups/pgrust/offsite-ship-report.json
+# Review the dry-run plan; then add --apply (and optionally --confirm-ship).
+```
+
+  Dry-run validates the source immutable manifest/objects, provider config
+  file security, provider executable, journal/report paths, and prints the
+  sorted key plan without invoking the provider or writing the journal. The
+  journal (`pgrust-offsite-worm-journal-v1`) is append-only JSONL mode `0600`
+  preserving preexisting lines; partial provider failure records the failure
+  and run `FAIL`, leaves the report `FAIL`, and exits nonzero. Providers must
+  implement write-once/no-overwrite/idempotent `put`; a conflicting remote
+  object fails closed without overwriting. Keys are
+  `--key-prefix` + `/` + relative source path (source directories must contain
+  valid W210/W214/W230 `immutable-manifest.tsv` v2/v3 plus encrypted objects/
+  manifests, no symlinks/unsafe paths/extra files).
+- **Verify (read-only):**
+
+```bash
+scripts/ops/offsite_worm.sh verify \
+  --source-dir /var/backups/pgrust/offsite-immutable \
+  --provider-command /opt/pgrust/backup/provider \
+  --provider-config /etc/pgrust/offsite-provider.conf \
+  --key-prefix siteA/2026-12-29 --retention-days 30 --require-worm \
+  --report-json /var/backups/pgrust/offsite-verify-report.json
+```
+
+  Verify calls provider `stat` + `get` per source object into a private temp
+  directory, validates proof fields and stat/get agreement, verifies fetched
+  sha256/bytes (and private file mode), removes temp files, and fails closed on
+  missing/tampered/changed objects or weak proof. `status --journal FILE`
+  validates and summarizes a journal. Optional `--journal FILE` on verify
+  appends verification records.
+- **Retention/rotation boundaries:** the manager never deletes, expires,
+  rotates, or overwrites remote objects. Provider object-lock retention is
+  enforced by the provider; revocation/legal-hold/lifecycle/rotation and
+  credential management are operator/provider responsibilities with provider
+  audit logs. Re-encryption/key rotation requires new artifacts/keys under new
+  keys/prefixes; existing immutable objects/manifests are not rewritten.
+  Local/offsite mutable pruning (W236/W238) and the W203/W210/W214 immutable
+  offsite directories are unchanged and still never pruned by the local prune
+  tool.
 
 ### 3.5 Failure handling
 

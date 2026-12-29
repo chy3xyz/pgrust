@@ -4663,6 +4663,58 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   RTO-RPO SLA; no promoted-target `--wal-dir` checksum binding; timer not
   fired.
 
+## W243 update (2026-12-29): offsite/WORM provider contract, manager, local reference + fake stub provider
+
+- **Closed (contract + manager + local reference/fake stub providers + offline
+  tests + live disposable container):** added
+  `docs/production/offsite-worm-provider-contract.md`,
+  `scripts/ops/offsite_worm.sh`, `scripts/ops/offsite_worm_local_provider.sh`,
+  `scripts/ops/test_offsite_worm_fixture_provider.sh`,
+  `scripts/ops/offsite_worm_lib.sh`, `scripts/ops/offsite_worm_json.pl`,
+  `scripts/ops/test_offsite_worm.sh`, and docs
+  (`docs/runbooks/backup-restore-pitr.md` §3.4, root `README.md`,
+  `docs/production/{README,GOALS,verification-gaps}.md`). Provider contract v1
+  fixes `<provider-cmd> <subcommand> --config FILE` CLI, exact result schema
+  `pgrust-offsite-worm-provider-result-v1`, config/credential handling
+  (mode-0600 non-symlink config, non-secret settings + credential refs/env
+  chains never argv/logs/stdout), `--provider-command PATH` or explicit
+  `--provider-command-arg` argv list without eval, timeout/bounded output,
+  write-once/idempotent/conflict/version/retention proof rules, journal/report/
+  status schemas, and revocation/delete/rotation boundaries. Manager validates
+  W203/W210/W214/W230 immutable offsite directories (immutable manifest v2/v3
+  for logical/WAL/basebackup + objects/sidecars/companions, no symlinks/unsafe/
+  extra/write bits), defaults ship to dry-run, applies sorted recursive keys,
+  validates proof fields/retention (300s tolerance), appends fsynced mode-0600
+  JSONL journal preserving lines, writes atomic mode-0600 reports, fails closed
+  on partial/conflicting/malformed/tampered results; verify is read-only
+  stat+get+sha/bytes/private temp cleanup/proof; `--require-worm` rejects local
+  0444/non-WORM/expired/short proofs. Local reference always reports
+  `worm_proven=false`/`mode:none`/`retain:null`; fake WORM fixture is a local
+  test stub only. Offline `test_offsite_worm.sh` **300 passed** host + container
+  (bash -n/shellcheck clean), covering dry-run no calls/writes, source/config/
+  command/journal/report security, local provider contract, fake WORM
+  COMPLIANCE/GOVERNANCE/require-worm/idempotent/conflict/partial-failure/expired/
+  short/false-proof/mode-none/null-retention/malformed/extra-stdout/missing-field/
+  nonzero/corrupt-get/secret-stderr/argv/timeout and verify negatives. Live
+  disposable arm64 `postgres:18 --network none --user postgres` (PG18.7/OpenSSL
+  3.5.10/Perl 5.40.1) generated real W203/W210/W214/W230 encrypted immutable
+  offsites (basebackup 24,606,752 B v3, WAL 5 objects incl `.backup`, logical
+  1,616 B, independent MAC key `w243-live-mac-1`), native offsite verify PASS,
+  dry-run no writes, local-reference ship/verify PASS (`worm_proven=false`
+  warning), **local fake/stub WORM** COMPLIANCE+30d ship/verify PASS with
+  `--require-worm`, tampered/missing/mode_none/expired/short/false_proof/
+  malformed/overwrite-conflict/partial-failure negatives fail closed (remote
+  unchanged, partial journal run FAIL), modes 0600 and secret sweep PASS
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w243-offsite-worm-contract/`).
+- **Still open / honest limits:** only contract + local reference provider +
+  local fake/stub WORM fixture; no real AWS S3 Object Lock provider adapter
+  code merged here (W244), no owner cloud credentials, no live cloud/S3 run,
+  no cloud WORM certification; backup generators still have no remote transport
+  (manager operates on local immutable offsite spool); no deletes/retention
+  expiry/legal-hold automation/automatic re-upload/rotation; no `verify-all.sh`
+  edit or new test wiring in W243 (standalone `test_offsite_worm.sh`); prior
+  gaps unchanged.
+
 ## W239 per-connection memory reduction (2026-12-28)
 
 - **Delivered:** four bounded changes on current main — `mcx::session_root`

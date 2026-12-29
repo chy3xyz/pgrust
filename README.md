@@ -734,6 +734,33 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   temporary restore target Unix-socket trust; independent-MAC verify-only does
   not decrypt (wrong passphrase fails at restore/fetch/full drill); no
   multi-host/DNS/x86_64/hosted CI/scale SLA.
+- Offsite/WORM provider contract and manager (W243): added
+  `docs/production/offsite-worm-provider-contract.md`,
+  `scripts/ops/offsite_worm.sh`, reference local provider
+  `scripts/ops/offsite_worm_local_provider.sh`, reusable fake WORM test/live
+  fixture `scripts/ops/test_offsite_worm_fixture_provider.sh`, shared
+  `scripts/ops/offsite_worm_lib.sh`/`offsite_worm_json.pl`, and offline
+  `scripts/ops/test_offsite_worm.sh` **300 passed** host + container. The
+  manager validates W203/W210/W214/W230 immutable offsite dirs and ships/
+  verifies through a strict provider CLI/JSON contract (`put`/`stat`/`get`/
+  `list`; mode-0600 config + credential refs/env only, no eval/argv secrets;
+  write-once/idempotent/conflict; version/retention proof; append-only 0600
+  journal/report; dry-run default; read-only verify; `--require-worm` rejects
+  local 0444/non-WORM/expired/short proof). Local reference always reports
+  `worm_proven=false` (local immutable is NOT WORM). Live disposable arm64
+  `postgres:18 --network none --user postgres` generated real encrypted
+  basebackup (24,606,752 B), WAL (5 objects) and logical (1,616 B) immutable
+  offsites, shipped/verified them to the local reference and to a **local
+  fake/stub WORM** COMPLIANCE provider, with tampered/missing/expired/short/
+  false-proof/mode-none/malformed/overwrite-conflict/partial-failure negatives,
+  modes 0600 and secret sweep clean
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w243-offsite-worm-contract/`),
+  see [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md) §3.4 and
+  [offsite/WORM provider contract](docs/production/offsite-worm-provider-contract.md).
+  Limits: contract + local reference + local fake/stub WORM only (no real
+  cloud S3/Object Lock adapter/W244, owner credentials, live cloud run or
+  cloud WORM certification); backup scripts still have no remote transport; no
+  deletes/retention expiry/automatic re-upload rotation; prior gaps unchanged.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
