@@ -4912,3 +4912,80 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   CI; temporary VPS firewall rules/witnesses/data/copied SSH key removed after
   run; pgrust HA remains `production_supported=false`, native PG18 remains
   source of truth.
+
+## W249 update (2026-12-29): real 3-node etcd v3.5.37 HA lab (TLS/mTLS + auth)
+
+- **Delivered:** official etcd v3.5.37 Linux x86_64 release from GitHub,
+  tarball `etcd-v3.5.37-linux-amd64.tar.gz` size 23,437,162 B SHA-256
+  `0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974`
+  verified against release `SHA256SUMS`; `etcd` (`03446c3e...`) and
+  `etcdctl` (`d06209fc...`) installed under `/opt/pgrust-lab/etcd/bin`
+  owned `pgrustlab` on VPS1/VPS2/VPS3 (no apt/system service), run via
+  `setsid`/`runuser` with data/logs under `/opt/pgrust-lab/etcd/{data,logs}`.
+  New repo scripts `scripts/ha/etcd_lab_setup.sh` (idempotent node-local
+  install/checksum, CA/cert issuance, config rendering, start/stop/status,
+  iptables/ufw apply/cleanup, auth bootstrap, cleanup; `bash -n`/`shellcheck`
+  clean, offline dry-run/CA/cert/config temp-dir checks) and
+  `scripts/ha/etcd_lab_validate.sh` (24-check JSON gateway/lease/txn/watch
+  validation, sanitized output; `bash -n`/`shellcheck` clean); docs
+  `docs/production/etcd-ha-lab.md`, remote runbook
+  `/opt/pgrust-lab/etcd/README.lab.md` on all 3 nodes, `{GOALS,README}.md`
+  rows; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w249-etcd-lab/`
+  (README, version-hashes, sanitized configs, public certs only, TLS
+  inspection, health/status, JSON gateway transcripts, auth negatives,
+  quorum log, firewall rules/probes, inventory, remote README; secrets
+  sweep clean: no passwords/private keys/tokens). VPS4 not accessed;
+  `/opt/pgrust-lab/{art,pg18}` untouched.
+- **Topology/security:** VPS1/VPS2/VPS3 3 voting members (`vps1` leader,
+  cluster ID `13619485818383021850`, token `pgrust-etcd-ha-lab-w249-20261229`);
+  per-node server/peer certs signed by lab CA with SANs `localhost`,
+  `127.0.0.1`, all 3 public IPs; `client-cert-auth=true` +
+  `peer-client-cert-auth=true`; auth/RBAC enabled (AuthRevision 11): `root`
+  admin, `pgrust` (random password only remote `secrets/pgrust.pw` 0600) role
+  `pgrust-ha` readwrite prefix `/pgrust/` (`[/pgrust/, /pgrust0)`),
+  `pgrust-controller` (`--no-password`, CN `client.crt`) same role, root
+  password only remote `secrets/root.pw` 0600 (never printed/copied);
+  `probe.crt` CN `w249-probe` valid mTLS with no etcd user. Firewall:
+  VPS1/2 iptables `PGRUST_ETCD_GUARD` on INPUT dports 2379,2380 (ACCEPT lo +
+  3 peer IPs, DROP rest; existing `IN_BT`/SSH untouched); VPS3 ufw active
+  default deny + 6 allow rules 2379/2380 from 3 peer IPs (existing rules
+  untouched; ufw rules persist). Peer VPS3 TCP connects all OK; non-peer
+  local probes timed out at TLS handshake with VPS1/VPS2 DROP counters
+  4->10 / 2->8; SSH 22 works.
+- **Validation:** from VPS3 JSON gateway `/v3/*` via gateway-client empty-CN
+  cert + token **24/24 PASS** (auth token; put/range exact base64; txn CAS
+  create existing fail/fresh success + term mod_revision success/stale fail;
+  lease grant/keepalive/expiry deletion after 8s/revoke deletion; watch PUT
+  events; outside `/pgrust/` and `/pgrust2/` HTTP 403; no-token HTTP 400;
+  wrong password HTTP 400; no client cert TLS rc56; non-empty CN HTTP 400;
+  root admin outside prefix). Documented/adjusted etcd v3.5.37 behavior:
+  auth + client-cert-auth + gateway rejects non-empty-CN client certs on
+  `/v3/` with HTTP 400 `CommonName ... ignored` (hence separate empty-CN
+  `gateway-client.crt`), and gateway self-dial needs server cert EKU
+  `serverAuth,clientAuth` (otherwise HTTP 503 `tls: bad certificate`);
+  rolling restart with reissued server certs kept cluster healthy. gRPC/
+  etcdctl auth matrix PASS (CN-only inside allowed/outside denied, token
+  inside allowed/outside denied, wrong password invalid, probe cert denied,
+  no cert TLS required, root CRUD outside OK); TLSv1.3 client/peer verify 0
+  ok, missing client cert alert 116; tokens observed accepted cross-node,
+  default simple tokens TTL 300s unsigned (transient `invalid auth token`
+  once after member restart => re-auth on 401). Quorum: stopped only VPS3
+  etcd (SIGTERM, SSH stayed up) -> VPS1+VPS2 healthy, linearizable JSON
+  put via VPS1 HTTP 200 + read via VPS2 exact, lease grant via VPS1 +
+  attached put via VPS2 + keepalive via VPS1 + revoke via VPS2 OK; VPS3
+  etcdctl rc2 connection refused, gateway curl rc7; restart VPS3 caught up
+  key written while down + new write read via VPS1/VPS2, 3/3 healthy.
+  Test keys cleaned (`/pgrust/` empty); cluster left running for pgrust HA
+  integration with remote README cleanup commands.
+- **Honest limits:** lab only on 3 VPS (no multi-region/latency/DNS
+  switchover, no high-load/24h soak, no reboot/power-loss persistence: no
+  systemd unit, VPS1/2 iptables runtime-only while VPS3 ufw rules persist
+  until cleanup); only one-node process stop quorum-tested (no 2-node-loss/
+  no-quorum test, no firewall-partition quorum test); default `--auth-token`
+  simple tokens (unsigned, 300s TTL, no JWT shared-key config); no cert
+  rotation/CRL/revocation, CA key stored on VPS1 filesystem (0600) not
+  HSM/KMS; JSON gateway requires empty-CN cert + token and server
+  `clientAuth` EKU; supervisor/pgrust live integration against this cluster
+  not yet run (left running for follow-up); etcd is coordination dependency,
+  not pgrust consensus; pgrust HA remains `production_supported=false`,
+  native PG18 remains source of truth; prior gaps unchanged.
