@@ -106,6 +106,11 @@ impl Aux {
             self.reload_gen += 1;
             self.config = crate::config::current_state(transam_xlog::RecoveryInProgress());
         }
+        let ha_now = now_ms();
+        let in_recovery = transam_xlog::RecoveryInProgress();
+        if let Some(reason) = crate::ha::tick(ha_now, !in_recovery) {
+            crate::fence::monitor_fence(&reason);
+        }
         self.advance_job()?;
         if self.job.is_none() {
             if let Some((id, job)) = take_job() {

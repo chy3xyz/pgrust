@@ -1537,3 +1537,21 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   and offline `pg_checksums --check` 0 bad; see
   `docs/production/replication-live-results.md` W245. This does not implement
   production consensus/STONITH or change `production_supported=false`.
+
+- **W247 built-in HA lease fencing (code + offline/e2e tests only):**
+  `pgrust.ha_lease_file` + `pgrust.ha_lease_safety_margin_ms` enforce a
+  supervisor-written `pgrust-ha-lease-v1` lease file: aux polling (<=100ms),
+  monotonic deadline with safety margin, fail-closed parse/permissions
+  (regular non-symlink owner-only 0600), primary fencing on missing/invalid/
+  expired/stale/standby lease (persisted `fenced`, SIGTERM sessions, write-
+  gate rejection at statement entry and xact commit/prepare with SQLSTATE
+  `57P03`), no auto-unfence on renewal (explicit `/v1/fence {"fenced":false}`
+  required), status/role `term` reporting, and promotion `expected_term`
+  validation against a fresh lease read. Standby promotion sequence: write
+  `role=primary term=T remaining>margin` -> `POST /v1/promote expected_term=T`
+  -> wait primary. `/v1/fence` epoch/incarnation admission and `no_term_source`
+  behavior when HA is unset are unchanged. Production limits: this is a local
+  lease file reader/enforcer, not an etcd client, consensus, watchdog, or
+  STONITH provider; a real supervisor (W248), failure detector, external
+  fencing, and multi-host live/soak qualification remain required and no
+  production HA claim is made yet.

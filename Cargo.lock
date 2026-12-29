@@ -9917,6 +9917,7 @@ dependencies = [
  "memledger",
  "miscinit_seams",
  "pagepool",
+ "pg_clock",
  "pgsync",
  "types_core",
  "types_error",

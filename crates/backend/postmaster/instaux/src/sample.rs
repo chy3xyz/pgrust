@@ -99,7 +99,10 @@ impl Sampler {
             transam_xlog::RECOVERY_STATE_ARCHIVE => Recovery::Archive,
             _ => Recovery::Done,
         };
-        let external = instaux_seams::external_sample::call_if_or(ExternalSample::default(), |f| f());
+        let mut external = instaux_seams::external_sample::call_if_or(ExternalSample::default(), |f| f());
+        if crate::ha::configured() {
+            external.term = crate::ha::reported_term();
+        }
         let (mut insert_lsn, mut flush_lsn, mut receive_lsn, mut replay_lsn) = (None, None, None, None);
         let timeline;
         if recovery == Recovery::Done {

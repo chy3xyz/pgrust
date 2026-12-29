@@ -4912,3 +4912,38 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   CI; temporary VPS firewall rules/witnesses/data/copied SSH key removed after
   run; pgrust HA remains `production_supported=false`, native PG18 remains
   source of truth.
+
+## W247 update (2026-12-29): built-in HA leader-lease + fencing data-plane enforcement
+
+- Added opt-in `pgrust.ha_lease_file` (PGC_POSTMASTER, absolute path, empty
+  off) and `pgrust.ha_lease_safety_margin_ms` (default 500, 0..60000), with
+  fail-closed startup refusal unless `pgrust.instance_aux=on`, strict
+  `pgrust-ha-lease-v1` parser (complete fields, schema/term/epoch/role/leader/
+  ttl/remaining validation, atomic owner-only regular non-symlink file), and
+  aux-loop monitor polling <=100ms with monotonic `now + remaining - margin`
+  deadline and renewal/term/epoch tracking. Missing/invalid/expired/margin/
+  stale/standby-role leases fence a local primary via existing fenced state,
+  state persistence, SIGTERM to client/walsender sessions, and typed data-plane
+  rejection at PostgresMain statement entry plus xact commit/prepare
+  (SQLSTATE 57P03, `the database system is fenced`, deadline checked against
+  monotonic clock to catch races). Renewals never auto-unfence; supervisor
+  must write a valid primary lease and explicitly call `/v1/fence
+  {"fenced":false,...}`. Standbys stay readable with invalid leases but
+  promotion refuses; `/v1/status`/`/v1/role` report lease `term` when HA is
+  configured and promotion `expected_term` validates fresh lease role/term.
+  HA-unset behavior (`term` null, `no_term_source`) and frozen status schema
+  are preserved.
+- Tests: instaux unit tests for parser, tracker deadline/renewal/expiry/
+  margin/stale/missing/invalid/fence policy, file type/permission refusal,
+  startup check, runtime fresh-read promote precheck; init_small write-gate
+  tests; postmaster/xact/postgres/guc_tables/init_small existing unit suites;
+  e2e test source added for primary term/fence/existing-session commit
+  rollback/new-term-before-explicit-unfence, primary startup without lease,
+  and standby promotion with matching/mismatching expected_term (requires a
+  built `PGRUST_BIN`/`PGBIN` to execute live).
+- **Still open / honest limits:** no in-tree etcd supervisor/watchdog (W248
+  integration), no consensus/quorum/STONITH/external fencing provider, no
+  multi-host live/soak/failure-detector qualification of the lease-file path,
+  no storage-level fencing; lease file depends on supervisor atomic writes and
+  local read permissions; pgrust HA remains `production_supported=false`,
+  native PG18 remains source of truth.

@@ -902,3 +902,47 @@ failed**, exit 0. Evidence:
   x86_64/hosted CI; multi-node HA/quorum/fencing; native C extension
   isolation; power-loss/torn writes/fsync matrix; long soak/scheduled drills.
   pgrust remains `v0.4-beta`.
+
+## 15. W247 built-in HA leader-lease fencing
+
+Opt-in HA data-plane fencing is driven by a supervisor-written lease file; HA
+is off unless `pgrust.ha_lease_file` (PGC_POSTMASTER, default `''`) is a
+non-empty absolute path. When set, startup requires `pgrust.instance_aux=on`
+(fail closed), and `pgrust.ha_lease_safety_margin_ms` (PGC_POSTMASTER, default
+`500`, range `0..60000`) is subtracted from the lease's remaining time before
+local expiry.
+
+Lease file schema (`pgrust-ha-lease-v1`, key=value lines, atomic owner-only
+0600; symlinks/non-regular/group-or-other-accessible files and unknown,
+duplicate, or missing fields are rejected fail-closed):
+
+```
+schema=pgrust-ha-lease-v1
+term=<u64 >=1>
+epoch=<u64 >=1>
+role=primary|standby
+leader=<[A-Za-z0-9._-]{1,128}>
+renew_seq=<u64>
+lease_ttl_ms=<u64 >0>
+lease_remaining_ms=<u64 <= lease_ttl_ms>
+updated_unix_ms=<i64>
+```
+
+The aux monitor polls the file every <=100ms. A new valid content with
+`term >= stored_term` and `remaining_ms > margin` refreshes the monotonic
+deadline and updates stored term/epoch; unchanged content does not extend the
+deadline. Missing/invalid/unreadable files, `term < stored_term`,
+`remaining_ms <= margin`, deadline expiry, or a `role=standby` lease on a local
+primary mark the primary invalid and fence it: `fenced=true` is set and
+persisted in `pgrust_instance_aux.state` (with the HA reason), existing
+client/walsender sessions get SIGTERM, and new connections, statements, and
+commit/prepare paths are rejected with SQLSTATE `57P03` and a message
+containing `the database system is fenced`. A standby with a missing/invalid
+lease stays readable in recovery, but promotion is refused. Renewals never
+auto-unfence; the supervisor must write a valid primary lease and explicitly
+`POST /v1/fence {"fenced":false,...}` (or start from clean unfenced state).
+`/v1/status` and `/v1/role` report the lease `term` when HA is enabled;
+`/v1/promote` with `expected_term` validates the fresh lease role/term/expiry
+and returns 409 `term_mismatch` on failure. Production still requires a real
+etcd/lease supervisor, watchdog, external fencing/STONITH design, and live
+qualification; pgrust makes no production HA claim from this mechanism alone.

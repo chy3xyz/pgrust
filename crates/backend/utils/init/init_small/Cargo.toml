@@ -22,6 +22,7 @@ guc_seams = { path = "../../misc/guc_seams" }
 types_storage = { path = "../../../../_support/types/types_storage" }
 types_startup = { path = "../../../../_support/types/types_startup" }
 pgsync = { path = "../../../../_support/pgsync" }
+pg_clock = { path = "../../../../port/pg_clock" }
 # G1-A: the allocator wrapper is door 1 of the memory ledger (oom.rs Rescue).
 memledger = { path = "../../../../_support/memledger" }
 # pphatch (`pool-global`): Rescue frees and resizes a page-pool block without the pool's allocator test (`oom::dealloc_served`).

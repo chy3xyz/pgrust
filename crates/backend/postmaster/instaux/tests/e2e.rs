@@ -1254,11 +1254,289 @@ fn promote_a_standby_through_the_aux() {
     p.stop();
 }
 
+fn lease_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn write_ha_lease(
+    path: &Path,
+    term: u64,
+    epoch: u64,
+    role: &str,
+    renew_seq: u64,
+    remaining_ms: u64,
+) {
+    let ttl = remaining_ms.max(60_000);
+    let text = format!(
+        "schema=pgrust-ha-lease-v1\nterm={term}\nepoch={epoch}\nrole={role}\nleader=node-1\nrenew_seq={renew_seq}\nlease_ttl_ms={ttl}\nlease_remaining_ms={remaining_ms}\nupdated_unix_ms={}\n",
+        lease_unix_ms()
+    );
+    let tmp = path.with_extension(format!("tmp.{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
 impl Server {
+    fn enable_ha(&self, margin_ms: u32) -> PathBuf {
+        let path = self.dir.join("ha-lease");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.data.join("postgresql.conf"))
+            .unwrap();
+        writeln!(
+            f,
+            "pgrust.ha_lease_file = '{}'\npgrust.ha_lease_safety_margin_ms = {margin_ms}",
+            path.display()
+        )
+        .unwrap();
+        path
+    }
+
     fn sql_ready_start(&mut self) {
         self.start();
         self.wait_for("ready", 60, ready);
     }
+}
+
+#[test]
+fn ha_lease_reports_term_fences_expired_primary_and_requires_explicit_unfence() {
+    let e = need_env!();
+    let mut s = Server::init(&e, "ha-primary");
+    let lease = s.enable_ha(100);
+    write_ha_lease(&lease, 5, 2, "primary", 1, 60_000);
+    s.start();
+    let st = s.wait_for("ready primary with HA lease", 60, ready);
+    assert_eq!(st["term"], json!(5), "{st}");
+    assert_eq!(st["fenced"], json!(false), "{st}");
+    let (code, role) = s.get("/v1/role").unwrap();
+    assert_eq!((code, role["term"].as_u64()), (200, Some(5)));
+    assert_eq!(s.sql("SELECT 11"), "11");
+    s.sql("CREATE TABLE ha_primary_t (x int)");
+    s.sql("INSERT INTO ha_primary_t VALUES (1)");
+
+    // An open transaction started before the fence must fail to commit once the
+    // lease is invalidated; even with SIGTERM delay the commit gate refuses it.
+    let mut tx = Command::new(s.pgbin.join("psql"))
+        .args([
+            "-X",
+            "-qAt",
+            "-h",
+            s.dir.to_str().unwrap(),
+            "-p",
+            &s.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = tx.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"BEGIN; CREATE TABLE ha_tx_t (x int); INSERT INTO ha_tx_t VALUES (1);\n")
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Supervisor invalidates the lease with role=standby remaining=0.
+    write_ha_lease(&lease, 5, 2, "standby", 2, 0);
+    let st = s.wait_for("fenced by HA lease invalidation", 10, |s| {
+        s["fenced"] == json!(true)
+    });
+    assert!(
+        st["fence_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HA lease"),
+        "{st}"
+    );
+    assert!(!ready(&st), "a fenced instance is not ready: {st}");
+
+    if let Some(mut stdin) = tx.stdin.take() {
+        let _ = stdin.write_all(b"COMMIT;\n");
+        let _ = stdin.flush();
+    }
+    let out = tx.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "the preexisting transaction must not commit after fencing"
+    );
+    let err = s
+        .psql("postgres", s.dir.to_str().unwrap(), None, "SELECT 1")
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+    let err = s
+        .psql(
+            "postgres",
+            s.dir.to_str().unwrap(),
+            None,
+            "INSERT INTO ha_primary_t VALUES (2)",
+        )
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+
+    // A new term renewal updates status term but never auto-unfences.
+    write_ha_lease(&lease, 6, 3, "primary", 3, 60_000);
+    let st = s.wait_for("new lease term reported", 10, |s| s["term"] == json!(6));
+    assert_eq!(
+        st["fenced"],
+        json!(true),
+        "renewal must not auto-unfence: {st}"
+    );
+    let err = s
+        .psql("postgres", s.dir.to_str().unwrap(), None, "SELECT 1")
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+
+    let (st_code, v) = s.admin(
+        "POST",
+        "/v1/fence",
+        json!({"epoch": 1, "incarnation": "1", "fenced": false}),
+    );
+    assert_eq!(st_code, 200, "{v}");
+    let st = s.wait_for("ready after supervisor unfence", 30, ready);
+    assert_eq!(st["term"], json!(6), "{st}");
+    assert_eq!(st["fenced"], json!(false), "{st}");
+    assert_eq!(s.sql("SELECT 12"), "12");
+    s.sql("INSERT INTO ha_primary_t VALUES (3)");
+    assert_eq!(s.sql("SELECT count(*) FROM ha_primary_t"), "2");
+    assert_eq!(
+        s.sql("SELECT count(*) FROM pg_class WHERE relname = 'ha_tx_t'"),
+        "0",
+        "the fenced transaction rolled back"
+    );
+}
+
+#[test]
+fn ha_primary_starting_without_lease_is_fenced_until_valid_lease_and_unfence() {
+    let e = need_env!();
+    let mut s = Server::init(&e, "ha-start");
+    let lease = s.enable_ha(100);
+    s.start();
+    let st = s.wait_for("primary fenced for missing lease", 60, |s| {
+        s["fenced"] == json!(true) && s["role"] == json!("primary")
+    });
+    assert!(
+        st["fence_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HA lease"),
+        "{st}"
+    );
+    let err = s
+        .psql("postgres", s.dir.to_str().unwrap(), None, "SELECT 1")
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+
+    write_ha_lease(&lease, 1, 1, "primary", 1, 60_000);
+    let st = s.wait_for("lease term visible", 10, |s| s["term"] == json!(1));
+    assert_eq!(
+        st["fenced"],
+        json!(true),
+        "valid lease does not auto-unfence: {st}"
+    );
+    let err = s
+        .psql("postgres", s.dir.to_str().unwrap(), None, "SELECT 1")
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+
+    let (code, v) = s.admin(
+        "POST",
+        "/v1/fence",
+        json!({"epoch": 1, "incarnation": "1", "fenced": false}),
+    );
+    assert_eq!(code, 200, "{v}");
+    s.wait_for("ready after explicit unfence", 30, ready);
+    assert_eq!(s.sql("SELECT 21"), "21");
+}
+
+#[test]
+fn ha_standby_promotes_only_with_matching_primary_lease_term() {
+    let e = need_env!();
+    let mut p = Server::init(&e, "ha-promote-p");
+    p.sql_ready_start();
+    let mut sb = Server::init(&e, "ha-promote-s");
+    std::fs::remove_dir_all(&sb.data).unwrap();
+    let out = Command::new(e.pgbin.join("pg_basebackup"))
+        .args([
+            "-D",
+            sb.data.to_str().unwrap(),
+            "-R",
+            "-X",
+            "stream",
+            "-h",
+            p.dir.to_str().unwrap(),
+            "-p",
+            &p.port.to_string(),
+            "-U",
+            "postgres",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pg_basebackup: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_file(sb.data.join("pgrust_instance_aux.state"));
+    sb.incarnation = "2".into();
+    sb.write_aux_conf("ha-promote-s");
+    let lease = sb.enable_ha(100);
+    sb.start();
+    // A standby with a missing lease still serves reads; promotion is refused.
+    let st = sb.wait_for("hot standby ready without lease", 120, ready);
+    assert_eq!(st["role"], json!("standby"), "{st}");
+    assert_eq!(st["fenced"], json!(false), "{st}");
+    assert!(st["term"].is_null(), "{st}");
+    let (code, v) = sb.admin(
+        "POST",
+        "/v1/promote",
+        json!({"epoch": 1, "incarnation": "2", "expected_term": 2}),
+    );
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(v["error"], json!("term_mismatch"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap_or("").contains("HA lease"),
+        "{v}"
+    );
+
+    write_ha_lease(&lease, 2, 1, "primary", 1, 60_000);
+    let st = sb.wait_for("promotion lease term visible", 10, |s| {
+        s["term"] == json!(2)
+    });
+    assert_eq!(st["fenced"], json!(false), "{st}");
+    let (code, v) = sb.admin(
+        "POST",
+        "/v1/promote",
+        json!({"epoch": 1, "incarnation": "2", "expected_term": 1}),
+    );
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(v["error"], json!("term_mismatch"), "{v}");
+    let (code, v) = sb.admin(
+        "POST",
+        "/v1/promote",
+        json!({"epoch": 1, "incarnation": "2", "expected_term": 2}),
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["promoted"], json!(true), "{v}");
+    assert_eq!(v["term"], json!(2), "{v}");
+    let st = sb.wait_for("promoted primary ready with HA lease", 60, |s| {
+        s["role"] == json!("primary") && ready(s)
+    });
+    assert_eq!(st["term"], json!(2), "{st}");
+    assert_eq!(st["fenced"], json!(false), "{st}");
+    sb.sql("CREATE TABLE ha_sb_t AS SELECT 5 AS x");
+    assert_eq!(sb.sql("SELECT x FROM ha_sb_t"), "5");
+    p.stop();
 }
 
 fn prom_value<'a>(body: &'a str, series: &str) -> &'a str {

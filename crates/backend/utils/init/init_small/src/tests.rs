@@ -443,3 +443,72 @@ fn guc_slot_never_overwrites_data_directory_mode() {
     assert_eq!(globals::data_directory_mode(), 0o750);
     globals::set_data_directory_mode(PG_DIR_MODE_OWNER);
 }
+
+#[test]
+fn ha_write_gate_blocks_fenced_or_primary_without_valid_lease() {
+    use crate::instaux::{self, HaBlock};
+    let lock = std::sync::Mutex::new(());
+    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    instaux::ha_test_reset();
+
+    assert!(instaux::ha_write_gate_error().is_none(), "HA off is inert");
+    instaux::set_ha_configured(true);
+    instaux::set_ha_local_primary(true);
+    let now = pg_clock::mono_ms();
+    instaux::publish_ha_lease(true, now + 60_000, true, 9, 4, HaBlock::None);
+    assert!(
+        instaux::ha_write_gate_error().is_none(),
+        "valid primary lease permits writes"
+    );
+    assert_eq!(instaux::ha_lease_term(), 9);
+    assert_eq!(instaux::ha_lease_epoch(), 4);
+
+    // Deadline race: even before the monitor's next tick, the clock decides.
+    instaux::publish_ha_lease(true, now - 1, true, 9, 4, HaBlock::None);
+    let err = instaux::ha_write_gate_error().expect("expired lease blocks");
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_CANNOT_CONNECT_NOW);
+    assert!(
+        err.message().contains("the database system is fenced"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("expired"), "{}", err.message());
+
+    // Blocking by lease state does not block reads on a standby.
+    instaux::set_ha_local_primary(false);
+    assert!(
+        instaux::ha_write_gate_error().is_none(),
+        "standby read commits stay open"
+    );
+    instaux::publish_ha_lease(false, 0, false, 9, 4, HaBlock::LeaseRoleStandby);
+    assert_eq!(instaux::ha_primary_lease_block(), HaBlock::LeaseRoleStandby);
+    assert!(instaux::ha_write_gate_error().is_none());
+
+    instaux::set_ha_local_primary(true);
+    let err = instaux::ha_write_gate_error().expect("standby-role lease blocks a primary");
+    assert!(
+        err.message().contains("role is standby"),
+        "{}",
+        err.message()
+    );
+
+    instaux::publish_ha_lease(true, now + 60_000, true, 9, 4, HaBlock::None);
+    assert!(instaux::ha_write_gate_error().is_none());
+    instaux::set_fenced(true);
+    let err = instaux::ha_write_gate_error().expect("global fence blocks");
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_CANNOT_CONNECT_NOW);
+    assert!(
+        err.message().contains("the database system is fenced"),
+        "{}",
+        err.message()
+    );
+    instaux::set_ha_local_primary(false);
+    let err = instaux::ha_write_gate_error().expect("global fence blocks standbys too");
+    assert!(
+        err.message().contains("the database system is fenced"),
+        "{}",
+        err.message()
+    );
+
+    instaux::ha_test_reset();
+}

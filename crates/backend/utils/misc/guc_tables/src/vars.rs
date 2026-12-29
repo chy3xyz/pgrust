@@ -720,3 +720,6 @@ pub static pgrust_instance_aux_managed_conf: GucStringVar =
     GucSlot::new("pgrust_instance_aux_managed_conf");
 pub static pgrust_instance_aux_state_file: GucStringVar =
     GucSlot::new("pgrust_instance_aux_state_file");
+pub static pgrust_ha_lease_file: GucStringVar = GucSlot::new("pgrust_ha_lease_file");
+pub static pgrust_ha_lease_safety_margin_ms: GucIntVar =
+    GucSlot::new("pgrust_ha_lease_safety_margin_ms");

@@ -12,7 +12,11 @@ pub(crate) fn begin(v: &Value) -> PgResult<Result<i64, Response>> {
         return Ok(Err(Response::error(409, "not_in_recovery", "the instance is already a primary")));
     }
     let expected = v.get("expected_term").and_then(Value::as_u64);
-    if instaux_seams::promote_precheck::is_installed() {
+    if crate::ha::configured() {
+        if let Err(m) = crate::ha::promote_check(expected) {
+            return Ok(Err(Response::error(409, "term_mismatch", &m)));
+        }
+    } else if instaux_seams::promote_precheck::is_installed() {
         if let Some(Err(m)) = instaux_seams::promote_precheck::call_if_or(None, |f| Some(f(expected))) {
             return Ok(Err(Response::error(409, "term_mismatch", &m)));
         }
@@ -28,7 +32,11 @@ pub(crate) fn begin(v: &Value) -> PgResult<Result<i64, Response>> {
 
 pub(crate) fn poll(deadline: i64) -> Option<Response> {
     if !transam_xlog::RecoveryInProgress() {
-        let term = instaux_seams::external_sample::call_if_or(None, |f| f().term);
+        let term = if crate::ha::configured() {
+            crate::ha::reported_term()
+        } else {
+            instaux_seams::external_sample::call_if_or(None, |f| f().term)
+        };
         let mut j = JsonOut::new();
         j.open(None);
         j.bool(Some("promoted"), true);

@@ -416,6 +416,9 @@ fn StartTransaction(xp: XsPtr) -> PgResult<()> {
 }
 
 fn CommitTransaction(xp: XsPtr) -> PgResult<()> {
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
     let is_parallel_worker = cur_block_state() == TBLOCK_PARALLEL_INPROGRESS;
 
     if is_parallel_worker {
@@ -615,6 +618,9 @@ fn CommitTransaction(xp: XsPtr) -> PgResult<()> {
 }
 
 fn PrepareTransaction(xp: XsPtr) -> PgResult<()> {
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
     let xid = GetCurrentTransactionId()?;
     debug_assert!(!IsInParallelMode());
 
