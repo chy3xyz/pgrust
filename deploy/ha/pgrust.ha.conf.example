@@ -1,0 +1,80 @@
+# /etc/pgrust/postgresql.ha.conf.example
+#
+# Example pgrust HA fragment for use with deploy/ha/pgrust-ha.service and
+# deploy/ha/pgrust-ha-supervisor.json.example. pgrust HA is experimental /
+# NOT production-supported yet (`production_supported=false`); see
+# docs/runbooks/ha-production-deployment.md.
+#
+# Include from ${PGDATA}/postgresql.conf (or another included file), for
+# example:
+#   include_if_exists = '/etc/pgrust/postgresql.ha.conf'
+# `include_if_exists` lets a non-HA cluster start when the fragment is absent;
+# `include` would make startup fail if the file is missing. Pick one
+# deliberately. Settings below are PGC_POSTMASTER except the aux TLS/identity
+# fields noted SIGHUP in docs; a restart is required for the HA baseline.
+#
+# PER-NODE VALUES: cluster_id/node_id/incarnation/lease_state_file must match
+# /etc/pgrust/ha-supervisor.json on this node and MUST be rewritten after a
+# pg_basebackup/rebuild (basebackup copies postgresql.conf from the primary;
+# copying the primary's node_id/incarnation/lease path breaks identity checks).
+# Bump pgrust.instance_aux_incarnation on every rebuild/reinit so stale
+# supervisor commands for the old incarnation are refused.
+#
+# REQUIRED FILE PERMISSIONS / OWNERSHIP (no secrets in this file, only paths):
+#   * /etc/pgrust/postgresql.ha.conf: root:postgres 0640 (readable by the
+#     postgres server, not writable by it).
+#   * /etc/pgrust/ha-supervisor.json: owner postgres:postgres 0600, regular
+#     non-symlink file (pgrust-ha enforces exact 0600 and rejects unknown or
+#     missing fields). Contains no password values, only file paths.
+#   * /etc/pgrust/secrets/etcd-pgrust-password and etcd client/auth key files:
+#     owner postgres 0600 (or root:postgres 0640 only if the reading process
+#     is group postgres). pgrust-ha requires the auth password file itself to
+#     be exact 0600, non-symlink, first line = password, never logged.
+#   * /etc/pgrust/tls/aux-server.key: owner postgres 0600 (root:postgres 0640
+#     allowed by pgrust key rules if group postgres can read it); certs/CA
+#     files 0644 root:postgres. pgrust-ha's own client keys must be readable
+#     by user postgres (recommended 0600 postgres).
+#   * /var/lib/pgrust-ha: owner postgres:postgres 0700 (systemd StateDirectory).
+#     It holds the supervisor-written atomic lease file; pgrust only reads it.
+#     The lease file and its parent directory must never be symlinks, and the
+#     lease file must stay owner-only 0600 (pgrust's reader rejects any
+#     group/other permission bit). Do not place it in PGDATA.
+#   * /opt/pgrust/bin/pgrust-ha and the operator fencing executable:
+#     root:root 0755, no setuid bit (pgrust-ha runs with NoNewPrivileges).
+#
+# The aux listener is mTLS-only (client certificate required, no plaintext
+# HTTP mode). Keep pgrust.instance_aux_listen on loopback or a strictly
+# firewalled interface; do not expose /v1/fence, /v1/promote or /metrics to
+# untrusted networks.
+
+# ----------------------------------------------------------------------------
+# instance_aux mTLS control/status listener (required by ha_lease_file)
+# ----------------------------------------------------------------------------
+pgrust.instance_aux = on
+pgrust.instance_aux_listen = '127.0.0.1:9432'
+pgrust.instance_aux_cert_file = '/etc/pgrust/tls/aux-server.crt'
+pgrust.instance_aux_key_file = '/etc/pgrust/tls/aux-server.key'
+pgrust.instance_aux_ca_file = '/etc/pgrust/tls/aux-ca.crt'
+# SAN identity of the pgrust-ha client certificate allowed to POST
+# /v1/fence, /v1/promote and other mutating admin routes. The CN/SAN in
+# ha-aux-client.crt must match this identity (not a group/wildcard).
+pgrust.instance_aux_admin_identities = 'pgrust-controller'
+pgrust.instance_aux_cluster = 'prod-main'
+pgrust.instance_aux_instance = 'prod-main-1'
+pgrust.instance_aux_incarnation = '1'
+
+# ----------------------------------------------------------------------------
+# Built-in HA lease gate (W247). Enabling this requires instance_aux=on above
+# (pgrust refuses startup otherwise). The supervisor writes the lease file
+# atomically; the aux monitor reads it at least every 100 ms. A primary whose
+# lease is missing, expired, stale-term, standby, or within the safety margin
+# fences itself (fenced=true, persisted) and rejects writes until the
+# supervisor explicitly POSTs /v1/fence {"fenced":false}.
+# ----------------------------------------------------------------------------
+pgrust.ha_lease_file = '/var/lib/pgrust-ha/lease.state'
+# Safety margin in milliseconds subtracted from lease_remaining_ms before
+# local expiry (0..60000; default 500). Keep it larger than local poll/I/O
+# jitter and smaller than lease_ttl_seconds*1000. Example supervisor config
+# uses lease_ttl_seconds=10/renew_interval_ms=2000, so 500 ms gives the
+# primary a local fence lead before the etcd lease could be re-acquired.
+pgrust.ha_lease_safety_margin_ms = 500
