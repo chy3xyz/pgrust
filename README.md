@@ -825,6 +825,28 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   epoch dirs per MAC key id, no cloud WORM/remote transport/real HSM
   validation, single arm64 small container/no x86_64/hosted CI, prior gaps
   unchanged.
+- Real 3-VPS multi-host HA/fencing/rejoin lab (W245): built a fresh x86_64
+  pgrust artifact locally from main `2e28f540c6` (`dist`/`main_main/full`,
+  `postgres` SHA-256 `826de9ed...`) and ran real multi-host pgrust over
+  TLSv1.3/SCRAM on three dedicated KVM VPS (VPS1 primary + witness1, VPS2 sync
+  standby + witness2, VPS3 coordinator/client + witness3; peer-restricted
+  high ports 56432/56440). Observed PASS: sync replication `streaming|quorum`,
+  real iptables high-port partition with coordinator SQL timeout + W1
+  unavailable + W2/W3 epoch2 2/3 majority, local-only 902 committed and sync
+  903 timed out rc124 with row absent, negative unreachable fence hook
+  `FENCE_UNCONFIRMED` no promotion, real remote SSH process fence
+  `FENCE_CONFIRMED` then `pg_promote` on VPS2 (timeline 2, acked 900/901
+  preserved RPO 0, TLS/SCRAM client retry 904, 57.23 s operator-in-the-loop
+  observation), epoch2 reconcile 3/3, stale epoch1 refused 3/3, NO_MAJORITY
+  1/3 with W2/W3 stopped, VPS1 rebuilt via official PG18 `pg_basebackup`
+  TLS/SCRAM as timeline-2 standby with new sync `ANY 1 (vps1)` and rows
+  905/906 matching both nodes' checksum, offline `pg_checksums --check` 954
+  files / 2882 blocks / 0 bad. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w245-vps-multihost/`.
+  **Still experimental:** simplified Perl witness quorum (not Raft/Paxos/
+  Byzantine consensus), remote SSH process kill fence (not STONITH/hardware/
+  cloud fence), management SSH unpartitioned, small fixture, no HA soak/high-
+  load/multi-region/power-loss/hosted CI; HA remains `production_supported=false`.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

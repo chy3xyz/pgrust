@@ -1526,3 +1526,14 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   mTLS/CRL/hostname negatives, and credential stores remain unverified;
 - pgrust PITR/basebackup recovery (W3 `pitr_drill.sh` pgrust path remains
   explicitly gated; use native PG18 PITR).
+
+- **W245 multi-host lab note (experimental only):** a real 3-VPS x86_64 lab
+  (fresh artifact from main `2e28f540c6`, TLSv1.3 + SCRAM, peer-restricted
+  ports 56432/56440) validated cross-host sync replication, iptables high-port
+  partition, local-only vs timed-out sync write behavior, fail-closed
+  unreachable fence hook, remote SSH process-kill fence before `pg_promote`
+  (timeline 2), TLS/SCRAM client retry, witness epoch2 reconcile/stale/NO_MAJORITY,
+  official PG18 `pg_basebackup` rebuild/rejoin with new synchronous standby,
+  and offline `pg_checksums --check` 0 bad; see
+  `docs/production/replication-live-results.md` W245. This does not implement
+  production consensus/STONITH or change `production_supported=false`.

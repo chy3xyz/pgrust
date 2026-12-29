@@ -2380,6 +2380,62 @@ Date: 2026-12-24. Host: macOS arm64 + Docker (linux/arm64, local `postgres:18` i
   synchronous commits still cannot be bounded by `statement_timeout` (C
   semantics: use cancel/terminate/clear `synchronous_standby_names`).
 
+## W245 real 3-VPS multi-host HA/fencing/rejoin lab (2026-12-29)
+
+- **Environment:** three dedicated KVM x86_64 VPS (Ubuntu 22.04/24.04; aliases
+  VPS1/VPS2/VPS3, public SSH 22 used only as out-of-band management) with a
+  fresh x86_64 pgrust artifact built locally from current main `2e28f540c6`
+  (`dist` profile, `main_main/full`, max GLIBC 2.34; `postgres` SHA-256
+  `826de9edf7dbffa989c1128a09e6647e2312d2d3fe505434dd9a87fbb11d93e6`,
+  `initdb` `c383ba03...`, `psql` `31845c64...`, `pg_checksums` `a1776c8a...`,
+  `pg_controldata` `7fe82a14...`, `pg_waldump` `b2d26e97...`) uploaded to
+  `/opt/pgrust-lab`; official PostgreSQL 18.7 client tools
+  (`pg_basebackup`/`pg_verifybackup`/`psql`) installed; pgrust runs as
+  unprivileged `pgrustlab`. TLS 1.3 self-signed CA/server cert (SANs for all
+  three hosts + localhost/127.0.0.1) and SCRAM-SHA-256 roles `repl`/`app`;
+  `hostssl ... scram-sha-256`, `hostnossl ... reject`; high ports
+  56432/56440 restricted to peer addresses; all temporary firewall rules,
+  witness processes, data dirs, and copied SSH key were removed afterward.
+- **Topology:** VPS1 pgrust primary + witness1; VPS2 synchronous pgrust
+  standby + witness2; VPS3 coordinator/client + witness3 (three independent
+  Perl `quorum_witness.pl` TCP voters across hosts; simplified simulation, not
+  consensus).
+- **Observed PASS sequence:** baseline `vps2|streaming|quorum|1`, timeline 1,
+  acked rows 900/901 md5 `aadcda34a1d70607ee6d582eab6c26a4`, epoch 1 grant 3/3;
+  real iptables partition of VPS1 data/witness ports 56432/56440 against peers
+  -> coordinator SQL probe timeout (`timeout expired`), witness1 unreachable,
+  witnesses W2+W3 grant epoch 2 to standby 2/3 majority; isolated old primary
+  local-only row 902 via `synchronous_commit=local` committed, synchronous
+  write 903 with `statement_timeout=1500ms` timed out at client (rc124) with
+  row absent (no silent ack); negative unreachable fence hook rc255 =>
+  `FENCE_UNCONFIRMED`, standby stayed recovery=true/timeline 1, no promote;
+  positive real remote process fence from VPS3 over SSH killed VPS1 pgrust
+  (`FENCE_CONFIRMED`, no process/psql probe failed) and **only then**
+  `pg_promote(true,60)` on VPS2 -> recovery=false, post-promotion checkpoint
+  **timeline 2**, cleared `synchronous_standby_names`, acked rows 900/901
+  preserved (RPO acked lost 0; 902/903 excluded); TLS/SCRAM client retry from
+  VPS3 committed row 904 (operator-in-the-loop partition->client write
+  observation **57.23 s**, includes manual detection/fence sequence; not SLA);
+  partition restored, witness epoch 2 reconciled 3/3, stale epoch 1 refused
+  3/3; NO_MAJORITY after stopping W2/W3: only W1 granted term 3 (1/3, majority
+  false); VPS1 rebuilt from promoted VPS2 via official PG18 `pg_basebackup`
+  over TLS/SCRAM, started standby (recovery=true/timeline 2), VPS2
+  `synchronous_standby_names='ANY 1 (vps1)'` yielded
+  `vps1|streaming|quorum|1`, new sync rows 905/906 replicated, both nodes 5
+  rows md5 `b1c06468bf313b01fd07b4162bd5da41` ids `900,901,904,905,906`;
+  offline stopped `pg_checksums --check` on both: 954 files / 2882 blocks,
+  **0 bad checksums**. Structured report in
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w245-vps-multihost/evidence/`.
+- **Honest limits:** this is real multi-host/network separation on three public
+  KVM VPS, but still experimental: simplified Perl witness quorum (no
+  Raft/Paxos/Byzantine consensus), remote SSH process kill fencing (not
+  STONITH/hardware/cloud power fence), management SSH network not partitioned,
+  small deterministic fixture, no high load/24-72h soak on HA cluster, no
+  multi-region/latency/DNS/service switch/p99/RTO-RPO SLA, no real power
+  loss/VM reset, no hosted CI. pgrust HA remains `production_supported=false`;
+  native PostgreSQL 18 remains source of truth.
+
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

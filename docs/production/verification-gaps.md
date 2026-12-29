@@ -4879,3 +4879,36 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   directories per MAC key id; no cloud WORM/object-lock/remote transport or
   real HSM validation; single arm64 small-fixture container run, no x86_64/
   hosted CI; prior W203/W210/W214/W226/W230/W236/W241 gaps unchanged.
+
+## W245 update (2026-12-29): real 3-VPS multi-host HA/fencing/rejoin lab
+
+- Extended HA evidence beyond single Docker host to three dedicated KVM x86_64
+  VPS (Ubuntu 22.04/24.04) using a fresh locally cross-built x86_64 artifact
+  from main `2e28f540c6` (`postgres` SHA-256 `826de9ed...`, dist
+  `main_main/full`), official PG18.7 client tools, TLSv1.3 + SCRAM, dedicated
+  unprivileged `pgrustlab`, peer-restricted high ports 56432/56440. VPS1 =
+  pgrust primary + witness1, VPS2 = synchronous pgrust standby + witness2,
+  VPS3 = coordinator/client + witness3.
+- Live PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w245-vps-multihost/evidence/`):
+  sync `vps2|streaming|quorum|1` + acked rows 900/901 md5
+  `aadcda34a1d70607ee6d582eab6c26a4`; real iptables high-port partition of
+  VPS1 -> coordinator SQL timeout, W1 unavailable, W2+W3 epoch2 2/3; local-only
+  902 committed, sync 903 timed out rc124 row absent; negative unreachable
+  fence hook rc255 => FENCE_UNCONFIRMED with standby recovery=true/timeline 1;
+  real remote SSH process fence `FENCE_CONFIRMED` then `pg_promote` VPS2
+  (post-promotion checkpoint timeline 2), acked rows preserved/RPO 0, TLS/SCRAM
+  client retry row 904 (57.23 s operator-in-loop observation); partition
+  restore + witness epoch2 3/3 + stale epoch1 refused 3/3; NO_MAJORITY with
+  W2/W3 stopped (W1 grants 1/3, majority false); VPS1 rebuilt via official
+  PG18 `pg_basebackup` TLS/SCRAM as timeline-2 standby with new sync
+  `ANY 1 (vps1)` and rows 905/906 matching checksum
+  `b1c06468bf313b01fd07b4162bd5da41`; offline stopped `pg_checksums --check`
+  on both nodes 954 files / 2882 blocks / 0 bad.
+- **Remaining gaps:** simplified Perl witness quorum (`quorum_witness.pl`, no
+  Raft/Paxos/Byzantine consensus), remote SSH process-kill fencing (not
+  STONITH/hardware/cloud fence), management SSH port 22 not partitioned, small
+  deterministic fixture, no high-load/24-72h HA soak, no multi-region/latency/
+  DNS/service switch/p99/RTO-RPO SLA, no real power loss/VM reset, no hosted
+  CI; temporary VPS firewall rules/witnesses/data/copied SSH key removed after
+  run; pgrust HA remains `production_supported=false`, native PG18 remains
+  source of truth.
