@@ -4912,3 +4912,33 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   CI; temporary VPS firewall rules/witnesses/data/copied SSH key removed after
   run; pgrust HA remains `production_supported=false`, native PG18 remains
   source of truth.
+
+## W248 update (2026-12-29): etcd-backed HA supervisor (`pgrust-ha`)
+
+- Added new workspace crate `crates/bin/ha_supervisor` (bin `pgrust-ha`,
+  package `pgrust_ha_supervisor`) with strict owner-only JSON config,
+  minimal etcd v3 HTTP/JSON client, mTLS aux control client, atomic mode-0600
+  lease-state writer, direct-argv fencing runner, systemd watchdog notifier,
+  structured JSON logging, SIGTERM/SIGINT cooperative shutdown (small safe
+  stop-handler helper in `libpq_pqsignal`), and docs
+  `docs/production/etcd-ha-supervisor.md`.
+- Offline validation: `cargo test --locked --offline -p
+  pgrust_ha_supervisor` **27/27 integration tests pass**; `cargo clippy
+  --locked --offline -p pgrust_ha_supervisor --all-targets -- -D warnings`,
+  `cargo fmt --check`, `cargo xtask check workspace-deps --enforce`, and
+  `security-ratchet --check` pass (new crate adds 0 counted tokens; net unsafe
+  count -1 in `libpq_pqsignal`). Tests use an in-process fake etcd HTTP server,
+  fake mTLS aux TLS server with generated certificates, mock aux/fence traits,
+  real script-based fencing commands, and a watch-dog Unix socket receiver.
+- JSON gateway field shapes (grant/keepalive chunked `result`, revoke, range,
+  CAS txn, auth token) were manually probed against a disposable real etcd
+  **v3.5.17** container including an authenticated `EtcdClient` smoke; the
+  automated offline suite does not run etcd/Docker.
+- Remaining gaps: **not production_supported**; no real hardware/cloud/STONITH
+  fence provider or SI validation; no live multi-node pgrust + real etcd
+  failover/network-partition/24-72h soak/dedicated-host/x86_64/hosted CI
+  evidence; offline tests do not exercise a real etcd TLS cluster; fencing
+  command correctness/credentials/audit are operator-owned; `last_leader`
+  restore on `FENCE_UNCONFIRMED` is a CAS attempt while the lease/key exists and
+  is best-effort if etcd becomes unreachable at that instant; W247 lease-state
+  consumer integration is by documented contract.

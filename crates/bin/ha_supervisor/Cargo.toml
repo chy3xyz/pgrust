@@ -1,0 +1,21 @@
+[package]
+name = "pgrust_ha_supervisor"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pgrust_ha_supervisor"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "pgrust-ha"
+path = "src/main.rs"
+
+[dependencies]
+libc = { workspace = true }
+openssl = { workspace = true }
+serde_json = { workspace = true }
+libpq_pqsignal = { path = "../../backend/libpq/libpq_pqsignal" }
+pg_b64 = { path = "../../common/base64" }
