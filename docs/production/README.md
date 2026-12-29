@@ -2039,7 +2039,7 @@ RTO-RPO SLA.
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w243-offsite-worm-contract/`.
 - **Honest limits:** contract + local reference + local fake/stub WORM only;
   no real cloud S3 Object Lock adapter/owner credentials/live cloud run/cloud
-  WORM certification (W244/real cloud not run); backup scripts still have no
+  WORM certification (W244 fake-AWS adapter + manager integration PASS, real cloud not run); backup scripts still have no
   remote transport; no deletes/retention expiry/automatic re-upload/rotation
   automation; no `verify-all.sh` edit/new test wiring in W243; prior gaps
   unchanged.

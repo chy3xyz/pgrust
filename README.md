@@ -653,7 +653,7 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   and [backup runbook](docs/runbooks/backup-restore-pitr.md). **Limits: fake
   aws CLI/local store only — no real AWS S3/Object Lock/IAM/KMS validation
   (operator real-bucket drill required); no W243 manager live integration yet
-  (`verify-all.sh` untouched, main wires test); no credential provisioning/
+  (`verify-all.sh` wires test into `script-dry-runs`); no credential provisioning/
   rotation/CRL, lifecycle/deletion/retention monitoring, multipart upload,
   retries, clock override; list does not fetch per-object head proof.**
 - Scheduled local encrypted backup/WAL retention prune (W238): hardened

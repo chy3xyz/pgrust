@@ -1446,7 +1446,7 @@ cmd_get() {
             if dest_sha=$(sha256_file "$OUTPUT_FILE") && [ "$dest_sha" = "$actual_sha" ]; then
                 rm -f -- "$GET_TMP"
                 GET_TMP=""
-                emit_result "get" "exists" "$version_use" "$etag_use" "$actual_sha" "$actual_bytes" \
+                emit_result "get" "present" "$version_use" "$etag_use" "$actual_sha" "$actual_bytes" \
                     "$PROOF_LOCK_MODE_OUT" "$PROOF_RETAIN_OUT" "$PROOF_WORM_PROVEN"
                 return 0
             fi
@@ -1472,7 +1472,7 @@ cmd_get() {
                 race_sha=$(sha256_file "$OUTPUT_FILE" 2>/dev/null || true) &&
                 [ "$race_sha" = "$actual_sha" ]; then
                 rm -f -- "$GET_TMP"; GET_TMP=""
-                emit_result "get" "exists" "$version_use" "$etag_use" "$actual_sha" "$actual_bytes" \
+                emit_result "get" "present" "$version_use" "$etag_use" "$actual_sha" "$actual_bytes" \
                     "$PROOF_LOCK_MODE_OUT" "$PROOF_RETAIN_OUT" "$PROOF_WORM_PROVEN"
                 return 0
             fi
@@ -1483,7 +1483,7 @@ cmd_get() {
     rm -f -- "$GET_TMP"
     GET_TMP=""
     fsync_path "$out_dir_real" >/dev/null 2>&1 || true
-    final_status="downloaded"
+    final_status="present"
     emit_result "get" "$final_status" "$version_use" "$etag_use" "$actual_sha" "$actual_bytes" \
         "$PROOF_LOCK_MODE_OUT" "$PROOF_RETAIN_OUT" "$PROOF_WORM_PROVEN"
 }

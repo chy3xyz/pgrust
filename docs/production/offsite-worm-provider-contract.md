@@ -106,6 +106,15 @@ no secrets. Consumers validate required known fields strictly; unknown fields
 are ignored by this v1 manager and never copied into reports/journals. Any
 incompatible change requires a new schema version.
 
+### 4.1 Provider config vs manager key prefix
+
+The manager treats its `--key-prefix` plus the source-relative path as the
+complete logical object key and requires every `put`/`stat`/`get` provider result
+to return that exact `key`. A provider config `prefix` (if the provider supports
+one) must therefore be empty/omitted when invoked by the manager; use it only
+for direct provider calls. The manager intentionally does not parse provider
+config content (credentials/endpoint settings stay provider-owned).
+
 ## 5. Provider subcommands and JSON records
 
 ### 5.1 Common result record (`put`/`stat`/`get`)

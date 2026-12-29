@@ -4318,7 +4318,7 @@ per-connection live/stack reduction; `memctx` stack high-water and broker
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w233-replication-plan-cleanup/`.
   Offline `test_cleanup_replication_plan.sh` **134 passed, 0 failed** (also
   inside container); `bash -n`/`shellcheck`, doc-paths/script-lint/
-  security-ratchet clean. `verify-all.sh` not edited (new test not wired into
+  security-ratchet clean. `verify-all.sh` wired (main integration): new test in `script-dry-runs` (original worker note:
   `script-dry-runs` in this worktree; manual/container runs recorded).
 - **Remaining:** small single-container loopback fixture only; operator
   `--confirm-cutover` guard required (tool cannot verify promotion/cutover);
@@ -4360,7 +4360,7 @@ per-connection live/stack reduction; `memctx` stack high-water and broker
   container (2 new regression cases: PG18/pgrust `substream` char `'p'`;
   disabled post-cutover pgrust target auto-drop + TLS env/argv both sides);
   `bash -n`/`shellcheck`, doc-paths/script-lint/security-ratchet clean;
-  `verify-all.sh` not edited (suite not wired into `script-dry-runs` in this
+  `verify-all.sh` wired (main integration): suite in `script-dry-runs` (original worker note:
   worktree).
 - **Remaining:** single-container loopback small fixture only; explicit
   operator `--confirm-cutover` guard required (tool cannot verify promotion/
