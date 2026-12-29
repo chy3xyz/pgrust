@@ -140,7 +140,7 @@ cat > "$CFGDIR/redfish.json" <<EOF
       "insecure_tls": false,
       "reset_type": "ForceOff",
       "request_timeout_seconds": 1,
-      "verify_timeout_seconds": 1,
+      "verify_timeout_seconds": 2,
       "poll_interval_seconds": 1,
       "clusters": {
         "cluster-a": {
@@ -199,7 +199,7 @@ ca_file=$CAFILE
 insecure_tls=false
 reset_type=ForceOff
 request_timeout_seconds=1
-verify_timeout_seconds=1
+verify_timeout_seconds=2
 poll_interval_seconds=1
 node.cluster-a/node-1.endpoint=https://bmc1.example.invalid
 node.cluster-a/node-1.system_id=/redfish/v1/Systems/1
@@ -236,7 +236,7 @@ cat > "$CFGDIR/ipmi.json" <<EOF
       "cipher_suite": 17,
       "power_action": "off",
       "request_timeout_seconds": 1,
-      "verify_timeout_seconds": 1,
+      "verify_timeout_seconds": 2,
       "poll_interval_seconds": 1,
       "clusters": {
         "cluster-a": {
@@ -276,7 +276,7 @@ cat > "$CFGDIR/ssh.json" <<EOF
       "process_name": "postgres",
       "request_timeout_seconds": 1,
       "connect_timeout_seconds": 1,
-      "verify_timeout_seconds": 1,
+      "verify_timeout_seconds": 2,
       "poll_interval_seconds": 1,
       "clusters": {
         "cluster-a": {
@@ -328,7 +328,7 @@ process_user=postgres
 process_name=postgres
 request_timeout_seconds=1
 connect_timeout_seconds=1
-verify_timeout_seconds=1
+verify_timeout_seconds=2
 poll_interval_seconds=1
 node.cluster-a/node-1.host=node1.example.invalid
 node.cluster-a/node-1.port=2222

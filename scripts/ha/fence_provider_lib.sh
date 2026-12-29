@@ -569,22 +569,24 @@ fence_load_config() {
 }
 
 fence_wait_pid() {
-    local limit=$1 pid=$2 start=$SECONDS rc=0
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ $((SECONDS - start)) -ge "$limit" ]; then
-            kill "$pid" 2>/dev/null || true
-            sleep 0.2
-            kill -9 "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            return 124
-        fi
-        sleep 0.05
-    done
-    if wait "$pid"; then
+    local limit=$1 pid=$2
+    # Wait directly on the child instead of polling `kill -0`: an exited child
+    # that has not been reaped yet is a zombie and `kill -0` still succeeds,
+    # which made fast commands race the timeout watchdog. A background
+    # watchdog enforces the bound; `wait` reaps immediately when the child ends.
+    (
+        sleep "$limit"
+        kill -KILL "$pid" 2>/dev/null || true
+    ) &
+    local watchdog=$!
+    local rc=0
+    if wait "$pid" 2>/dev/null; then
         rc=0
     else
         rc=$?
     fi
+    kill "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
     return "$rc"
 }
 
