@@ -380,6 +380,8 @@ and the release/signing workflow still have no executed-run evidence here.
 | W227 | Gated experimental pgrust-source encrypted PITR cadence in `scripts/ops/pitr_encrypted_cadence.sh` (`--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR`, exit 3 without gate; native default unchanged): pgrust artifact/share/`pg_checksums` validation, W219 `.pgrc` structural counts/bytes/files + `--expect-pgrc-archive-parts`, encrypted restore/`wal_archive_crypt.sh fetch` recovery into disposable pgrust target with pgrust identity/`pgrcolumnar`/markers/rows/checksum/SQL/timeline + stopped `pg_checksums --check`; reports/history `experimental=true`/`production_supported=false`/gate/`source_flavor=pgrust` (native fields preserved); 300/300 merged offline cases + arm64 `postgres:18 --network none` W199 pgrust-source live (merged W226 MAC rerun at `.../w227-pgrust-encrypted-cadence/merged-w226-mac/`) (27 encrypted WAL entries incl. 22 `.pgrc`, 24.85 MB encrypted basebackup + immutable 0444 offsites, verify-only PASS age 12s/RPO 4s, T1/T2 PASS RTO 2s/2s timeline 2/pgrust checksums, history 10 lines 3 PASS/7 FAIL, no-gate rc3 + 7 fail-closed negatives, secret sweep); evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w227-pgrust-encrypted-cadence/`; small-scale arm64 experimental only `production_supported=false`, native PG18 remains production, passphrase-only AES-CBC/PBKDF2 with W226 encrypt-then-MAC HMAC-SHA256 (no AEAD/GCM, no separate KMS/HSM MAC key/rotation), local 0444 not cloud WORM, timer not fired, no x86_64/hosted/scale SLA |
 | W241 | Independent MAC key/KMS hook + pgrust 0.4 TLS/SCRAM + gated PITR integration: offline regression tests `test_basebackup_crypt.sh` 317 / `test_wal_archive_crypt.sh` 182 / `test_pitr_encrypted_cadence.sh` 341 (no script bug exposed); arm64 `postgres:18 --network none` live pgrust 0.4 TLS/SCRAM source with random 64-byte independent MAC key (v3 manifests) + KMS MAC unwrap hook (envelope/`MAC_KEY_ID`, key never argv/logs/reports): encrypted 32,778,272 B basebackup + 27 WAL entries at quiescence / 30 final (6 segments + 2 `.backup` + 22 `.pgrc` after KMS basebackup leg), verify/restore/fetch via CLI and `BASEBACKUP_MAC_*`/`PITR_ENCRYPTED_MAC_*` env, cadence no-gate rc3 + verify-only + T1/T2 PASS (`mac_key_source=independent`, `authenticated=true`, `mac_alg=hmac-sha256`, reports/history 0600, timeline 2, pgrust `pg_checksums --check`, RTO 3s/4s), 58 fail-closed negatives no target publish, secret sweep; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w241-independent-mac-tls-pgrust/`; limits: small arm64 single-container experimental gated pgrust `production_supported=false` (native PG18 production PITR path), passphrase-only AES-256-CBC/PBKDF2 + W230 independent MAC/KMS hook (no AEAD/GCM/built-in external KMS/HSM/cloud WORM/automatic rotation), temporary restore target Unix-socket trust, independent-MAC verify-only does not decrypt (wrong passphrase fails at restore/fetch/full drill), no multi-host/DNS/x86_64/hosted CI/scale SLA |
 | W243 | Offsite/WORM provider contract + manager/local reference provider/fake WORM fixture: `docs/production/offsite-worm-provider-contract.md`, `scripts/ops/offsite_worm.sh`, `scripts/ops/offsite_worm_local_provider.sh`, `scripts/ops/test_offsite_worm_fixture_provider.sh`, `scripts/ops/offsite_worm_lib.sh`, `scripts/ops/offsite_worm_json.pl`, `scripts/ops/test_offsite_worm.sh`, docs (`backup-restore-pitr.md`, `{GOALS,README,verification-gaps}.md`, root `README.md`) | Offline `test_offsite_worm.sh` **300 passed** host + container; disposable arm64 `postgres:18 --network none --user postgres` (PG18.7/OpenSSL 3.5.10/Perl 5.40.1) generated real W203/W210/W214/W230 encrypted immutable offsite artifacts (basebackup v3 24,606,752 B, WAL 5 objects incl `.backup`, logical 1,616 B, independent MAC key id `w243-live-mac-1`), native offsite verify PASS, dry-run no writes, shipped/verified to local reference provider (worm_proven=false/NOT WORM warning PASS) and local fake/stub WORM fixture (COMPLIANCE + 30d retention + version_id/worm_proven true `--require-worm` PASS); negatives: local --require-worm rejected, tampered/missing remote, mode_none/expired/short/false_proof/malformed fail closed, overwrite conflict no overwrite/no journal success, partial failure stored=3/failed=1/skipped=1 run FAIL, journal/report/config modes 0600, secret sweep clean; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w243-offsite-worm-contract/`; limits: contract + local reference + local fake/stub WORM only (NOT cloud WORM; real AWS S3 Object Lock adapter/W244/owner credentials/live cloud/cloud certification not run), no remote transport in backup scripts, no deletes/retention expiry/automatic re-upload rotation, no verify-all edit, prior gaps unchanged |
+
+| W242 | KMS/HSM keyring/key-rotation lifecycle: `scripts/ops/backup_keyring.sh` + `scripts/ops/test_backup_keyring.sh` (145 offline cases PASS), `docs/production/kms-hsm-key-rotation.md`, runbook/GOALS/README/verification-gaps/root README updates; non-secret owner-only `pgrust-backup-keyring-v1` TSV keyring (roles encryption-passphrase/kms-envelope/mac-key/mac-kms, active/retiring/retired, file/command refs, no secrets/commands in check/status/dry-run), read-only status, fail-closed verify-all mixed epochs (21/21 live artifacts PASS), batch local logical kms-envelope rekey-logical with optional MAC rotation (ciphertext/.sha256 unchanged, immutable refused, idempotent, rollback), safe retire guard/atomic keyring rewrite (refused while refs remain; safe fixture PASS; key material retained), 7 live negatives + secret sweep; arm64 `postgres:18 --network none --user postgres` real logical/WAL archive_command/basebackup epoch1->epoch2 (v3 manifests, immutable offsites, KMS/MAC hooks), reports JSON mode 0600 validated; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w242-keyring-rotation/`; limits: manual keyring/rotation no scheduler/expiry enforcement, no built-in external KMS/HSM/cloud client, AES-CBC/PBKDF2+W226/W230 MAC no AEAD/GCM, immutable/WORM not rekeyable in place, no cloud WORM/real HSM validation, single arm64 small container, prior gaps unchanged |
 | W235 | Fixed a noexec-`/tmp` `restore_command` bug and live-fired the repo encrypted PITR service/timer under real systemd PID1: fixed a noexec-`/tmp` `restore_command` bug (`pitr_encrypted_cadence.sh` now invokes `restore_wal.sh` via `/bin/sh`; `test_pitr_encrypted_cadence.sh` 325/325) and fired the installed repo service/timer under real systemd 257 PID1 in a disposable privileged arm64 `postgres:18` container (native PG18.7 fixture with encrypted WAL/basebackup + local immutable 0444 offsites, ephemeral passphrase never logged; container-only rapid-fire timer drop-in, static `OnCalendar=*-*-* 04:10:00`/`Persistent=true` unchanged): timer-triggered PASS #1 (report/history 0600, full drill, timeline 2, RTO 1s/recovery 1s, age 11s/RPO 3s) + auto rerun PASS #2 + manual start PASS #3; wrong-passphrase and corrupt-basebackup timer runs failed closed exit 1 with FAIL report/history, timer stayed active/rescheduled (auto retry #5), no fixture mutation/secret leak; gated pgrust-source env (`--mode pgrust --experimental-pgrust-pitr --pgrust-bin ...`, W199 pgrust 0.4, 22 `.pgrc` parts, events=4000) also fired PASS #1/#2 (`experimental=true`, `production_supported=false`, RTO 4s/recovery 2s); evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w235-systemd-pitr-timer/`; limits: disposable privileged container/systemd not real host/VM, rapid-fire drop-in only in container, single-host arm64, no x86_64/hosted CI; passphrase-only AES-CBC/PBKDF2+W226 MAC no AEAD/KMS/cloud WORM; pgrust beta/gated experimental `production_supported=false`, native PG18 remains production. |
 | W177 | Migration metadata closure: `logical_upgrade.sh`/`native_pg_migrate.sh` `--globals`/`--metadata` roles + DB/object owners/ACLs/comments/settings/publications live-validated both directions, secret-safe globals mode `0600`, fail-closed tablespace/slot/subscription guards; 38 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/` (`docs/production/upgrade-live-results.md` W177) |
 | W197 | Migration fidelity tail: both scripts gain `--test-role-login USER:PASSFILE` (requires `--globals`; preserved-hash equality + live SCRAM login/wrong-password rejection, temporary `pg_hba` restored), `--update-extensions` + preflight extension `default_version` mismatch WARN, and `--pre-dump-check`/`--require-quiesced` per-DB snapshot recording/quiescence gate (not atomic); live-validated both directions native PG18.7 <-> pgrust 0.4 on W168 arm64 artifact (pgcrypto 1.3->1.4, hstore 1.4->1.8, data intact; quiesced/wrong-password negatives fail closed); 86 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w197-migration-extupdate/` (`docs/production/upgrade-live-results.md` W197) |
@@ -2038,7 +2040,7 @@ RTO-RPO SLA.
   secret sweep PASS. Evidence
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w243-offsite-worm-contract/`.
 - **Honest limits:** contract + local reference + local fake/stub WORM only;
-  no real cloud S3 Object Lock adapter/owner credentials/live cloud run/cloud
+  W244 fake-AWS adapter + W243 manager integration live PASS; no owner credentials/real cloud run/cloud
   WORM certification (W244 fake-AWS adapter + manager integration PASS, real cloud not run); backup scripts still have no
   remote transport; no deletes/retention expiry/automatic re-upload/rotation
   automation; no `verify-all.sh` edit/new test wiring in W243; prior gaps
@@ -2096,7 +2098,7 @@ checksum/metadata (+ optional SSE-KMS/storage class), and proves lock via
 post-put `head-object` (`worm_proven` true only with mode/VersionId/future
 requested retention/ContentLength/sha+bytes). `stat` reports actual proof;
 `get` pins VersionId, verifies expected/metadata, atomically publishes private
-0600 temp via no-overwrite hardlink (`downloaded`/`exists`, diff/symlink
+0600 temp via no-overwrite hardlink (`present`, diff/symlink
 refused, temp cleanup); `list` bounded pagination. Live stub in disposable
 arm64 `postgres:18 --network none --user postgres` used a real 131104-byte
 OpenSSL AES-256-CBC/PBKDF2 encrypted artifact with fake AWS: put/idempotent/
@@ -2109,3 +2111,42 @@ required); no W243 manager live wiring yet (`verify-all.sh` untouched); no
 credential provisioning/rotation/CRL/lifecycle/deletion/retention monitoring/
 bucket creation/multipart/retries/CLI fallback/clock override; list does not
 fetch per-object head proof; no SSE-C/DSSE-KMS/legal hold.
+
+## W242 KMS/HSM key rotation lifecycle for encrypted backup stores (2026-12-29)
+
+Added `scripts/ops/backup_keyring.sh` and `scripts/ops/test_backup_keyring.sh`
+(**145 offline cases PASS**): non-secret references-only owner-only 0600 TSV
+keyring `pgrust-backup-keyring-v1` (`key_id`, `role`
+`encryption-passphrase`/`kms-envelope`/`mac-key`/`mac-kms`, provider file or
+operator wrap/unwrap command + optional mac-kms envelope, `active`/`retiring`/
+`retired`, timestamps/notes; rejects secret-looking fields, traversal,
+symlinks, loose permissions/owners, invalid/duplicate ids; no command execution
+in `check`/`status`/dry-run); read-only `status` classification/ref/count
+reports; fail-closed `verify-all` across mixed key epochs (passphrase v2 trial,
+exact KMS/independent-MAC ids, existing basebackup/WAL/offsite-immutable script
+invocations + read-only local logical verification, decrypt-to-`/dev/null` key
+checks, atomic 0600 no-secret JSON reports); batch local logical `kms-envelope`
+`rekey-logical` (dry-run default; `--apply --confirm-rotation`; optional
+independent MAC file/KMS-hook rotation; immutable/offsite refused; idempotent;
+ciphertext/.sha256 unchanged; batch `.meta` rollback); and safe `retire`
+(refuses while any artifact refs/needs/verifies key or verification fails;
+`--apply --confirm-retire` atomically rewrites keyring status with mode 0600
+fsync; never deletes key material/commands). Live-validated in a disposable
+arm64 `postgres:18 --network none --user postgres` container (PG18.7/OpenSSL
+3.5.10/Perl 5.40.1, no python3): real KMS-envelope logical, WAL
+`archive_command` and basebackup epoch1 (pass-1/mac-1 v3, immutable offsites)
+rotated to epoch2 (pass-2/mac-2/mac-hook-2); `rekey-logical` apply PASS and
+idempotent/immutable-refusal PASS, `verify-all` **21/21** mixed artifacts PASS,
+`retire` refused for old refs and safe-retire fixture PASS (key material
+retained), wrong/missing-key FAIL reports, 7 fail-closed negatives, secret
+sweep PASS; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w242-keyring-rotation/`. Docs:
+`docs/production/kms-hsm-key-rotation.md`,
+`docs/runbooks/backup-restore-pitr.md`. Limits: manual operator keyring/rotation
+(no automatic scheduler or `retire_after_utc` enforcement), no built-in
+external KMS/HSM/cloud client (operator hooks/key files only; keyring file
+integrity not authenticated/HSM-backed), AES-256-CBC/PBKDF2 + W226/W230
+HMAC-SHA256 (no AEAD/GCM), immutable/offsite WORM artifacts cannot be rekeyed
+in place (forward epoch rotation), WAL epoch directories per MAC key id, no
+cloud WORM/remote transport/real HSM validation, single arm64 small container
+run/no x86_64/hosted CI, prior gaps unchanged.

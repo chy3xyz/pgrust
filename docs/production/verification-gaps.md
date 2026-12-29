@@ -4774,7 +4774,7 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   requested retention/ContentLength/sha+bytes; bucket/missing lock proof fails
   closed). `stat` reports present actual proof; `get` pins VersionId, private
   0600 temp in output parent, verifies expected sha/bytes + metadata, fsync +
-  no-overwrite hardlink (`downloaded`/`exists`, diff/symlink refused, temp
+  no-overwrite hardlink (`present`, diff/symlink refused, temp
   cleanup); `list` list-objects-v2 bounded pagination (100 pages; repeated/
   missing tokens fail). Docs `docs/production/offsite-worm-s3-provider.md`,
   `docs/runbooks/backup-restore-pitr.md`, root `README.md`,
@@ -4800,3 +4800,82 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   and 60s retention tolerance), no SSE-C/DSSE-KMS/legal hold/ACL/tagging/
   replication checks, `list` does not fetch per-object head proof (head-only
   fields null/false), single local arm64 stub container only.
+
+## W242 update (2026-12-29): KMS/HSM keyring rotation lifecycle
+
+- **Closed (tooling + offline tests + live validation):** added
+  `scripts/ops/backup_keyring.sh` and `scripts/ops/test_backup_keyring.sh`
+  (**145 passed, 0 failed**; `bash -n`/shellcheck clean) for manual
+  KMS/HSM keyring/key-epoch rotation across encrypted logical, WAL archive and
+  basebackup stores. Contract: non-secret references-only owner-only `0600`
+  TSV keyring `pgrust-backup-keyring-v1` (fields `key_id role provider_type
+  file wrap_command unwrap_command envelope_file status created_at_utc
+  retire_after_utc notes`; roles `encryption-passphrase`/`kms-envelope`/
+  `mac-key`/`mac-kms`; statuses `active`/`retiring`/`retired`; file refs
+  non-symlink owner-only no traversal, command refs non-empty, optional
+  mac-kms envelope; rejects secret-looking fields/duplicates/loose refs;
+  commands never executed by `check`/`status`/dry-run; multiple encryption+MAC
+  keys supported). Subcommands: `check`; read-only `status` (artifact
+  classification by type/encryption/format/recorded key ids/source, unknown/
+  retired refs, active/retiring key counts, immutable/offsite counts, atomic
+  0600 `pgrust-backup-keyring-status-v1` no secrets); fail-closed `verify-all`
+  (tries active/retiring passphrase entries for unrecorded v2 keys, exact
+  `kms_key_id`/`mac_key_id` match, invokes `basebackup_crypt.sh verify` per
+  label, `wal_archive_crypt.sh verify` per archive, `backup_logical.sh
+  --offsite-verify-immutable` where uniform plus read-only local logical
+  verification; read-only decrypt-to-`/dev/null` key checks; rejects
+  missing/unknown/retired/wrong-role/ambiguous/tampered/v2-v3 mismatch/mixed
+  WAL MAC configs/malformed immutable manifests/modes/accounting; atomic 0600
+  `pgrust-backup-keyring-verify-v1` per-artifact `key_used`/`mac_key_used`);
+  batch local logical `kms-envelope` `rekey-logical` via
+  `rekey_backup_envelope.sh` (dry-run default no commands/no mutations,
+  `--apply --confirm-rotation`, keyring KMS old-unwrap/new-wrap + optional
+  independent MAC file/KMS-hook rotation, immutable/offsite refused,
+  already-new idempotent, ciphertext/.sha256 unchanged, post-verify + atomic
+  batch `.meta` rollback on failure, `pgrust-backup-keyring-rekey-v1`); safe
+  `retire` (requires stores, verifies all artifacts, refuses if any artifact
+  refs/needs/verifies/decrypts with key or any verification fails, dry-run
+  default plan, `--apply --confirm-retire` atomically rewrites keyring status
+  to `retired` mode 0600 fsync preserving comments/order, never deletes key
+  files/commands, idempotent already-retired, `pgrust-backup-keyring-retire-v1`).
+  Docs: new `docs/production/kms-hsm-key-rotation.md` (schema, lifecycle,
+  dual-key manual epochs, retire checklist, operator hook contract, rotation
+  interval/audit/tamper caveats) and updates to
+  `docs/runbooks/backup-restore-pitr.md`, `{GOALS,README,verification-gaps}.md`,
+  root `README.md`.
+- **Live validation:** one disposable arm64 `postgres:18 --network none --user
+  postgres` container (PG18.7, OpenSSL 3.5.10, Perl 5.40.1 with core JSON::PP,
+  no python3; worktree `scripts/ops` read-only; container removed). Real
+  encrypted logical `kms-envelope` (stub KMS wrap/unwrap), real WAL archive via
+  PostgreSQL `archive_command` and real basebackup produced epoch1 artifacts
+  with passphrase/independent MAC `mac-1` (W230 v3 manifests, local immutable
+  offsites incl. logical 0444); keyring rotated to epoch2 active
+  (`pass-2`/`kms-2`/`mac-2`/`mac-hook-2`) with epoch1 retiring; new epoch2
+  logical/basebackup/WAL+immutable offsite created under new keys (mixed
+  basebackup labels in one store, separate WAL epoch archive dir, KMS/MAC hook
+  commands). `status` mixed 0 unknown/retired refs; `rekey-logical` dry-run
+  PLANNED no commands/mutation, apply PASS `kms-1->kms-2` + `mac-1->mac-2`
+  (ciphertext/.sha256 unchanged, wrapped_dek replaced, meta 0600), idempotent
+  `already_new` PASS, immutable logical offsite rekey refused (0444/hashes
+  unchanged); `verify-all` mixed epochs **21/21 artifacts verified PASS**
+  (old/new keys correctly attributed, immutable offsite base/WAL/logical
+  validated, per-artifact JSON mode 0600 JSON::PP-valid); `retire` refused for
+  `kms-1`/`pass-1`/`mac-1` refs (keyring hash unchanged), separate safe-retire
+  fixture plan+apply PASS (keyring mode 0600, `kms-1` retired, key file
+  retained, retired-key verify-all fail closed); wrong/missing key verify-all
+  FAIL reports mode 0600 verified=false; 7 fail-closed negatives; secret sweep
+  PASS over evidence/work; sanitized keyring sample mode 0600. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w242-keyring-rotation/`.
+- **Still open / honest limits:** manual operator-managed keyring/rotation
+  (no automatic scheduler/timer, no `retire_after_utc` expiry enforcement, no
+  automatic rewrap-on-write); no built-in external KMS/HSM/cloud client
+  (operator hook commands/key files only; hook correctness/key custody/dual
+  control/audit remain operator responsibility; keyring file integrity is
+  OS-permission based and not authenticated/HSM-backed); encryption remains
+  AES-256-CBC/PBKDF2-HMAC-SHA256 (200000) + W226/W230 encrypt-then-MAC
+  HMAC-SHA256 (no AEAD/GCM); immutable/offsite WORM artifacts cannot be
+  rekeyed in place (forward epoch rotation; retain old keys until retention
+  expires); basebackup/WAL remain passphrase-based and need separate WAL epoch
+  directories per MAC key id; no cloud WORM/object-lock/remote transport or
+  real HSM validation; single arm64 small-fixture container run, no x86_64/
+  hosted CI; prior W203/W210/W214/W226/W230/W236/W241 gaps unchanged.
