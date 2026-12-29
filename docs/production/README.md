@@ -2037,3 +2037,36 @@ RTO-RPO SLA.
   full cold-planning/EXPLAIN(BUFFERS) + reactivation-latency regression gates;
   residual ~0.40–0.45 MB/conn Hearth-pool/allocator geometry plus ~0.25–0.29
   MB/conn live contexts/24 KiB heap/~180 KiB stack/TLS remains.
+
+## W244 AWS S3 Object Lock WORM provider adapter (2026-12-28)
+
+New `scripts/ops/offsite_worm_s3_provider.sh` implements the W243 AWS S3
+Object Lock provider contract (`put`/`stat`/`get`/`list`, schema
+`pgrust-offsite-worm-provider-result-v1`, provider `aws-s3-object-lock`) with
+`scripts/ops/fixtures/fake_aws_s3api.pl` fake CLI/store and
+`scripts/ops/test_offsite_worm_s3_provider.sh` (**272 passed, 0 failed** host
+and `postgres:18 --network none` container; bash -n/shellcheck/perl -c
+clean). It uses bash 3.2+ and Perl core JSON modules (official `postgres:18`
+has no python3/jq/aws); config is mode-0600 non-symlink JSON/key=value with
+strict field/key/bucket validation; credentials are inherited only by `aws`
+(never read/copied/logged/argv). `put` validates local SHA-256/bytes before
+AWS, checks existing key first (identical + adequate lock -> `exists`, any
+difference/expired/shorter retention -> fail closed no overwrite), conditionally
+creates with `--if-none-match '*'` + Object Lock mode/retain-until +
+checksum/metadata (+ optional SSE-KMS/storage class), and proves lock via
+post-put `head-object` (`worm_proven` true only with mode/VersionId/future
+requested retention/ContentLength/sha+bytes). `stat` reports actual proof;
+`get` pins VersionId, verifies expected/metadata, atomically publishes private
+0600 temp via no-overwrite hardlink (`downloaded`/`exists`, diff/symlink
+refused, temp cleanup); `list` bounded pagination. Live stub in disposable
+arm64 `postgres:18 --network none --user postgres` used a real 131104-byte
+OpenSSL AES-256-CBC/PBKDF2 encrypted artifact with fake AWS: put/idempotent/
+stat/get+decrypt/list+pagination/overwrite+missing-lock+expired+mismatch+
+missing-object negatives/secret sweep PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w244-offsite-s3-provider/`).
+Docs: `docs/production/offsite-worm-s3-provider.md`,
+`docs/runbooks/backup-restore-pitr.md`. **Limits:** fake AWS only — **no real
+AWS S3/Object Lock/IAM/KMS/network validation** (operator real-bucket drill
+required); no W243 manager live wiring yet (`verify-all.sh` untouched); no
+credential provisioning/rotation/CRL/lifecycle/deletion/retention monitoring/
+bucket creation/multipart/retries/CLI fallback/clock override; list does not
+fetch per-object head proof; no SSE-C/DSSE-KMS/legal hold.

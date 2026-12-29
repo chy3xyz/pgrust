@@ -4695,3 +4695,56 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   full cold-planning/EXPLAIN(BUFFERS) + reactivation-latency regression gates;
   residual ~0.40–0.45 MB/conn Hearth-pool/allocator geometry plus ~0.25–0.29
   MB/conn live contexts/24 KiB heap/~180 KiB stack/TLS remains.
+
+## W244 update (2026-12-28): AWS S3 Object Lock WORM provider adapter (fake aws only)
+
+- **Delivered:** `scripts/ops/offsite_worm_s3_provider.sh` reference provider
+  (`put`/`stat`/`get`/`list`; result schema
+  `pgrust-offsite-worm-provider-result-v1`; provider `aws-s3-object-lock`),
+  `scripts/ops/fixtures/fake_aws_s3api.pl`, and
+  `scripts/ops/test_offsite_worm_s3_provider.sh` **272 passed, 0 failed** on
+  macOS host and disposable arm64 `postgres:18 --network none --user postgres`
+  (`bash -n`/`shellcheck`/`perl -c` clean). Config is owner-only mode-0600
+  non-symlink JSON or key=value (bucket/retention_days required; optional
+  prefix/region/endpoint_url/object_lock_mode/kms_key_id/aws_cli/
+  storage_class; unknown/duplicate/traversal/bad mode/bad values rejected);
+  runtime uses bash 3.2+ and Perl core JSON::PP/Time::Local/IO::Handle because
+  official `postgres:18` lacks python3/jq/aws. Credentials come only from the
+  inherited `aws` chain; canary env values never appear in stdout/stderr/
+  argv/config/store. `put` verifies local regular non-symlink file SHA-256/
+  bytes before AWS, checks `head-object` first (identical bytes/metadata/mode
+  + adequate future retention -> `exists` no write; differing/expired/shorter/
+  mode mismatch -> fail closed no overwrite), conditionally creates with
+  `--if-none-match '*'`, Object Lock mode/retain-until,
+  `--checksum-algorithm SHA256`, `pgrust-sha256`/`pgrust-bytes`/
+  `pgrust-schema` metadata, optional SSE-KMS/storage class, and verifies
+  `head-object` proof (`worm_proven:true` only with mode/VersionId/future
+  requested retention/ContentLength/sha+bytes; bucket/missing lock proof fails
+  closed). `stat` reports present actual proof; `get` pins VersionId, private
+  0600 temp in output parent, verifies expected sha/bytes + metadata, fsync +
+  no-overwrite hardlink (`downloaded`/`exists`, diff/symlink refused, temp
+  cleanup); `list` list-objects-v2 bounded pagination (100 pages; repeated/
+  missing tokens fail). Docs `docs/production/offsite-worm-s3-provider.md`,
+  `docs/runbooks/backup-restore-pitr.md`, root `README.md`,
+  `docs/production/{GOALS,README,verification-gaps}.md`.
+- **Live stub only:** disposable arm64 `postgres:18 --network none --user
+  postgres` (PG18.7, OpenSSL 3.5.10, Perl 5.40) fake AWS store + real
+  131104-byte OpenSSL AES-256-CBC/PBKDF2 encrypted artifact: put/idempotent
+  exists/stat worm_proven true/get downloaded+decrypted plaintext match/
+  repeat get exists/list+pagination; overwrite differing, missing-lock put +
+  unlocked stat false, expired stat false, expected mismatch no publish,
+  differing target unchanged, missing object nonzero all blocked; secret
+  sweep clean. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w244-offsite-s3-provider/`.
+- **Still open / honest limits:** **no real AWS S3/Object Lock bucket, IAM,
+  KMS, endpoint, network, or cloud WORM validation** — only fake `aws` CLI/
+  local store was exercised; operator must run the real-bucket drill in
+  `docs/production/offsite-worm-s3-provider.md` before claiming cloud WORM.
+  No W243 manager live integration yet (`verify-all.sh`/workflows untouched;
+  main wires the offline test into `script-dry-runs`); no credential
+  provisioning/rotation/CRL, no bucket/Object Lock creation, no lifecycle/
+  deletion/retention monitoring, no multipart upload (single 5 GiB PUT limit),
+  no retry/backoff or non-atomic conditional fallback, no clock override (NTP
+  and 60s retention tolerance), no SSE-C/DSSE-KMS/legal hold/ACL/tagging/
+  replication checks, `list` does not fetch per-object head proof (head-only
+  fields null/false), single local arm64 stub container only.
