@@ -15339,6 +15339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgrust_ha_supervisor"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libpq_pqsignal",
+ "openssl",
+ "pg_b64",
+ "serde_json",
+]
+
+[[package]]
 name = "pgstat"
 version = "0.1.0"
 dependencies = [
