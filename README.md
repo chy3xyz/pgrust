@@ -628,6 +628,34 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w240-pgrust-target-cleanup/`;
   see [upgrade live results](docs/production/upgrade-live-results.md) W240.
 
+- AWS S3 Object Lock WORM provider adapter (W244): new
+  `scripts/ops/offsite_worm_s3_provider.sh` implements the W243 provider
+  contract (`put`/`stat`/`get`/`list`; single-line JSON schema
+  `pgrust-offsite-worm-provider-result-v1`, provider `aws-s3-object-lock`)
+  with fake `aws` fixture `scripts/ops/fixtures/fake_aws_s3api.pl` and
+  `scripts/ops/test_offsite_worm_s3_provider.sh` **272 passed** host +
+  container. Write-once `put` validates local SHA-256/bytes, checks
+  `head-object` first (`exists` only when identical metadata/mode/adequate
+  retention, otherwise fail closed no overwrite), conditionally creates with
+  `--if-none-match '*'` + Object Lock mode/retain-until + checksum/metadata
+  (+ optional SSE-KMS/storage class), and proves lock via post-put
+  `head-object`; `stat` reports `worm_proven`; `get` verifies expected sha/
+  bytes + metadata and publishes atomically to a private 0600 temp with
+  no-overwrite/refusal of symlinks; `list` is bounded pagination. Config is
+  mode-0600 non-symlink JSON/key=value (bash 3.2+ and Perl core JSON modules;
+  official `postgres:18` has no python3/aws); credentials inherited only by
+  `aws`, canary sweep clean. Live stub in disposable arm64 `postgres:18
+  --network none` with a real 131104-byte OpenSSL-encrypted artifact passed
+  put/idempotent/stat/get+decrypt/list+pagination and overwrite/missing-lock/
+  expired/mismatch/missing-object negatives. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w244-offsite-s3-provider/`;
+  see [offsite WORM S3 provider](docs/production/offsite-worm-s3-provider.md)
+  and [backup runbook](docs/runbooks/backup-restore-pitr.md). **Limits: fake
+  aws CLI/local store only — no real AWS S3/Object Lock/IAM/KMS validation
+  (operator real-bucket drill required); no W243 manager live integration yet
+  (`verify-all.sh` untouched, main wires test); no credential provisioning/
+  rotation/CRL, lifecycle/deletion/retention monitoring, multipart upload,
+  retries, clock override; list does not fetch per-object head proof.**
 - Scheduled local encrypted backup/WAL retention prune (W238): hardened
   `deploy/backup/pgrust-backup-prune.service` + `.timer` (weekly
   `OnCalendar=Sun *-*-* 05:15:00`, `Persistent=true`, `User=postgres`,
