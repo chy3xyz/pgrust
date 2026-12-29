@@ -126,6 +126,8 @@ plus the local-only concurrency-models lane):
                                       scripts/replication/*.sh; offline self-tests
                                       scripts/ha/test_ha_systemd_units.sh
                                       (HA systemd unit/config/GUC hardening),
+                                      scripts/ha/test_fence_providers.sh
+                                      (external fencing provider contract/adapters),
                                       scripts/ops/test_pitr_drill.sh (79 cases),
                                       scripts/replication/test_replication_drills.sh
                                       (114 cases), scripts/replication/
@@ -646,6 +648,17 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ha/test_ha_systemd_units.sh offline tests OK"
+    if ! out="$(bash scripts/ha/test_fence_providers.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ha/test_fence_providers.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_fence_providers.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ha/test_fence_providers.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ha/test_fence_providers.sh offline tests OK"
     if ! out="$(bash scripts/ops/test_offsite_worm_s3_provider.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
         echo "FAIL: scripts/ops/test_offsite_worm_s3_provider.sh failed" >&2
