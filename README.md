@@ -879,6 +879,24 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   tested (no 2-node no-quorum/firewall-partition test), simple unsigned
   tokens/no JWT, no cert rotation/CRL/HSM/KMS, no multi-region/24 h soak;
   supervisor/pgrust integration with this cluster not yet run.
+- Live pgrust HA lease gate + etcd supervisor integration (W250): fresh
+  x86_64 artifact from `main = 770d52d88d` (`postgres` SHA-256 `08a2f2ad...`,
+  `pgrust-ha` `4272101f...`) on VPS1/VPS2 against the W249 3-node etcd cluster
+  (VPS4 soak untouched): bootstrap term 1 epoch 1 promote timeline 2 row 902;
+  standby join via PG18 `pg_basebackup` TLS/SCRAM; `SIGKILL` vps2 supervisor ->
+  local W247 lease gate rejected stale writes at +5.79 s
+  (`FATAL: the database system is fenced`, no stale writes), vps1 acquired
+  term 2 (+6.60 s), ssh-pkill fence confirmed (+8.30 s), aux promote timeline 3
+  (+8.83 s), etcd term=2 leader vps1 last_leader vps2 term1, row 903 preserved
+  with rows 900–903 intact (RPO 0); vps2 rebuild/rejoin as standby observed
+  term 2 leader vps1, read 4 rows, write rejected read-only, negative
+  `POST /v1/promote expected_term=2` returned 409 `term_mismatch`. Doc
+  `docs/production/etcd-ha-live.md`; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w250-ha-etcd-live/`; **not
+  production_supported**: lab SSH pkill fence (not STONITH/cloud/hardware
+  watchdog), shared 3-VPS placement/no separate witness, no partition/clock
+  skew/2-node etcd loss, no fence-failure live run, no systemd/reboot/cert
+  rotation/CRL/HA soak/hosted CI.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

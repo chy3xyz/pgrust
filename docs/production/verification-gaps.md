@@ -5054,3 +5054,54 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   not yet run (left running for follow-up); etcd is coordination dependency,
   not pgrust consensus; pgrust HA remains `production_supported=false`,
   native PG18 remains source of truth; prior gaps unchanged.
+
+## W250 update (2026-12-29): live pgrust HA lease gate + etcd supervisor integration
+
+- **Delivered / realized:** connected W247 in-tree lease gate + W248 `pgrust-ha`
+  supervisor to the real W249 3-node etcd v3.5.37 cluster (TLS/mTLS + auth/RBAC,
+  prefix `/pgrust/`). Built a fresh x86_64 `dist` + `main_main/full` artifact
+  locally from `main = 770d52d88d` in the cached Docker builder (803 s;
+  `postgres` SHA-256 `08a2f2ad...`, `pgrust-ha` SHA-256 `4272101f...`), with
+  official PG18.7 `psql`/`pg_basebackup` clients. Data nodes VPS1/VPS2 on
+  PG port 56432 with TLSv1.3+SCRAM, mTLS `instance_aux` on 127.0.0.1:9432,
+  `pgrust.ha_lease_file=/opt/pgrust-lab/ha-live/lease/<node>.state`,
+  safety margin 500 ms; supervisor owner-only 0600 config, etcd JSON gateway
+  (empty-CN gateway cert + `pgrust` token), TTL 8 s / renew 2 s, fencing
+  command ssh to peer running `pkill -KILL -u pgrustlab -x postgres` and
+  verifying no postgres remains.
+- **Live results:** vps2 standby (basebackup rows 900/901, no lease file)
+  readable/fenced=false/term null; supervisor acquired term 1 epoch 1
+  `no_previous_leader`, wrote mode-0600 `pgrust-ha-lease-v1` primary state,
+  aux unfence + promote `expected_term=1` -> `role=primary term=1 timeline=2`,
+  TLS/SCRAM insert row 902. vps1 rebuilt by `pg_basebackup` TLS/SCRAM from
+  vps2 timeline 2, streaming; supervisor observed term 1 leader vps2 and wrote
+  standby lease state; aux `standby fenced=false`. Failover: `SIGKILL` vps2
+  supervisor at T0 `1798536877894` (postgres kept running); vps2 local lease
+  probe succeeded until `1798536883430`, first rejected at `1798536883680`
+  (+5.79 s) with `FATAL: the database system is fenced` (before etcd expiry
+  and remote fence; no successful stale writes after), then `Connection
+  refused` from `1798536885632` after remote fence. vps1: `acquired term=2
+  old_leader=vps2` `+6.60 s`, `fence_old_leader confirmed` `+8.30 s`,
+  `leader_ready epoch=2 term=2` `+8.83 s`; aux fence/unfence/promote, timeline
+  3, archive recovery complete; etcd `term=2`, `leader={"node_id":"vps1",
+  "term":2,...}`, `last_leader={"node_id":"vps2","term":1}`; TLS/SCRAM insert
+  row 903, rows 900–903 intact (RPO 0 for acked 902), timeline 3. Rejoin:
+  vps2 rebuilt by `pg_basebackup` from vps1 timeline 3; supervisor observed
+  term 2 leader vps1; lease `role=standby term=2 leader=vps1 remaining=0`;
+  aux identity vps2 `standby fenced=false`; reads 4 rows (max 903), write
+  rejected `read-only transaction`; negative `POST /v1/promote
+  expected_term=2` HTTP 409 `term_mismatch`; vps1 continued renewing term 2.
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w250-ha-etcd-live/`
+  (sanitized logs/configs/public certs/artifact hashes; no secrets).
+- **Honest limits:** fencing provider is a lab SSH `pkill postgres` via shared
+  root key on peers, not cloud/IPMI/Redfish/STONITH or hardware watchdog; no
+  live fence-failure scenario (unit-only `FENCE_UNCONFIRMED`); both data nodes
+  share the same 3 VPS as etcd (no separate witness/AZ/region); no network
+  partition/packet-loss/clock-skew/2-node etcd loss injection; no systemd
+  units/reboot persistence, cert rotation/CRL, HA write-load soak or hosted CI;
+  standby aux status reports `term=null` while only standby lease state exists
+  (fail-closed by design); rejoin basebackup copies primary `postgresql.conf`
+  so aux identity/lease path must be rewritten (fixed before validated run).
+  VPS4 24 h 3000-connection clean soak was untouched and still running.
+  pgrust HA remains `production_supported=false`; native PG18 remains source of
+  truth.
