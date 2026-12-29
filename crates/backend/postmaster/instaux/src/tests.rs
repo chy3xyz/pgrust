@@ -454,6 +454,358 @@ fn persisted_state_round_trips() {
     assert_eq!(crate::state::parse(""), crate::state::Persisted::default());
 }
 
+fn lease_text(
+    schema: &str,
+    term: u64,
+    epoch: u64,
+    role: &str,
+    leader: &str,
+    renew_seq: u64,
+    ttl: u64,
+    remaining: u64,
+    updated: i64,
+) -> String {
+    format!(
+        "schema={schema}\nterm={term}\nepoch={epoch}\nrole={role}\nleader={leader}\nrenew_seq={renew_seq}\nlease_ttl_ms={ttl}\nlease_remaining_ms={remaining}\nupdated_unix_ms={updated}\n"
+    )
+}
+
+fn valid_lease(term: u64, epoch: u64, role: &str, renew_seq: u64, remaining: u64) -> Vec<u8> {
+    lease_text(
+        "pgrust-ha-lease-v1",
+        term,
+        epoch,
+        role,
+        "node-1",
+        renew_seq,
+        10_000,
+        remaining,
+        1_700_000_000_000,
+    )
+    .into_bytes()
+}
+
+#[test]
+fn ha_lease_parser_accepts_contract_and_rejects_bad_schema() {
+    let ok = crate::ha::parse_lease(&valid_lease(7, 3, "primary", 11, 5000)).unwrap();
+    assert_eq!(ok.term, 7);
+    assert_eq!(ok.epoch, 3);
+    assert_eq!(ok.role, crate::ha::Role::Primary);
+    assert_eq!(ok.leader, "node-1");
+    assert_eq!(ok.renew_seq, 11);
+    assert_eq!(ok.lease_ttl_ms, 10_000);
+    assert_eq!(ok.lease_remaining_ms, 5000);
+    assert_eq!(ok.updated_unix_ms, 1_700_000_000_000);
+
+    let base = |f: &dyn Fn(&mut String)| {
+        let mut t = String::from_utf8(valid_lease(1, 1, "standby", 0, 10_000)).unwrap();
+        f(&mut t);
+        crate::ha::parse_lease(t.as_bytes())
+    };
+    assert!(base(&|t| *t = t.replace("pgrust-ha-lease-v1", "pgrust-ha-lease-v2")).is_err());
+    assert!(base(&|t| *t = t.replacen("term=1", "term=0", 1)).is_err());
+    assert!(base(&|t| *t = t.replacen("epoch=1", "epoch=0", 1)).is_err());
+    assert!(base(&|t| *t = t.replace("role=standby", "role=leader")).is_err());
+    assert!(base(&|t| *t = t.replace("leader=node-1", "leader=bad leader")).is_err());
+    assert!(
+        base(&|t| *t = t.replace("leader=node-1", &format!("leader={}", "a".repeat(129)))).is_err()
+    );
+    assert!(
+        base(&|t| *t = t.replace("lease_remaining_ms=10000", "lease_remaining_ms=10001")).is_err()
+    );
+    assert!(base(&|t| *t = t.replace("lease_ttl_ms=10000", "lease_ttl_ms=0")).is_err());
+    assert!(base(&|t| *t = t.replace("renew_seq=0", "renew_seq=-1")).is_err());
+    assert!(
+        base(&|t| *t = t.replace("updated_unix_ms=1700000000000", "updated_unix_ms=1.5")).is_err()
+    );
+    assert!(base(&|t| t.push_str("extra=1\n")).is_err());
+    assert!(base(&|t| t.push_str("term=2\n")).is_err());
+    assert!(base(&|t| t.push('\n')).is_err());
+    assert!(base(&|t| *t = t.replacen("schema=pgrust-ha-lease-v1\n", "", 1)).is_err());
+    assert!(base(&|t| *t = t.replace("term=1\n", "term=1 \n")).is_err());
+    assert!(crate::ha::parse_lease(&[0xff, 0xfe]).is_err());
+    assert!(crate::ha::parse_lease(b"").is_err());
+    let mut no_newline = valid_lease(2, 2, "primary", 1, 1000);
+    no_newline.pop();
+    assert_eq!(crate::ha::parse_lease(&no_newline).unwrap().term, 2);
+    assert_eq!(
+        crate::ha::parse_lease(&valid_lease(1, 1, "standby", 0, 10_000))
+            .unwrap()
+            .role,
+        crate::ha::Role::Standby
+    );
+}
+
+#[test]
+fn ha_tracker_deadline_renewal_and_expiry() {
+    let mut t = crate::ha::Tracker::new(100);
+    let s = t.poll(1000, Ok(valid_lease(1, 1, "primary", 1, 1000)));
+    assert_eq!(
+        s,
+        crate::ha::Status::Valid {
+            term: 1,
+            epoch: 1,
+            role: crate::ha::Role::Primary
+        }
+    );
+    assert_eq!(t.deadline_ms(), 1900, "now + remaining - margin");
+    assert_eq!(t.tracked_term(), Some(1));
+    assert_eq!(t.tracked_epoch(), 1);
+
+    // Same content does not renew the deadline.
+    let s = t.poll(1800, Ok(valid_lease(1, 1, "primary", 1, 1000)));
+    assert!(matches!(s, crate::ha::Status::Valid { .. }));
+    assert_eq!(t.deadline_ms(), 1900);
+
+    // New content (renew_seq change) refreshes the deadline.
+    let s = t.poll(1800, Ok(valid_lease(1, 1, "primary", 2, 1000)));
+    assert!(matches!(s, crate::ha::Status::Valid { .. }));
+    assert_eq!(t.deadline_ms(), 2700);
+
+    // Higher term/epoch updates stored values and deadline.
+    let s = t.poll(2500, Ok(valid_lease(2, 2, "primary", 3, 500)));
+    assert_eq!(
+        s,
+        crate::ha::Status::Valid {
+            term: 2,
+            epoch: 2,
+            role: crate::ha::Role::Primary
+        }
+    );
+    assert_eq!(t.deadline_ms(), 2900);
+    assert_eq!(t.tracked_term(), Some(2));
+    assert_eq!(t.tracked_epoch(), 2);
+
+    assert!(matches!(
+        t.poll(2899, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        crate::ha::Status::Valid { .. }
+    ));
+    assert_eq!(
+        t.poll(2900, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        crate::ha::Status::Invalid(crate::ha::Problem::Expired)
+    );
+    // Once the deadline passes, unchanged content stays expired.
+    assert_eq!(
+        t.poll(4000, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        crate::ha::Status::Invalid(crate::ha::Problem::Expired)
+    );
+}
+
+#[test]
+fn ha_tracker_margin_stale_missing_invalid_and_role_fence_policy() {
+    let mut t = crate::ha::Tracker::new(500);
+    assert_eq!(
+        t.poll(100, Ok(valid_lease(5, 2, "primary", 1, 1000))),
+        crate::ha::Status::Valid {
+            term: 5,
+            epoch: 2,
+            role: crate::ha::Role::Primary
+        }
+    );
+    assert_eq!(t.deadline_ms(), 600);
+
+    // Renewal at or below the safety margin is invalid immediately.
+    assert_eq!(
+        t.poll(150, Ok(valid_lease(5, 2, "primary", 2, 500))),
+        crate::ha::Status::Invalid(crate::ha::Problem::WithinMargin)
+    );
+    // Lower term is stale and does not replace the stored term/deadline.
+    assert_eq!(
+        t.poll(160, Ok(valid_lease(4, 3, "primary", 3, 1000))),
+        crate::ha::Status::Invalid(crate::ha::Problem::TermStale { term: 4, stored: 5 })
+    );
+    assert_eq!(t.tracked_term(), Some(5));
+    assert_eq!(t.tracked_epoch(), 2);
+    // Missing and invalid/unreadable files invalidate immediately.
+    assert_eq!(
+        t.poll(170, Err(crate::ha::ReadError::Missing)),
+        crate::ha::Status::Invalid(crate::ha::Problem::Missing)
+    );
+    assert!(matches!(
+        t.poll(180, Err(crate::ha::ReadError::Io("permissions".into()))),
+        crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
+    ));
+    assert!(matches!(
+        t.poll(190, Ok(b"schema=bad\n".to_vec())),
+        crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
+    ));
+
+    // A valid renewal supersedes and refreshes.
+    assert_eq!(
+        t.poll(200, Ok(valid_lease(6, 3, "primary", 4, 2000))),
+        crate::ha::Status::Valid {
+            term: 6,
+            epoch: 3,
+            role: crate::ha::Role::Primary
+        }
+    );
+    assert_eq!(t.tracked_term(), Some(6));
+    assert_eq!(t.tracked_epoch(), 3);
+
+    // role=standby remaining=0 is the supervisor's invalidation write.
+    let standby_zero = t.poll(300, Ok(valid_lease(6, 3, "standby", 5, 0)));
+    assert_eq!(
+        standby_zero,
+        crate::ha::Status::Invalid(crate::ha::Problem::WithinMargin)
+    );
+
+    let standby = t.poll(310, Ok(valid_lease(7, 4, "standby", 6, 5000)));
+    assert_eq!(
+        standby,
+        crate::ha::Status::Valid {
+            term: 7,
+            epoch: 4,
+            role: crate::ha::Role::Standby
+        }
+    );
+    assert_eq!(
+        crate::ha::fence_reason(&standby, false, 7, 4),
+        None,
+        "standby is not fenced for lease state"
+    );
+    let reason = crate::ha::fence_reason(&standby, true, 7, 4).unwrap();
+    assert!(
+        reason.contains("standby") && reason.contains("term=7"),
+        "{reason}"
+    );
+
+    let expired = crate::ha::Status::Invalid(crate::ha::Problem::Expired);
+    assert_eq!(crate::ha::fence_reason(&expired, false, 7, 4), None);
+    let reason = crate::ha::fence_reason(&expired, true, 7, 4).unwrap();
+    assert!(
+        reason.contains("expired") && reason.contains("epoch=4"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn ha_lease_file_is_fail_closed_for_type_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("instaux-ha-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lease");
+    let path_str = path.to_string_lossy().into_owned();
+    let bytes = valid_lease(1, 1, "primary", 1, 5000);
+    let write = |mode: u32| {
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    assert_eq!(
+        crate::ha::read_lease_file(&path_str),
+        Err(crate::ha::ReadError::Missing)
+    );
+
+    write(0o600);
+    assert_eq!(crate::ha::read_lease_file(&path_str).unwrap(), bytes);
+    let parsed = crate::ha::parse_lease(&crate::ha::read_lease_file(&path_str).unwrap()).unwrap();
+    assert_eq!(parsed.term, 1);
+
+    for mode in [0o640, 0o604, 0o660, 0o622, 0o644] {
+        write(mode);
+        let err = crate::ha::read_lease_file(&path_str).unwrap_err();
+        assert!(
+            matches!(err, crate::ha::ReadError::Io(ref m) if m.contains("permissions")),
+            "{mode:o}: {err:?}"
+        );
+    }
+
+    let link = dir.join("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let err = crate::ha::read_lease_file(&link.to_string_lossy()).unwrap_err();
+    assert!(
+        matches!(err, crate::ha::ReadError::Io(_)),
+        "symlink must fail closed: {err:?}"
+    );
+    assert!(
+        crate::ha::read_lease_file(&dir.to_string_lossy()).is_err(),
+        "directory is not a regular file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ha_startup_requires_instance_aux_and_absolute_path() {
+    assert_eq!(crate::server::ha_startup_check("", false), Ok(false));
+    assert_eq!(crate::server::ha_startup_check("", true), Ok(false));
+    let e = crate::server::ha_startup_check("/var/lib/pgrust/ha/lease", true).unwrap();
+    assert!(e);
+    assert!(
+        crate::server::ha_startup_check("/var/lib/pgrust/ha/lease", false)
+            .unwrap_err()
+            .contains("requires pgrust.instance_aux = on")
+    );
+    assert!(crate::server::ha_startup_check("relative/lease", true)
+        .unwrap_err()
+        .contains("absolute path"));
+    assert!(crate::server::ha_startup_check("/tmp/bad\0path", true).is_err());
+}
+
+#[test]
+fn ha_runtime_status_and_promote_precheck_use_fresh_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    crate::ha::reset_for_tests();
+    let dir = std::env::temp_dir().join(format!("instaux-ha-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lease");
+    let path_str = path.to_string_lossy().into_owned();
+    let write = |bytes: &[u8]| {
+        let tmp = dir.join("lease.tmp");
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    };
+
+    let lease_bytes = |term: u64, epoch: u64, role: &str, seq: u64, remaining: u64| {
+        lease_text(
+            "pgrust-ha-lease-v1",
+            term,
+            epoch,
+            role,
+            "node-1",
+            seq,
+            60_000,
+            remaining,
+            1_700_000_000_000,
+        )
+        .into_bytes()
+    };
+    write(&lease_bytes(7, 2, "primary", 1, 60_000));
+    crate::ha::init_from_gucs(&path_str, 500).unwrap();
+    assert!(crate::ha::configured());
+    assert_eq!(crate::ha::reported_term(), Some(7));
+    assert_eq!(crate::ha::promote_check(Some(7)), Ok(()));
+    assert!(crate::ha::promote_check(Some(8))
+        .unwrap_err()
+        .contains("does not match expected_term 8"));
+
+    write(&lease_bytes(7, 2, "standby", 2, 0));
+    assert!(crate::ha::promote_check(Some(8)).is_err());
+    assert!(!crate::ha::reported_term().is_some_and(|t| t == 8));
+
+    write(&lease_bytes(8, 3, "primary", 3, 60_000));
+    assert_eq!(crate::ha::promote_check(Some(8)), Ok(()));
+    assert_eq!(crate::ha::reported_term(), Some(8));
+    assert!(matches!(
+        crate::ha::current_status(crate::shared::now_ms()),
+        Some(crate::ha::Status::Valid {
+            term: 8,
+            epoch: 3,
+            role: crate::ha::Role::Primary
+        })
+    ));
+
+    crate::ha::reset_for_tests();
+    assert!(!crate::ha::configured());
+    assert_eq!(crate::ha::reported_term(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn role_timestamps_convert_to_postgres_epoch() {
     assert_eq!(

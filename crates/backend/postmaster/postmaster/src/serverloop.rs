@@ -518,6 +518,12 @@ pub fn canAcceptConnections(backend_type: BackendType) -> CacState {
     if backend_type == BackendType::Backend && init_small::instaux::fenced() {
         return CacState::Fenced;
     }
+    if backend_type == BackendType::Backend
+        && pm_state == PMState::PM_RUN
+        && init_small::instaux::ha_primary_lease_block() != init_small::instaux::HaBlock::None
+    {
+        return CacState::Fenced;
+    }
 
     CacState::Ok
 }

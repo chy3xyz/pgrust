@@ -19,6 +19,7 @@ native! {
     mod config;
     mod fence;
     mod files;
+    mod ha;
     mod http;
     mod json;
     mod liveness;

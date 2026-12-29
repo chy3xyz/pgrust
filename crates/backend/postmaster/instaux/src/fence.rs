@@ -9,6 +9,12 @@ fn session_mask() -> u32 {
     (1u32 << BackendType::Backend as u32) | (1u32 << BackendType::WalSender as u32)
 }
 
+fn terminate_sessions() -> i64 {
+    let n = pmchild_seams::count_children::call(session_mask());
+    pmchild_seams::signal_children::call(procsignal::signums::SIGTERM, session_mask());
+    n as i64
+}
+
 /// Fencing refuses new client connections and terminates every session;
 /// the server itself, recovery and the aux keep running.
 pub(crate) fn run(v: &Value, caller: &str) -> PgResult<Response> {
@@ -20,13 +26,7 @@ pub(crate) fn run(v: &Value, caller: &str) -> PgResult<Response> {
     p.fenced = fenced;
     p.reason = if fenced { reason.to_string() } else { String::new() };
     crate::state::store(&p)?;
-    let terminated = if fenced {
-        let n = pmchild_seams::count_children::call(session_mask());
-        pmchild_seams::signal_children::call(procsignal::signums::SIGTERM, session_mask());
-        n
-    } else {
-        0
-    };
+    let terminated = if fenced { terminate_sessions() } else { 0 };
     instaux_seams::fence_changed::call_if(|f| f(fenced));
     let _ = elog::elog(
         LOG,
@@ -39,7 +39,38 @@ pub(crate) fn run(v: &Value, caller: &str) -> PgResult<Response> {
     let mut j = JsonOut::new();
     j.open(None);
     j.bool(Some("fenced"), fenced);
-    j.int(Some("terminated"), terminated as i64);
+    j.int(Some("terminated"), terminated);
     j.close();
     Ok(Response::json(200, j.finish()))
+}
+
+/// Fence on behalf of the HA lease monitor. Idempotent: an already-fenced
+/// instance is not re-signaled or re-persisted. The in-memory fence is always
+/// set even if persisting the state file fails (never leave a primary writable).
+pub(crate) fn monitor_fence(reason: &str) {
+    if init_small::instaux::fenced() {
+        return;
+    }
+    let mut p = crate::state::current();
+    p.fenced = true;
+    p.reason = reason.to_string();
+    let persisted = crate::state::store(&p);
+    if persisted.is_err() {
+        init_small::instaux::set_fenced(true);
+        *pgsync::lock(&crate::shared::SHARED.fence_reason) = reason.to_string();
+    }
+    let terminated = terminate_sessions();
+    instaux_seams::fence_changed::call_if(|f| f(true));
+    let _ = elog::elog(
+        LOG,
+        format!(
+            "instance aux: fenced by HA lease monitor: {reason} (terminated {terminated} session(s))"
+        ),
+    );
+    if let Err(e) = persisted {
+        let _ = elog::elog(
+            LOG,
+            format!("instance aux: could not persist HA fence state: {}", e.message()),
+        );
+    }
 }

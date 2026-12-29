@@ -530,6 +530,14 @@ fn install_guc_tables_owned_vars() {
         get: backing::pgrust_instance_aux_state_file,
         set: backing::set_pgrust_instance_aux_state_file,
     });
+    vars::pgrust_ha_lease_file.install(GucVarAccessors {
+        get: backing::pgrust_ha_lease_file,
+        set: backing::set_pgrust_ha_lease_file,
+    });
+    vars::pgrust_ha_lease_safety_margin_ms.install(GucVarAccessors {
+        get: backing::pgrust_ha_lease_safety_margin_ms,
+        set: backing::set_pgrust_ha_lease_safety_margin_ms,
+    });
     vars::pgrust_ephemeral_db_prefix.install(GucVarAccessors {
         get: backing::pgrust_ephemeral_db_prefix,
         set: backing::set_pgrust_ephemeral_db_prefix,

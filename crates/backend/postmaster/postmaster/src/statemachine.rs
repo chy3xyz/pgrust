@@ -29,6 +29,7 @@ pub fn UpdatePMState(new_state: PMState) {
         "UpdatePMState",
     );
     instaux::note_pm_state(new_state as u8, with_pm(|pm| pm.fatal_error));
+    init_small::instaux::set_ha_local_primary(matches!(new_state, PMState::PM_RUN));
     with_pm(|pm| {
         pm.pm_state = new_state;
         // GL-GANGWEDGE-1: the shutdown-stall watchdog's progress stamp. Any

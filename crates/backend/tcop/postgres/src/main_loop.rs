@@ -1160,6 +1160,9 @@ fn run_one_iteration_inner<'mcx>(mcx: Mcx<'mcx>, state: &mut LoopState) -> PgRes
 
     check_for_interrupts()?;
     set_doing_command_read(false);
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
 
     if interrupt::ConfigReloadPending() {
         interrupt::SetConfigReloadPending(false);

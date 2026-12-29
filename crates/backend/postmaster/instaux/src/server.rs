@@ -19,12 +19,31 @@ fn start_error(msg: String) -> Box<PgError> {
     Box::new(PgError::new(FATAL, msg).with_sqlstate(ERRCODE_CONFIG_FILE_ERROR))
 }
 
+/// Validate the HA lease configuration before startup proceeds. Returns whether HA is on.
+pub(crate) fn ha_startup_check(lease_file: &str, aux_enabled: bool) -> Result<bool, String> {
+    if lease_file.is_empty() {
+        return Ok(false);
+    }
+    if !aux_enabled {
+        return Err("pgrust.ha_lease_file requires pgrust.instance_aux = on (fail closed)".into());
+    }
+    if !lease_file.starts_with('/') || lease_file.contains('\0') {
+        return Err(format!(
+            "pgrust.ha_lease_file must be an absolute path without NUL bytes, got \"{lease_file}\""
+        ));
+    }
+    Ok(true)
+}
+
 /// PostmasterMain, after the configuration is loaded and before shared
 /// memory is sized: sizes the aux slot, binds the listeners, and starts the
 /// listener thread, which outlives crash restarts.
 pub fn postmaster_start() -> PgResult<()> {
     use guc_tables::backing as b;
+    let lease_file = b::pgrust_ha_lease_file().unwrap_or_default();
+    let ha_on = ha_startup_check(&lease_file, b::pgrust_instance_aux()).map_err(start_error)?;
     if !b::pgrust_instance_aux() {
+        init_small::instaux::set_ha_configured(false);
         return Ok(());
     }
     if let Some(Err(msg)) = instaux_seams::startup_check::call_if_or(None, |f| Some(f())) {
@@ -42,6 +61,10 @@ pub fn postmaster_start() -> PgResult<()> {
     crate::shared::install_acceptor(acceptor);
     crate::state::adopt(&crate::state::load());
     init_small::instaux::set_instance_aux_enabled(true);
+    if ha_on {
+        crate::ha::init_from_gucs(&lease_file, b::pgrust_ha_lease_safety_margin_ms() as i64)
+            .map_err(start_error)?;
+    }
     let tcp = match listen.as_str() {
         "" => None,
         addr => Some(
