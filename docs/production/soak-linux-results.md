@@ -124,6 +124,22 @@ clean cadence `max_gap_s=15 missed_intervals=0`, report gate PASS, cleanup
 workflow has not yet been dispatched on GitHub Actions, and the clean W139 24h
 run remains in progress.
 
+**W246 clean 24h x86_64 VPS soak (2026-12-30):** a separate fresh x86_64
+`dist`/`main_main/full` artifact (`2e28f540c6`, `postgres` SHA-256
+`826de9ed...`, built locally for Linux x86_64) completed the default soak
+harness for 24h at **3,000 idle connections** on a dedicated Ubuntu 24.04
+VPS with no host sleep or cadence gaps: 2,892 samples, `max_gap_s=31`,
+`missed_intervals=0`, 289 checkpoints, **0** errors/timeouts/cancels/sampler/
+server errors, server alive throughout and graceful shutdown; steady RSS delta
+**0.7264 MB/conn** (<1.0 limit; peak-delta 0.9224), hold slope **−3.428 MB/h**
+(<1.0 limit; R²=0.0860), all 7 analyzer checks PASS, local re-analysis matches
+`summary.json`. This closes the clean 24h x86_64 3,000-idle evidence gap (the
+W133/W139 runs were gap-tainted/incomplete), but is **not** the 72h G3 gate,
+not active/OLTP, not 5k-connection validation, and not multi-run/hosted CI.
+Evidence and exact files:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/`; details
+in the W246 section below.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
@@ -901,8 +917,66 @@ cluster data dir was removed after archiving logs/artifacts.
   default report-only policy does not turn a memory-threshold FAIL into green
   evidence.
 
+## W246 clean 24 h 3,000-connection Linux x86_64 soak (2026-12-30)
+
+Status: **PASS** for the documented 24-hour idle-connection soak on one
+dedicated Ubuntu 24.04.3 x86_64 VPS (VPS4), 2 vCPU / ~3.8 GiB RAM / 1 GiB swap,
+running as unprivileged `pgrustlab`. This is separate from W133/W139/W145 and
+is the first clean 24h Linux x86_64 result in this project.
+
+- **Artifact:** local `x86_64-unknown-linux-gnu` `dist` profile
+  `main_main/full`, source commit `2e28f540c6`, rustc 1.96.0, builder
+  `w160-x86-builder:rust1.96` (Debian bookworm glibc 2.36, max GLIBC 2.34);
+  `postgres` SHA-256
+  `826de9edf7dbffa989c1128a09e6647e2312d2d3fe505434dd9a87fbb11d93e6`,
+  `initdb` `c383ba03b9935a399c42129d9332be533878b32a138288f4f8d6841289c720a9`,
+  `psql` `31845c6471fdfe88a226233b663b5317685dcda45c9a17365869af48689f68f2`;
+  server string `PostgreSQL 18.6 (pgrust 0.4-beta, build 2e28f54) on
+  x86_64-unknown-linux-gnu, 64-bit`. Artifact provenance is in
+  `evidence/art/BUILD_INFO.txt`.
+- **Run:** fresh data-checksum-enabled `initdb` (`--no-locale --encoding
+  UTF8`, `port=55432`, loopback only, `max_connections=6000`, `shared_buffers`
+  2048×8kB, default `PGRUST_POOL_IDLE_TAIL`); official PG18.7 `pgbench`/`psql`
+  clients; `soak_long.sh` with `--idle-conns 3000 --active-conns 0
+  --ramp-steps 10 --ramp-interval 30 --duration 24h --sample-interval 30
+  --checkpoint-interval 300` and defaults (`max_mb_per_conn 1.0`,
+  `max_slope_mb_per_hour 1.0`, `max_errors 0`, `max_timeouts 0`, 0 allowed
+  missed intervals). Kernel warning `net.ipv4.tcp_max_syn_backlog=256` below
+  the harness's 4096 recommendation was recorded and not tuned; all 3,000
+  connections reached target.
+- **Time:** started `2026-12-29T05:54:19Z`, completed
+  `2026-12-30T05:58:58Z`; analyzed duration 86,676 s (~24.08 h), 2,892 rows /
+  2,891 elapsed rows, 289 checkpoints (final `pass=true`).
+- **Result:** all 7 analyzer checks PASS — `samples` (2,892), `sample_cadence`
+  (expected 30 s, `max_gap_s=31.0`, `gap_count=0`, `missed_intervals=0`),
+  `server_alive` (alive; 3,000 idle connections, peak 3,035 threads),
+  `per_connection_memory` (**0.7264 MB/conn**, limit 1.0; peak-delta 0.9224),
+  `rss_slope` (**−3.428 MB/h**, limit 1.0, R² 0.0860, 2,881 hold points;
+  steady RSS 2,566.438 MB, baseline 387.121 MB, peak 3,154.344 MB, end
+  2,187.988 MB), `errors` 0, `timeouts` 0; sampler/server errors and query
+  cancels 0; PSS baseline 367.366 MB / peak 3,145.363 MB. Shutdown:
+  `server-stop.log` `cleanup_rc=0 stop_status=stopped signaled_pids=3`.
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/`
+  contains `README.md`, `evidence/soak-run-24h/{container-meta.json,run-meta.json,long-soak-meta.json,summary.json,samples.csv,soak-long.driver.log,checkpoints/,logs/,scripts/,server.log,server-stop.log,initdb.log,soak-launch.log,soak-driver.stdout.log}`,
+  artifact `evidence/art/BUILD_INFO.txt` / `evidence/art/bin/SHA256SUMS`, and independent local
+  `reanalysis-summary.json` from current `soak_report.py` (matches summary on
+  all keys except `generated_at`). Selected hashes are in
+  `evidence/SHA256SUMS`. VPS4 temporary soak data/artifact and temporary
+  authorized key were removed after collection.
+- **Honest limits:** one 24h 3,000-idle run on a single 2-vCPU/4-GiB cloud VPS
+  over loopback; not 72h G3, not 5k connections, not active/OLTP, no p99
+  latency, no passivated-floor or reconnect-storm measurement, no native
+  PostgreSQL 18 comparison, no multi-run variance, no HA/power-loss
+  component, no hosted CI run, and the artifact is a local dist/full build
+  rather than a signed release tarball. This does not close the 72h G3 exit
+  gate or the wide inactive-connection/load gates.
+
 ## Limitations
 
+- **Scope of this section:** these limitations apply to W45/W139/W145 and to
+  the remaining gaps after W246. W246 above is a clean 24h x86_64 3,000-idle
+  VPS result, but it does not close the 72h G3 gate, active/5k-64 release
+  soak, or multi-run/hosted CI gaps.
 - **Short runs**: 30s, 45s and 75s holds only; not 24–72h, no slow-drift or
   passivation-cycle evidence. The analyzer slope FAIL is expected on these
   windows and does not quantify long-term creep.
@@ -940,13 +1014,14 @@ cluster data dir was removed after archiving logs/artifacts.
 
 ## Recommended next steps
 
-1. **Run the long Linux soak (24–72h)** on a dedicated/awake Linux host or a
+1. **Complete the 72h G3 Linux soak** on a dedicated/awake Linux host or a
    runner with suspend detection, using the fixed harness, fresh disposable
    cluster, server `nofile >= 1048576` (or >= ~384k for 6k max_connections),
    sample interval 30–60s, and full supervisor+child process discovery; track
    phase-aware RSS/PSS slope, retained memory after disconnect and errors.
-   Keep `--max-mb-per-conn 1.0` and record the expected FAIL until floor work
-   lands (or formally revise/document the target).
+   W246 (above) already completed the clean 24h 3,000-idle x86_64 VPS leg;
+   the 72h G3 row, 5k/active legs, and multi-run/hosted CI remain open. Keep
+   `--max-mb-per-conn 1.0` unchanged.
 2. **Attack the ~2.3 MB/conn warmed floor** (currently 1.9–2.3× target):
    collect `pgrust: memctx`/census and allocator/stack breakdown at 1k vs 5k to
    explain the +0.42 MB/conn non-linearity; inspect per-thread heap/stack

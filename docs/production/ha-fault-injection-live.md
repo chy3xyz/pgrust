@@ -3,7 +3,9 @@
 Status: **lab live fault-injection evidence, not production HA**. W254 exercised
 the W247 lease gate + W248 `pgrust-ha` supervisor + W252 hardened SSH fencing
 adapter against a freshly rebuilt real 3-node etcd v3.5.37 cluster on
-VPS1/VPS2/VPS3. VPS4 (24 h soak) was not touched. pgrust HA remains
+VPS1/VPS2/VPS3. VPS4 (24 h soak) was not touched during W254; the separate
+W246 soak later completed as a clean 24 h 3,000-idle PASS (see
+`docs/production/soak-linux-results.md`). pgrust HA remains
 `production_supported=false`; native PostgreSQL 18 remains the production source
 of truth. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w254-ha-fault-injection/`.

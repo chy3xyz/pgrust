@@ -4,7 +4,8 @@ Status: **lab live hardware power-cut evidence, not production HA**. W255 ran
 the pgrust HA stack on a real Apple Silicon Mac mini (native macOS, no
 battery) as primary and a MacBook Pro as controller/sync standby, with three
 etcd containers on the controller and a lab-only operator-confirmed manual
-fence marker (no smart plug/PDU). VPS4 was not touched. pgrust HA remains
+fence marker (no smart plug/PDU). VPS4 was not touched (its separate W246
+soak later completed; see `soak-linux-results.md`). pgrust HA remains
 `production_supported=false`; native PostgreSQL 18 remains the production
 source of truth. This validates pgrust behavior on **macOS/APFS** and real
 hardware power removal, which is not equivalent to Linux production

@@ -79,7 +79,9 @@ source of truth. Evidence:
   etcd loss fault injection.
 - No systemd persistence/reboot test, no cert rotation/CRL, no HA write-load
   soak, no hosted CI. VPS4 24 h 3000-connection clean soak remained untouched
-  and running.
+  and running during W250; it later completed separately as W246 (clean 24 h
+  3,000-idle PASS, `docs/production/soak-linux-results.md`) and its temporary
+  VPS4 run data/key were removed.
 - Standby aux status reports `term=null` while only standby lease state
   (`remaining=0`) exists; this is fail-closed by design.
 - pgrust HA remains `production_supported=false`; real cloud/STONITH fencing,
