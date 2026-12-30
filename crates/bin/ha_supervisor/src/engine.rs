@@ -1,6 +1,8 @@
 //! etcd lease-backed leader election, external fence, aux unfence/promote,
 //! lease-state publication and fail-closed step-down state machine.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -45,6 +47,93 @@ pub struct LastLeader {
 fn truncate_err(s: &str) -> String {
     let cleaned: String = s.chars().filter(|c| !c.is_control()).take(300).collect();
     cleaned
+}
+
+#[derive(Default)]
+struct LeaseKeepaliveStats {
+    renewals: u64,
+    failures: u64,
+    last_ttl_seconds: Option<i64>,
+    last_error: Option<String>,
+}
+
+/// Background keepalive for the candidate acquisition lease while blocking
+/// acquisition steps run (external fence, aux unfence/promote/poll wait). It
+/// only calls `/v3/lease/keepalive` on the candidate lease id: it never writes
+/// the lease-state file, calls aux, or mutates etcd keys. The thread is always
+/// stopped and joined before failure cleanup or leader_ready publication.
+struct LeaseKeepalive {
+    term: u64,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<LeaseKeepaliveStats>>,
+}
+
+impl LeaseKeepalive {
+    fn stop(mut self) -> LeaseKeepaliveStats {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> LeaseKeepaliveStats {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        match self.handle.take() {
+            Some(handle) => handle.join().unwrap_or_else(|_| LeaseKeepaliveStats {
+                failures: 1,
+                last_error: Some("acquisition keepalive thread panicked".into()),
+                ..LeaseKeepaliveStats::default()
+            }),
+            None => LeaseKeepaliveStats::default(),
+        }
+    }
+}
+
+impl Drop for LeaseKeepalive {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+fn spawn_lease_keepalive(cfg: &Config, term: u64, lease_id: i64) -> Result<LeaseKeepalive, String> {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let thread_cfg = cfg.clone();
+    let interval = Duration::from_millis(cfg.renew_interval_ms.max(1));
+    let handle = thread::Builder::new()
+        .name(format!("pgrust-ha-acquire-{term}"))
+        .spawn(move || {
+            let mut stats = LeaseKeepaliveStats::default();
+            let mut client = match EtcdClient::from_config(&thread_cfg) {
+                Ok(client) => client,
+                Err(e) => {
+                    stats.failures = 1;
+                    stats.last_error = Some(truncate_err(&format!("client init: {e}")));
+                    return stats;
+                }
+            };
+            loop {
+                match stop_rx.recv_timeout(interval) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                match client.lease_keepalive(lease_id) {
+                    Ok(ttl) => {
+                        stats.renewals = stats.renewals.saturating_add(1);
+                        stats.last_ttl_seconds = Some(ttl);
+                    }
+                    Err(e) => {
+                        stats.failures = stats.failures.saturating_add(1);
+                        stats.last_error = Some(truncate_err(&e));
+                    }
+                }
+            }
+            stats
+        })
+        .map_err(|e| format!("spawn acquisition keepalive thread: {e}"))?;
+    Ok(LeaseKeepalive {
+        term,
+        stop_tx: Some(stop_tx),
+        handle: Some(handle),
+    })
 }
 
 fn parse_term_bytes(bytes: &[u8]) -> Result<u64, String> {
@@ -181,6 +270,7 @@ pub struct Engine {
     leader_term: u64,
     leader_epoch: u64,
     next_renew: Option<Instant>,
+    acquisition_keepalive: Option<LeaseKeepalive>,
     stopped: bool,
 }
 
@@ -220,6 +310,7 @@ impl Engine {
             leader_term: 0,
             leader_epoch: 0,
             next_renew: None,
+            acquisition_keepalive: None,
             stopped: false,
         })
     }
@@ -234,6 +325,43 @@ impl Engine {
 
     pub fn observed_term(&self) -> u64 {
         self.observed_term
+    }
+
+    fn start_acquisition_keepalive(&mut self, term: u64, lease_id: i64) {
+        self.stop_acquisition_keepalive();
+        match spawn_lease_keepalive(&self.cfg, term, lease_id) {
+            Ok(keepalive) => {
+                self.acquisition_keepalive = Some(keepalive);
+            }
+            Err(e) => {
+                self.log.warn(
+                    "acquire_keepalive_unavailable",
+                    json!({"role":"standby","term":term,"error":truncate_err(&e)}),
+                );
+            }
+        }
+    }
+
+    fn stop_acquisition_keepalive(&mut self) {
+        let Some(keepalive) = self.acquisition_keepalive.take() else {
+            return;
+        };
+        let term = keepalive.term;
+        let stats = keepalive.stop();
+        if stats.renewals == 0 && stats.failures == 0 {
+            return;
+        }
+        let mut extra = json!({
+            "role":"standby",
+            "term":term,
+            "renewals":stats.renewals,
+            "failures":stats.failures,
+            "last_ttl_seconds":stats.last_ttl_seconds,
+        });
+        if let Some(err) = stats.last_error {
+            extra["last_error"] = Value::String(err);
+        }
+        self.log.info("acquire_keepalive", extra);
     }
 
     fn term_key(&self) -> Vec<u8> {
@@ -894,6 +1022,7 @@ impl Engine {
         fence_local: bool,
         restore: bool,
     ) {
+        self.stop_acquisition_keepalive();
         let term = self.observed_term.max(new_term).max(1);
         self.observed_term = term;
         let epoch = self.epoch.max(new_term).max(term).max(1);
@@ -947,6 +1076,7 @@ impl Engine {
                 "old_term":old_term,
             }),
         );
+        self.start_acquisition_keepalive(new_term, lease_id);
         let status0 = match self.aux.status() {
             Ok(s) => s,
             Err(e) => {
@@ -1347,9 +1477,77 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        self.stop_acquisition_keepalive();
+        let final_ttl_secs = match self.etcd.lease_keepalive(lease_id) {
+            Ok(ttl) if ttl > 0 => ttl,
+            Ok(_) => {
+                self.fail_acquired(
+                    "lease_expired_before_leader_ready",
+                    new_term,
+                    lease_id,
+                    &old_last,
+                    &leader_bytes,
+                    true,
+                    true,
+                );
+                return;
+            }
+            Err(e) => {
+                self.log.warn(
+                    "lease_keepalive_failed",
+                    json!({"phase":"before_leader_ready","term":new_term,"error":truncate_err(&e)}),
+                );
+                self.fail_acquired(
+                    "lease_lost_before_leader_ready",
+                    new_term,
+                    lease_id,
+                    &old_last,
+                    &leader_bytes,
+                    true,
+                    true,
+                );
+                return;
+            }
+        };
+        match self.verify_leader_and_term(new_term, lease_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.fail_acquired(
+                    "leader_key_lost_before_leader_ready",
+                    new_term,
+                    lease_id,
+                    &old_last,
+                    &leader_bytes,
+                    true,
+                    true,
+                );
+                return;
+            }
+            Err(e) => {
+                self.log.warn(
+                    "leader_verify_failed",
+                    json!({"phase":"before_leader_ready","term":new_term,"error":truncate_err(&e)}),
+                );
+                self.fail_acquired(
+                    "leader_verify_failed",
+                    new_term,
+                    lease_id,
+                    &old_last,
+                    &leader_bytes,
+                    true,
+                    true,
+                );
+                return;
+            }
+        }
         let final_epoch = self.epoch.max(epoch_now).max(new_term).max(1);
         self.epoch = final_epoch;
-        let remaining = self.cfg.ttl_ms();
+        let remaining = u64::try_from(final_ttl_secs)
+            .ok()
+            .and_then(|s| s.checked_mul(1000))
+            .unwrap_or(self.cfg.ttl_ms())
+            .min(self.cfg.ttl_ms())
+            .max(1);
         match self.write_primary_state(new_term, final_epoch, remaining) {
             Ok(_) => {}
             Err(e) => {
@@ -1563,6 +1761,7 @@ impl Engine {
         if self.stopped {
             return;
         }
+        self.stop_acquisition_keepalive();
         self.stopped = true;
         let term = self.leader_term.max(self.observed_term).max(1);
         let epoch = self.epoch.max(self.leader_epoch).max(term).max(1);

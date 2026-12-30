@@ -67,9 +67,13 @@ initdb/psql. Native PG18 remains the production source of truth.
 - W256 is code/e2e only; W255 remains the sole real hardware power-cut cycle
   (one manual Mac mini unplug on macOS/APFS). Data-plane wall-deadline gate was
   not re-run under a real VM suspend/clock-jump fault injection.
-- Supervisor runtime keepalive during a long fence is still not implemented;
-  only the check-time liveness warning is added, and W254-style fail-closed
-  higher-term retries remain the behavior when fencing outlives the lease.
+- Supervisor runtime keepalive during a long fence was not implemented in
+  W256; only the check-time liveness warning was added, and W254-style
+  fail-closed higher-term retries remain the behavior when fencing outlives
+  the lease even with W258's acquisition keepalive if etcd renewal itself
+  fails. W258 later added acquisition-scoped background keepalive and final
+  `leader_ready` re-verification with offline fake-etcd/mock-aux tests only
+  (`docs/production/ha-acquisition-keepalive-w258.md`).
 - No new fencing provider/hardware validation, Linux filesystem power-loss,
   etcd production operations, HA soak, hosted CI or external audit; pgrust HA
   remains `production_supported=false`.
