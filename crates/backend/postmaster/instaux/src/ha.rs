@@ -175,11 +175,17 @@ pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
     if lease_ttl_ms == 0 {
         return Err("lease_ttl_ms must be > 0".into());
     }
+    if lease_ttl_ms > 3_600_000 {
+        return Err("lease_ttl_ms must be <= 3600000".into());
+    }
     let lease_remaining_ms = parse_u64("lease_remaining_ms", get("lease_remaining_ms")?)?;
     if lease_remaining_ms > lease_ttl_ms {
         return Err("lease_remaining_ms must be <= lease_ttl_ms".into());
     }
     let updated_unix_ms = parse_i64("updated_unix_ms", get("updated_unix_ms")?)?;
+    if updated_unix_ms < 0 {
+        return Err("updated_unix_ms must be >= 0".into());
+    }
     Ok(Lease {
         term,
         epoch,
@@ -295,6 +301,10 @@ impl Tracker {
         self.deadline_ms
     }
 
+    pub(crate) fn wall_deadline_ms(&self) -> i64 {
+        self.wall_deadline_ms
+    }
+
     fn status_at(&self, now: i64) -> Status {
         match &self.base {
             Base::Problem(p) => Status::Invalid(p.clone()),
@@ -353,6 +363,12 @@ impl Tracker {
                 self.base = Base::Problem(Problem::WithinMargin);
                 return self.status_at(now);
             }
+            // Adopt the parsed term/epoch for diagnostics before the wall-clock
+            // rejection so a stale primary lease reports its real term/epoch
+            // in the fence reason/status; standby remaining=0 stays rejected
+            // above without adopting a term.
+            self.term = lease.term;
+            self.epoch = lease.epoch;
             // Cross-restart / suspend freshness: `updated_unix_ms` is written by
             // the supervisor on this same host. Monotonic deadlines alone cannot
             // tell a freshly restarted process that an old lease file is stale,
@@ -374,8 +390,6 @@ impl Tracker {
                 self.base = Base::Problem(Problem::WithinMargin);
                 return self.status_at(now);
             }
-            self.term = lease.term;
-            self.epoch = lease.epoch;
             let usable = wall_remaining.saturating_sub(self.margin_ms.max(0));
             self.deadline_ms = now.saturating_add(usable);
             self.wall_deadline_ms = lease
@@ -489,17 +503,33 @@ static MONITOR: Mutex<Runtime> = Mutex::new(Runtime::new());
 
 fn publish(rt: &Runtime, status: &Status) {
     let block = status_block(status);
-    let (valid, deadline, primary_role, term, epoch) = match status {
+    let (valid, deadline, wall_deadline, primary_role, term, epoch) = match status {
         Status::Valid { term, epoch, role } => (
             true,
             rt.tracker.deadline_ms(),
+            rt.tracker.wall_deadline_ms(),
             *role == Role::Primary,
             *term,
             *epoch,
         ),
-        Status::Invalid(_) => (false, 0, false, rt.tracker.term, rt.tracker.epoch),
+        Status::Invalid(_) => (
+            false,
+            0,
+            0,
+            false,
+            rt.tracker.term,
+            rt.tracker.epoch,
+        ),
     };
-    init_small::instaux::publish_ha_lease(valid, deadline, primary_role, term, epoch, block);
+    init_small::instaux::publish_ha_lease(
+        valid,
+        deadline,
+        wall_deadline,
+        primary_role,
+        term,
+        epoch,
+        block,
+    );
 }
 
 pub(crate) fn init_from_gucs(path: &str, margin_ms: i64) -> Result<(), String> {

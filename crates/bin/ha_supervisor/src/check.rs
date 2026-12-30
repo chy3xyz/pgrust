@@ -32,6 +32,12 @@ fn check_plan(cfg: &Config) -> Vec<String> {
             "external-fencing-enabled-timeout-{}s-direct-argv",
             cfg.fencing_timeout_seconds
         ));
+        if cfg.fencing_timeout_seconds >= cfg.lease_ttl_seconds {
+            plan.push(format!(
+                "warning-fencing-timeout-{}s-may-outlive-{}s-acquisition-lease-retries-are-fail-closed",
+                cfg.fencing_timeout_seconds, cfg.lease_ttl_seconds
+            ));
+        }
     } else {
         plan.push(
             "no-external-fencing-command-configured-fail-closed-if-old-leader-must-be-fenced"
@@ -63,9 +69,12 @@ pub fn check_report_from_config(cfg: &Config, validation: &FileValidation) -> Va
         .ok()
         .filter(|s| !s.is_empty())
         .is_some();
+    let fencing_timeout_may_outlive_lease =
+        cfg.fencing_command.is_some() && cfg.fencing_timeout_seconds >= cfg.lease_ttl_seconds;
     json!({
         "schema": CHECK_SCHEMA,
         "ok": true,
+        "fencing_timeout_may_outlive_lease_ttl": fencing_timeout_may_outlive_lease,
         "cluster_id": cfg.cluster_id,
         "node_id": cfg.node_id,
         "key_prefix": cfg.key_prefix,

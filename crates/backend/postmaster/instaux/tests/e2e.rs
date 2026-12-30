@@ -1261,6 +1261,25 @@ fn lease_unix_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn write_ha_lease_updated(
+    path: &Path,
+    term: u64,
+    epoch: u64,
+    role: &str,
+    renew_seq: u64,
+    remaining_ms: u64,
+    updated_unix_ms: i64,
+) {
+    let ttl = remaining_ms.max(60_000);
+    let text = format!(
+        "schema=pgrust-ha-lease-v1\nterm={term}\nepoch={epoch}\nrole={role}\nleader=node-1\nrenew_seq={renew_seq}\nlease_ttl_ms={ttl}\nlease_remaining_ms={remaining_ms}\nupdated_unix_ms={updated_unix_ms}\n"
+    );
+    let tmp = path.with_extension(format!("tmp.{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
 fn write_ha_lease(
     path: &Path,
     term: u64,
@@ -1269,15 +1288,15 @@ fn write_ha_lease(
     renew_seq: u64,
     remaining_ms: u64,
 ) {
-    let ttl = remaining_ms.max(60_000);
-    let text = format!(
-        "schema=pgrust-ha-lease-v1\nterm={term}\nepoch={epoch}\nrole={role}\nleader=node-1\nrenew_seq={renew_seq}\nlease_ttl_ms={ttl}\nlease_remaining_ms={remaining_ms}\nupdated_unix_ms={}\n",
-        lease_unix_ms()
+    write_ha_lease_updated(
+        path,
+        term,
+        epoch,
+        role,
+        renew_seq,
+        remaining_ms,
+        lease_unix_ms(),
     );
-    let tmp = path.with_extension(format!("tmp.{}", SEQ.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&tmp, text).unwrap();
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    std::fs::rename(&tmp, path).unwrap();
 }
 
 impl Server {
@@ -1457,6 +1476,50 @@ fn ha_primary_starting_without_lease_is_fenced_until_valid_lease_and_unfence() {
     assert_eq!(code, 200, "{v}");
     s.wait_for("ready after explicit unfence", 30, ready);
     assert_eq!(s.sql("SELECT 21"), "21");
+}
+
+#[test]
+fn ha_primary_starting_with_stale_lease_is_immediately_fenced() {
+    let e = need_env!();
+    let mut s = Server::init(&e, "ha-stale");
+    let lease = s.enable_ha(100);
+    // Looks like remaining=60s in the file, but updated_unix_ms is two minutes
+    // old: a restarted process must not trust remaining_ms without wall age.
+    write_ha_lease_updated(
+        &lease,
+        3,
+        2,
+        "primary",
+        1,
+        60_000,
+        lease_unix_ms() - 120_000,
+    );
+    s.start();
+    let st = s.wait_for("primary fenced for stale lease", 60, |s| {
+        s["fenced"] == json!(true) && s["role"] == json!("primary")
+    });
+    let reason = st["fence_reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("HA lease") && reason.contains("expired"),
+        "{st}"
+    );
+    assert!(
+        reason.contains("term=3") && reason.contains("epoch=2"),
+        "stale lease should report its parsed term/epoch: {st}"
+    );
+    let err = s
+        .psql("postgres", s.dir.to_str().unwrap(), None, "SELECT 1")
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
+    let err = s
+        .psql(
+            "postgres",
+            s.dir.to_str().unwrap(),
+            None,
+            "INSERT INTO ha_stale_t VALUES (1)",
+        )
+        .unwrap_err();
+    assert!(err.contains("the database system is fenced"), "{err}");
 }
 
 #[test]

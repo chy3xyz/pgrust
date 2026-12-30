@@ -332,6 +332,18 @@ No SI or safety-integrity claim is made.
   authenticated client smoke of the committed `EtcdClient`; automated tests are
   offline against a fake etcd server with the observed shapes.
 
+## W256: fencing/lease liveness note and pre-update cleanup
+
+- `pgrust-ha check` now reports `fencing_timeout_may_outlive_lease_ttl` and
+  adds a plan warning when `fencing_timeout_seconds >= lease_ttl_seconds`:
+  a slow fence can outlive the acquisition lease (safety remains fail-closed
+  higher-term retries, but liveness suffers). Runtime background keepalive
+  during a blocking fence is not yet implemented.
+- Acquisition failure paths before `record_last_leader` (pre-update aux,
+  local-primary, keepalive/verify failures) no longer attempt a redundant
+  `last_leader` restore CAS (`restore=false`); pre-update `last_leader` is
+  unchanged after the W254 ordering fix. Post-update failures still restore.
+
 ## Honest limitations / remaining gaps
 
 - Not production-supported (`production_supported=false`); W250 and W254 did

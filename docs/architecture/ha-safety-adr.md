@@ -61,9 +61,11 @@ provider + in-tree pgrust lease/fencing enforcement**:
    freshness against `updated_unix_ms` (future >1 s invalid; age >= remaining
    expired; subtract age), converts the effective remaining time into a local
    monotonic deadline minus `pgrust.ha_lease_safety_margin_ms`, checks a wall
-   deadline on unchanged content (frozen/suspended monotonic clocks), and
-   fences the local primary when the lease is missing, malformed, expired,
-   within the safety margin, from a stale term, or says `role=standby`.
+   deadline on unchanged content (frozen/suspended monotonic clocks), publishes
+   both deadlines to the data-plane gate so admission/statement/commit checks
+   evaluate both clocks (W256), and fences the local primary when the lease is
+   missing, malformed, expired, within the safety margin, from a stale term, or
+   says `role=standby`.
    Session admission, statement entry, and `CommitTransaction`/
    `PrepareTransaction` gates check the lease so a delayed `SIGTERM` cannot
    allow a stale commit after expiry. Fencing is sticky; renewal never
