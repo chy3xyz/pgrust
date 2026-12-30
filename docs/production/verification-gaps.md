@@ -5258,3 +5258,77 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   rebuild (VPS1 supervisor log retained); Scenario A probe script failed due
   transient SSH setup timeout so only direct fenced write timestamp captured;
   pgrust HA remains `production_supported=false`; native PG18 source of truth.
+
+## W255 update (2026-12-30): real macOS hardware power-loss lab + stale-lease restart safety fix
+
+- **Delivered / realized:** native macOS arm64 pgrust debug build from
+  `main = 3bb81cf` (Homebrew OpenSSL4 dylibs copied to `bin/lib` with
+  `install_name_tool` `@loader_path` + ad-hoc `codesign`), running on a real
+  Mac mini (`192.168.31.150`, Mac16,10 Apple M4 10c/16GB, macOS 27.2.1, no
+  battery); controller MacBook Pro (battery) ran three `quay.io/coreos/etcd:v3.5.37`
+  arm64 Docker containers (ports 2379/2381/2383, TLS/mTLS + auth/RBAC),
+  pgrust sync standby, client/writer, and a lab-only operator-attested
+  manual-confirm fence provider (no smart plug/PDU; `--marker`/`--node`, 80 s
+  wait inside 90 s supervisor fence timeout, 30 s lease TTL/3 s renew/6 s
+  request). Mac mini ad-hoc binaries got outbound LAN `No route to host (65)`
+  (system python/curl/nc worked), so etcd and replication traffic used
+  controller→Mac mini SSH loopback tunnels (re-established after reboot).
+  Unrelated pre-existing Homebrew PostgreSQL service on Mac mini untouched.
+- **Power-cut cycle 1:** before cut Mac mini primary term 23 timeline 2,
+  controller `streaming|quorum`, writer acked seq 2..1091 (seed row 1; two
+  pre-cut transient seq 1084 timeout retries succeeded). User physically
+  unplugged/power-button-off the Mac mini (no graceful shutdown); writer
+  seq 1092 failed continuously (timeout/refused), no post-cut ack. Operator
+  marker @`unix_ms=1798601895586`; controller supervisor acquired term 24
+  `old_leader=mac-mini old_term=23` @`1798601900809`, `fence_old_leader
+  confirmed` @`1798601901112`, `leader_ready epoch=24 term=24`
+  @`1798601901387`; pgrust selected timeline 3, ready 11:38:21.427 CST; rows
+  `count=1107 min=1 max=1107`, missing in `1..1091` = 0; post-promote writer2
+  acked 1092..1107 with 0 fails; etcd `term=24` leader/last_leader controller
+  term 24. RPO 0 for the 1091 acked pre-cut rows (small synchronous fixture).
+- **Recovery / checksum:** after user re-powered Mac mini, no pgrust
+  auto-started; stale `postmaster.pid` (dead PID 86437) and `pg_controldata`
+  state `in production`; `pg_checksums --check` refused `cluster must be shut
+  down`; old pgrust crashed-recovered WAL and cleanly stopped; offline
+  `pg_checksums --check` **955 files / 2844 blocks / 0 bad**; old data
+  `count=1091 max=1091` timeline 2, no unacked/new-primary rows 1092–1107.
+- **Safety bug + fix (stale lease after crash restart):** pre-fix pgrust
+  started alone on locked-stale `lease.state` (`term=23 role=primary
+  remaining=30000 updated_unix_ms=1798601871193`, aux state `fenced 0`) while
+  controller was term 24 primary: it accepted a client connection, returned
+  `count=1091 max=1091`, and allowed `BEGIN; INSERT ...; ROLLBACK;`
+  (rolled back) — a real split-brain write window because local monotonic
+  deadline ignored `updated_unix_ms` after clock reset. Fixed
+  `instaux/src/ha.rs` + `shared.rs`: wall-clock `updated_unix_ms` check
+  (future >1 s invalid, age >= remaining Expired, subtract age from remaining
+  before deriving monotonic deadline; wall deadline checked on unchanged
+  content for frozen/suspended monotonic clocks); added unit test
+  `ha_tracker_wall_clock_rejects_stale_future_and_suspend_leases`;
+  `instaux` lib **26 passed / 0 failed**, `init_small` lib **22 passed**,
+  clippy lib `-D warnings`/fmt clean. Rebuilt/uploaded fixed macOS postgres;
+  same stale lease startup logged `instance aux: fenced by HA lease monitor:
+  HA lease expired (term=0 epoch=0)`, persisted aux `fenced 1`, rejected both
+  read and write with `FATAL: the database system is fenced`; checksums again
+  0 bad.
+- **Rejoin:** old PGDATA preserved as `pgdata-powerloss-old`; fresh
+  `pg_basebackup` from controller timeline 3 transferred to Mac mini; fixed
+  pgrust started as hot standby streaming timeline 3, rows `1107|1107`; write
+  rejected `read-only transaction`; aux `role=standby fenced=false term=null
+  timeline=3`; supervisor observed term 24 leader controller, lease standby
+  term 24 leader controller remaining 0; negative `POST /v1/promote
+  expected_term=24` HTTP 409 `term_mismatch`; controller remained primary
+  term 24 timeline 3.
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w255-macos-powerloss/`
+  (sanitized logs/configs; no secrets); doc
+  `docs/production/ha-macos-powerloss-live.md`; updated
+  `docs/runbooks/{operations,replication-failover}.md`, HA ADR,
+  `docs/production/ha-qualification-checklist.md`, GOALS/README/root README.
+- **Honest limits:** one manual power-cut cycle only (no checkpoint/large-DB/
+  stress matrix); no smart plug/PDU/BMC/IPMI/Redfish/cloud STONITH (manual
+  marker is operator-attested, not production fencing); macOS/APFS native
+  filesystem not Linux production FS; debug build + manual OpenSSL dylib
+  patch; all three etcd containers on one controller host; Mac mini
+  local-network permission workaround; no hardware watchdog, packet
+  loss/clock skew, cert rotation/CRL, HA load soak, hosted CI or external
+  audit; pgrust HA remains `production_supported=false`; native PG18 source of
+  truth.

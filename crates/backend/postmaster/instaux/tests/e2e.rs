@@ -1590,14 +1590,20 @@ fn metrics_endpoint_exposes_prometheus_text_read_only_over_mtls() {
         assert_eq!(prom_value(&body, "pgrust_instance_aux_ready"), "1");
         assert_eq!(prom_value(&body, "pgrust_instance_aux_fenced"), "0");
         assert_eq!(prom_value(&body, "pgrust_instance_aux_crash_restart"), "0");
-        assert_eq!(prom_value(&body, "pgrust_instance_aux_probe_startup_ok"), "1");
+        assert_eq!(
+            prom_value(&body, "pgrust_instance_aux_probe_startup_ok"),
+            "1"
+        );
         assert_eq!(prom_value(&body, "pgrust_instance_aux_probe_live_ok"), "1");
         assert_eq!(
             prom_value(&body, r#"pgrust_instance_aux_role_info{role="primary"}"#),
             "1"
         );
         assert_eq!(
-            prom_value(&body, r#"pgrust_instance_aux_server_state_info{server_state="run"}"#),
+            prom_value(
+                &body,
+                r#"pgrust_instance_aux_server_state_info{server_state="run"}"#
+            ),
             "1"
         );
         assert_eq!(
@@ -1607,19 +1613,49 @@ fn metrics_endpoint_exposes_prometheus_text_read_only_over_mtls() {
             ),
             "1"
         );
-        assert!(prom_value(&body, "pgrust_instance_aux_timeline").parse::<u64>().unwrap() >= 1);
-        assert!(prom_value(&body, "pgrust_instance_aux_sample_age_ms").parse::<i64>().unwrap() >= 0);
-        assert!(prom_value(&body, "pgrust_instance_aux_disk_data_total_bytes").parse::<u64>().unwrap() > 0);
-        assert!(prom_value(&body, "pgrust_instance_aux_disk_wal_total_bytes").parse::<u64>().unwrap() > 0);
-        assert!(prom_value(&body, "pgrust_instance_aux_wal_budget_bytes").parse::<u64>().unwrap() > 0);
-        assert!(prom_value(&body, "pgrust_instance_aux_connections_max").parse::<i64>().unwrap() > 0);
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_timeline")
+                .parse::<u64>()
+                .unwrap()
+                >= 1
+        );
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_sample_age_ms")
+                .parse::<i64>()
+                .unwrap()
+                >= 0
+        );
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_disk_data_total_bytes")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_disk_wal_total_bytes")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_wal_budget_bytes")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            prom_value(&body, "pgrust_instance_aux_connections_max")
+                .parse::<i64>()
+                .unwrap()
+                > 0
+        );
         assert!(
             prom_value(
                 &body,
                 r#"pgrust_instance_aux_tls_not_after_timestamp_seconds{cert="aux"}"#
             )
             .parse::<i64>()
-                .unwrap()
+            .unwrap()
                 > 0
         );
         assert!(

@@ -470,6 +470,8 @@ fn lease_text(
     )
 }
 
+const TEST_WALL_MS: i64 = 1_700_000_000_000;
+
 fn valid_lease(term: u64, epoch: u64, role: &str, renew_seq: u64, remaining: u64) -> Vec<u8> {
     lease_text(
         "pgrust-ha-lease-v1",
@@ -539,7 +541,11 @@ fn ha_lease_parser_accepts_contract_and_rejects_bad_schema() {
 #[test]
 fn ha_tracker_deadline_renewal_and_expiry() {
     let mut t = crate::ha::Tracker::new(100);
-    let s = t.poll(1000, Ok(valid_lease(1, 1, "primary", 1, 1000)));
+    let s = t.poll(
+        1000,
+        TEST_WALL_MS,
+        Ok(valid_lease(1, 1, "primary", 1, 1000)),
+    );
     assert_eq!(
         s,
         crate::ha::Status::Valid {
@@ -553,17 +559,25 @@ fn ha_tracker_deadline_renewal_and_expiry() {
     assert_eq!(t.tracked_epoch(), 1);
 
     // Same content does not renew the deadline.
-    let s = t.poll(1800, Ok(valid_lease(1, 1, "primary", 1, 1000)));
+    let s = t.poll(
+        1800,
+        TEST_WALL_MS,
+        Ok(valid_lease(1, 1, "primary", 1, 1000)),
+    );
     assert!(matches!(s, crate::ha::Status::Valid { .. }));
     assert_eq!(t.deadline_ms(), 1900);
 
     // New content (renew_seq change) refreshes the deadline.
-    let s = t.poll(1800, Ok(valid_lease(1, 1, "primary", 2, 1000)));
+    let s = t.poll(
+        1800,
+        TEST_WALL_MS,
+        Ok(valid_lease(1, 1, "primary", 2, 1000)),
+    );
     assert!(matches!(s, crate::ha::Status::Valid { .. }));
     assert_eq!(t.deadline_ms(), 2700);
 
     // Higher term/epoch updates stored values and deadline.
-    let s = t.poll(2500, Ok(valid_lease(2, 2, "primary", 3, 500)));
+    let s = t.poll(2500, TEST_WALL_MS, Ok(valid_lease(2, 2, "primary", 3, 500)));
     assert_eq!(
         s,
         crate::ha::Status::Valid {
@@ -577,16 +591,65 @@ fn ha_tracker_deadline_renewal_and_expiry() {
     assert_eq!(t.tracked_epoch(), 2);
 
     assert!(matches!(
-        t.poll(2899, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        t.poll(2899, TEST_WALL_MS, Ok(valid_lease(2, 2, "primary", 3, 500))),
         crate::ha::Status::Valid { .. }
     ));
     assert_eq!(
-        t.poll(2900, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        t.poll(2900, TEST_WALL_MS, Ok(valid_lease(2, 2, "primary", 3, 500))),
         crate::ha::Status::Invalid(crate::ha::Problem::Expired)
     );
     // Once the deadline passes, unchanged content stays expired.
     assert_eq!(
-        t.poll(4000, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        t.poll(4000, TEST_WALL_MS, Ok(valid_lease(2, 2, "primary", 3, 500))),
+        crate::ha::Status::Invalid(crate::ha::Problem::Expired)
+    );
+}
+
+#[test]
+fn ha_tracker_wall_clock_rejects_stale_future_and_suspend_leases() {
+    // A lease file left on disk after power loss / long downtime is still
+    // "remaining=ttl" in its own text, but its updated_unix_ms is old. On a
+    // restarted process (monotonic clock reset) it must be expired immediately.
+    let mut t = crate::ha::Tracker::new(100);
+    let bytes = valid_lease(5, 3, "primary", 1, 5000);
+    assert_eq!(
+        t.poll(1000, TEST_WALL_MS + 5000, Ok(bytes.clone())),
+        crate::ha::Status::Invalid(crate::ha::Problem::Expired)
+    );
+
+    // Partial wall-clock age reduces the local monotonic deadline.
+    let mut t2 = crate::ha::Tracker::new(100);
+    assert_eq!(
+        t2.poll(1000, TEST_WALL_MS + 1000, Ok(bytes.clone())),
+        crate::ha::Status::Valid {
+            term: 5,
+            epoch: 3,
+            role: crate::ha::Role::Primary
+        }
+    );
+    assert_eq!(
+        t2.deadline_ms(),
+        4900,
+        "1000 + (5000 - 1000 age - 100 margin)"
+    );
+
+    // A timestamp far in the future is refused fail-closed.
+    let mut t3 = crate::ha::Tracker::new(100);
+    assert!(matches!(
+        t3.poll(1000, TEST_WALL_MS - 2000, Ok(bytes.clone())),
+        crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
+    ));
+
+    // Unchanged content cannot outlive its wall deadline even if the
+    // monotonic clock is frozen/slow (VM suspend): first poll valid, second
+    // poll with wall past updated+remaining-margin must expire.
+    let mut t4 = crate::ha::Tracker::new(100);
+    assert!(matches!(
+        t4.poll(1000, TEST_WALL_MS + 100, Ok(bytes.clone())),
+        crate::ha::Status::Valid { .. }
+    ));
+    assert_eq!(
+        t4.poll(1100, TEST_WALL_MS + 5000, Ok(bytes)),
         crate::ha::Status::Invalid(crate::ha::Problem::Expired)
     );
 }
@@ -595,7 +658,7 @@ fn ha_tracker_deadline_renewal_and_expiry() {
 fn ha_tracker_margin_stale_missing_invalid_and_role_fence_policy() {
     let mut t = crate::ha::Tracker::new(500);
     assert_eq!(
-        t.poll(100, Ok(valid_lease(5, 2, "primary", 1, 1000))),
+        t.poll(100, TEST_WALL_MS, Ok(valid_lease(5, 2, "primary", 1, 1000))),
         crate::ha::Status::Valid {
             term: 5,
             epoch: 2,
@@ -606,33 +669,37 @@ fn ha_tracker_margin_stale_missing_invalid_and_role_fence_policy() {
 
     // Renewal at or below the safety margin is invalid immediately.
     assert_eq!(
-        t.poll(150, Ok(valid_lease(5, 2, "primary", 2, 500))),
+        t.poll(150, TEST_WALL_MS, Ok(valid_lease(5, 2, "primary", 2, 500))),
         crate::ha::Status::Invalid(crate::ha::Problem::WithinMargin)
     );
     // Lower term is stale and does not replace the stored term/deadline.
     assert_eq!(
-        t.poll(160, Ok(valid_lease(4, 3, "primary", 3, 1000))),
+        t.poll(160, TEST_WALL_MS, Ok(valid_lease(4, 3, "primary", 3, 1000))),
         crate::ha::Status::Invalid(crate::ha::Problem::TermStale { term: 4, stored: 5 })
     );
     assert_eq!(t.tracked_term(), Some(5));
     assert_eq!(t.tracked_epoch(), 2);
     // Missing and invalid/unreadable files invalidate immediately.
     assert_eq!(
-        t.poll(170, Err(crate::ha::ReadError::Missing)),
+        t.poll(170, TEST_WALL_MS, Err(crate::ha::ReadError::Missing)),
         crate::ha::Status::Invalid(crate::ha::Problem::Missing)
     );
     assert!(matches!(
-        t.poll(180, Err(crate::ha::ReadError::Io("permissions".into()))),
+        t.poll(
+            180,
+            TEST_WALL_MS,
+            Err(crate::ha::ReadError::Io("permissions".into()))
+        ),
         crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
     ));
     assert!(matches!(
-        t.poll(190, Ok(b"schema=bad\n".to_vec())),
+        t.poll(190, TEST_WALL_MS, Ok(b"schema=bad\n".to_vec())),
         crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
     ));
 
     // A valid renewal supersedes and refreshes.
     assert_eq!(
-        t.poll(200, Ok(valid_lease(6, 3, "primary", 4, 2000))),
+        t.poll(200, TEST_WALL_MS, Ok(valid_lease(6, 3, "primary", 4, 2000))),
         crate::ha::Status::Valid {
             term: 6,
             epoch: 3,
@@ -643,13 +710,13 @@ fn ha_tracker_margin_stale_missing_invalid_and_role_fence_policy() {
     assert_eq!(t.tracked_epoch(), 3);
 
     // role=standby remaining=0 is the supervisor's invalidation write.
-    let standby_zero = t.poll(300, Ok(valid_lease(6, 3, "standby", 5, 0)));
+    let standby_zero = t.poll(300, TEST_WALL_MS, Ok(valid_lease(6, 3, "standby", 5, 0)));
     assert_eq!(
         standby_zero,
         crate::ha::Status::Invalid(crate::ha::Problem::WithinMargin)
     );
 
-    let standby = t.poll(310, Ok(valid_lease(7, 4, "standby", 6, 5000)));
+    let standby = t.poll(310, TEST_WALL_MS, Ok(valid_lease(7, 4, "standby", 6, 5000)));
     assert_eq!(
         standby,
         crate::ha::Status::Valid {
@@ -771,7 +838,7 @@ fn ha_runtime_status_and_promote_precheck_use_fresh_lease() {
             seq,
             60_000,
             remaining,
-            1_700_000_000_000,
+            crate::shared::wall_ms(),
         )
         .into_bytes()
     };
@@ -908,7 +975,10 @@ fn metrics_endpoint_renders_prometheus_text_for_fixture() {
 
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_up"), "1");
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_ready"), "1");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_probe_startup_ok"), "1");
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_probe_startup_ok"),
+        "1"
+    );
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_probe_live_ok"), "1");
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_fenced"), "0");
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_crash_restart"), "0");
@@ -917,7 +987,10 @@ fn metrics_endpoint_renders_prometheus_text_for_fixture() {
         "1"
     );
     assert_eq!(
-        prom_sample(&text, r#"pgrust_instance_aux_server_state_info{server_state="run"}"#),
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_server_state_info{server_state="run"}"#
+        ),
         "1"
     );
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_epoch"), "7");
@@ -929,36 +1002,64 @@ fn metrics_endpoint_renders_prometheus_text_for_fixture() {
         "1"
     );
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_timeline"), "2");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_sample_age_ms"), "100");
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_sample_age_ms"),
+        "100"
+    );
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_liveness_seq"), "42");
     assert_eq!(
-        prom_sample(&text, r#"pgrust_instance_aux_liveness_source_info{source="local"}"#),
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_liveness_source_info{source="local"}"#
+        ),
         "1"
     );
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_term"), "5");
     assert_eq!(prom_sample(&text, "pgrust_instance_aux_write_wedged"), "0");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_liveness_commit_age_ms"), "300");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_wal_budget_bytes"), "1073741824");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_connections_current"), "3");
-    assert_eq!(prom_sample(&text, "pgrust_instance_aux_connections_max"), "100");
     assert_eq!(
-        prom_sample(&text, "pgrust_instance_aux_disk_data_total_bytes").parse::<u64>().unwrap(),
+        prom_sample(&text, "pgrust_instance_aux_liveness_commit_age_ms"),
+        "300"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_wal_budget_bytes"),
+        "1073741824"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_connections_current"),
+        "3"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_connections_max"),
+        "100"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_data_total_bytes")
+            .parse::<u64>()
+            .unwrap(),
         100u64 << 30
     );
     assert_eq!(
-        prom_sample(&text, "pgrust_instance_aux_disk_data_avail_bytes").parse::<u64>().unwrap(),
+        prom_sample(&text, "pgrust_instance_aux_disk_data_avail_bytes")
+            .parse::<u64>()
+            .unwrap(),
         60u64 << 30
     );
     assert_eq!(
-        prom_sample(&text, "pgrust_instance_aux_disk_data_used_bytes").parse::<u64>().unwrap(),
+        prom_sample(&text, "pgrust_instance_aux_disk_data_used_bytes")
+            .parse::<u64>()
+            .unwrap(),
         40u64 << 30
     );
     assert_eq!(
-        prom_sample(&text, "pgrust_instance_aux_disk_wal_total_bytes").parse::<u64>().unwrap(),
+        prom_sample(&text, "pgrust_instance_aux_disk_wal_total_bytes")
+            .parse::<u64>()
+            .unwrap(),
         20u64 << 30
     );
     assert_eq!(
-        prom_sample(&text, "pgrust_instance_aux_disk_wal_used_bytes").parse::<u64>().unwrap(),
+        prom_sample(&text, "pgrust_instance_aux_disk_wal_used_bytes")
+            .parse::<u64>()
+            .unwrap(),
         1u64 << 30
     );
     assert_eq!(
@@ -1077,7 +1178,11 @@ fn metrics_route_is_read_only_get_and_keeps_content_type() {
         let denied = crate::api::handle(&req(method), &["pfd".into()]);
         assert_eq!(denied.status, 405, "{method}");
         assert_eq!(denied.content_type, crate::http::JSON_CONTENT_TYPE);
-        assert!(denied.body.contains("method_not_allowed"), "{method}: {}", denied.body);
+        assert!(
+            denied.body.contains("method_not_allowed"),
+            "{method}: {}",
+            denied.body
+        );
         method_denied = Some(denied);
     }
     assert!(pgsync::lock(&crate::shared::SHARED.jobs).pending.is_none());
@@ -1092,7 +1197,9 @@ fn metrics_route_is_read_only_get_and_keeps_content_type() {
     );
     assert_eq!(status.status, 200);
     assert_eq!(status.content_type, crate::http::JSON_CONTENT_TYPE);
-    assert!(status.body.starts_with("{\"schema\":\"pgrust.instance_aux.status/v1\""));
+    assert!(status
+        .body
+        .starts_with("{\"schema\":\"pgrust.instance_aux.status/v1\""));
 
     let mut wire = Vec::new();
     crate::http::write_response(&mut wire, &method_denied.unwrap()).unwrap();
@@ -1105,7 +1212,11 @@ fn metrics_route_is_read_only_get_and_keeps_content_type() {
         "{wire}"
     );
     let mut wire = Vec::new();
-    crate::http::write_response(&mut wire, &crate::http::Response::metrics(200, "# HELP x y\n".into())).unwrap();
+    crate::http::write_response(
+        &mut wire,
+        &crate::http::Response::metrics(200, "# HELP x y\n".into()),
+    )
+    .unwrap();
     let wire = String::from_utf8(wire).unwrap();
     assert!(
         wire.contains(&format!(

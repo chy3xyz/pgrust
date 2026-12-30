@@ -264,6 +264,7 @@ pub(crate) struct Tracker {
     term: u64,
     epoch: u64,
     deadline_ms: i64,
+    wall_deadline_ms: i64,
     last_content: Option<Lease>,
     base: Base,
 }
@@ -275,6 +276,7 @@ impl Tracker {
             term: 0,
             epoch: 0,
             deadline_ms: 0,
+            wall_deadline_ms: 0,
             last_content: None,
             base: Base::Problem(Problem::Missing),
         }
@@ -314,7 +316,12 @@ impl Tracker {
         }
     }
 
-    pub(crate) fn poll(&mut self, now: i64, read: Result<Vec<u8>, ReadError>) -> Status {
+    pub(crate) fn poll(
+        &mut self,
+        now: i64,
+        now_wall_ms: i64,
+        read: Result<Vec<u8>, ReadError>,
+    ) -> Status {
         let lease = match read {
             Ok(bytes) => match parse_lease(&bytes) {
                 Ok(lease) => lease,
@@ -346,10 +353,35 @@ impl Tracker {
                 self.base = Base::Problem(Problem::WithinMargin);
                 return self.status_at(now);
             }
+            // Cross-restart / suspend freshness: `updated_unix_ms` is written by
+            // the supervisor on this same host. Monotonic deadlines alone cannot
+            // tell a freshly restarted process that an old lease file is stale,
+            // so reject future timestamps and subtract wall-clock age from the
+            // remaining lease before deriving the local monotonic deadline.
+            if lease.updated_unix_ms > now_wall_ms.saturating_add(1_000) {
+                self.base = Base::Problem(Problem::Invalid(
+                    "updated_unix_ms is in the future".to_string(),
+                ));
+                return self.status_at(now);
+            }
+            let age_ms = now_wall_ms.saturating_sub(lease.updated_unix_ms).max(0);
+            if age_ms >= lease.lease_remaining_ms as i64 {
+                self.base = Base::Problem(Problem::Expired);
+                return self.status_at(now);
+            }
+            let wall_remaining = (lease.lease_remaining_ms as i64).saturating_sub(age_ms);
+            if wall_remaining <= self.margin_ms.max(0) {
+                self.base = Base::Problem(Problem::WithinMargin);
+                return self.status_at(now);
+            }
             self.term = lease.term;
             self.epoch = lease.epoch;
-            let usable = (lease.lease_remaining_ms as i64).saturating_sub(self.margin_ms.max(0));
+            let usable = wall_remaining.saturating_sub(self.margin_ms.max(0));
             self.deadline_ms = now.saturating_add(usable);
+            self.wall_deadline_ms = lease
+                .updated_unix_ms
+                .saturating_add(lease.lease_remaining_ms as i64)
+                .saturating_sub(self.margin_ms.max(0));
             self.base = Base::Valid;
         } else {
             if lease.term < self.term {
@@ -370,6 +402,14 @@ impl Tracker {
                 // The exact last-seen content returned after a transient missing/invalid read:
                 // it is not a renewal, so the existing deadline is not extended.
                 self.base = Base::Valid;
+            }
+            // Wall clock expiry also catches a stopped/frozen monotonic clock
+            // (e.g. VM suspend) without renewing the deadline.
+            if matches!(self.base, Base::Valid)
+                && self.wall_deadline_ms > 0
+                && now_wall_ms >= self.wall_deadline_ms
+            {
+                self.base = Base::Problem(Problem::Expired);
             }
         }
         self.status_at(now)
@@ -476,7 +516,7 @@ pub(crate) fn init_from_gucs(path: &str, margin_ms: i64) -> Result<(), String> {
     init_small::instaux::set_ha_configured(true);
     let now = crate::shared::now_ms();
     let read = read_lease_file(&rt.path);
-    let status = rt.tracker.poll(now, read);
+    let status = rt.tracker.poll(now, crate::shared::wall_ms(), read);
     publish(&rt, &status);
     Ok(())
 }
@@ -502,7 +542,7 @@ pub(crate) fn tick(now: i64, local_primary: bool) -> Option<String> {
         return None;
     }
     let read = read_lease_file(&rt.path);
-    let status = rt.tracker.poll(now, read);
+    let status = rt.tracker.poll(now, crate::shared::wall_ms(), read);
     publish(&rt, &status);
     let term = rt.tracker.term;
     let epoch = rt.tracker.epoch;
@@ -517,7 +557,7 @@ pub(crate) fn promote_check(expected_term: Option<u64>) -> Result<(), String> {
     }
     let now = crate::shared::now_ms();
     let read = read_lease_file(&rt.path);
-    let status = rt.tracker.poll(now, read);
+    let status = rt.tracker.poll(now, crate::shared::wall_ms(), read);
     publish(&rt, &status);
     let term = rt.tracker.term;
     let epoch = rt.tracker.epoch;

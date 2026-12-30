@@ -57,8 +57,11 @@ provider + in-tree pgrust lease/fencing enforcement**:
    (W252). The W250 lab used an ad-hoc SSH `pkill postgres` helper and is not a
    production fencing mechanism.
 4. **pgrust data plane** (`crates/backend/postmaster/instaux/src/ha.rs`,
-   W247) reads the lease file on each aux tick, converts `lease_remaining_ms`
-   into a local monotonic deadline minus `pgrust.ha_lease_safety_margin_ms`, and
+   W247/W255) reads the lease file on each aux tick, validates wall-clock
+   freshness against `updated_unix_ms` (future >1 s invalid; age >= remaining
+   expired; subtract age), converts the effective remaining time into a local
+   monotonic deadline minus `pgrust.ha_lease_safety_margin_ms`, checks a wall
+   deadline on unchanged content (frozen/suspended monotonic clocks), and
    fences the local primary when the lease is missing, malformed, expired,
    within the safety margin, from a stale term, or says `role=standby`.
    Session admission, statement entry, and `CommitTransaction`/
@@ -107,9 +110,14 @@ Definitions:
 Invariants:
 
 - **S1 (lease liveness bound).** A primary treats its writes as allowed only
-  until `last_lease_poll + lease_remaining_ms - safety_margin` on its local
-  monotonic clock. A static lease file does not extend the deadline; only new
-  content with a non-decreasing term and remaining time above the margin does.
+  until the smaller of its local monotonic deadline
+  (`last_lease_poll + effective_remaining_ms - safety_margin`, where effective
+  remaining subtracts wall-clock age since `updated_unix_ms`) and the wall
+  deadline (`updated_unix_ms + remaining_ms - safety_margin`). A stale file
+  from before restart/power loss is expired immediately (W255), future
+  timestamps fail closed, a static lease file does not extend the deadline,
+  and only new content with a non-decreasing term and remaining time above the
+  margin does.
 - **S2 (no auto-unfence).** Any stale/invalid/missing/expired/standby lease
   transition on a primary sets the sticky fenced state and terminates sessions;
   renewal cannot clear it. A primary that starts without a valid lease fences

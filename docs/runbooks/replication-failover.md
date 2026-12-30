@@ -1548,7 +1548,9 @@ the following remain **NEEDS-VERIFICATION** (not claims):
 - **W247 built-in HA lease fencing (code + offline/e2e tests only):**
   `pgrust.ha_lease_file` + `pgrust.ha_lease_safety_margin_ms` enforce a
   supervisor-written `pgrust-ha-lease-v1` lease file: aux polling (<=100ms),
-  monotonic deadline with safety margin, fail-closed parse/permissions
+  monotonic deadline with safety margin plus W255 wall-clock freshness
+  (`updated_unix_ms` age/future check; stale file after crash-restart is
+  expired immediately), fail-closed parse/permissions
   (regular non-symlink owner-only 0600), primary fencing on missing/invalid/
   expired/stale/standby lease (persisted `fenced`, SIGTERM sessions, write-
   gate rejection at statement entry and xact commit/prepare with SQLSTATE

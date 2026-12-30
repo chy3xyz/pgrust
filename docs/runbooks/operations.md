@@ -933,11 +933,18 @@ updated_unix_ms=<i64>
 ```
 
 The aux monitor polls the file every <=100ms. A new valid content with
-`term >= stored_term` and `remaining_ms > margin` refreshes the monotonic
-deadline and updates stored term/epoch; unchanged content does not extend the
+`term >= stored_term`, `remaining_ms > margin`, and a fresh wall-clock
+timestamp refreshes the monotonic deadline and updates stored term/epoch;
+wall-clock age (`now_unix_ms - updated_unix_ms`) is subtracted from
+`remaining_ms` before deriving the deadline, a timestamp >1 s in the future is
+invalid, and `age >= remaining_ms` is expired immediately (W255 crash-restart
+fix: a stale lease file left after power loss is not trusted for its old
+`remaining_ms` when the process restarts with a reset monotonic clock). A wall
+deadline is also checked on unchanged content so a frozen/suspended monotonic
+clock cannot extend the lease; unchanged content otherwise does not extend the
 deadline. Missing/invalid/unreadable files, `term < stored_term`,
-`remaining_ms <= margin`, deadline expiry, or a `role=standby` lease on a local
-primary mark the primary invalid and fence it: `fenced=true` is set and
+`remaining_ms <= margin`, wall expiry, monotonic deadline expiry, or a
+`role=standby` lease on a local primary mark the primary invalid and fence it: `fenced=true` is set and
 persisted in `pgrust_instance_aux.state` (with the HA reason), existing
 client/walsender sessions get SIGTERM, and new connections, statements, and
 commit/prepare paths are rejected with SQLSTATE `57P03` and a message

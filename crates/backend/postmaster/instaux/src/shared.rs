@@ -71,6 +71,10 @@ pub(crate) fn now_ms() -> i64 {
     pg_clock::mono_ms()
 }
 
+pub(crate) fn wall_ms() -> i64 {
+    pg_clock::wall_us().div_euclid(1_000)
+}
+
 /// Called by the postmaster on every PMState change; `state` is the PMState
 /// discriminant (PM_STATE_NAMES order).
 pub fn note_pm_state(state: u8, fatal_error: bool) {

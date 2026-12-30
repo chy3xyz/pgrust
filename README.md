@@ -918,6 +918,28 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   **Not production_supported:** lab SSH process fence (not BMC/IPMI/Redfish/
   cloud STONITH), shared 3-VPS placement, no hardware watchdog/power-loss/
   disk-loss/restore/cert rotation/CRL/clock-skew/HA load soak/hosted CI.
+- Real macOS hardware power-loss HA lab (W255, 2026-12-30): Apple Mac mini
+  (M4/16 GB, macOS 27.2.1, no battery) ran native macOS pgrust primary with a
+  sync standby on a MacBook Pro controller plus three arm64 etcd v3.5.37
+  Docker containers and a lab-only operator-confirmed manual fence marker (no
+  smart plug). A real unplug/power-button cut while syncing acked seq 2..1091
+  failed over: controller acquired term 24, fence confirmed, promoted timeline
+  3; rows 1..1107 intact (missing 0), sync-acked RPO 0; etcd term 24. Reboot
+  recovery passed offline `pg_checksums --check` 955 files/2844 blocks/0 bad
+  and old data held 1091 rows. The drill exposed a real stale-lease restart
+  safety bug (pre-fix binary trusted an old lease file for ~30 s after reboot,
+  accepting a read and rolled-back write probe while another primary existed);
+  fixed the W247 tracker to enforce `updated_unix_ms` wall-clock freshness and
+  wall deadlines (unit test added, instaux 26 passed); fixed binary immediately
+  fenced on the same stale lease and rejected read/write. Old Mac mini was
+  rebuilt via `pg_basebackup` timeline 3 as standby, rejected writes, negative
+  promote returned 409 `term_mismatch`. Doc
+  `docs/production/ha-macos-powerloss-live.md`; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w255-macos-powerloss/`.
+  **Not production_supported:** one manual power-cut cycle only, no
+  smart plug/PDU/BMC/STONITH or hardware watchdog (operator-attested marker),
+  macOS/APFS not Linux production FS, debug build + manually patched OpenSSL
+  dylibs, all etcd containers on one host, no stress/soak/audit/hosted CI.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
