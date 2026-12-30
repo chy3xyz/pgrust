@@ -48,7 +48,15 @@ provider + in-tree pgrust lease/fencing enforcement**:
    `expected_term`, and atomically writes an owner-only `0600`
    `pgrust-ha-lease-v1` state file. It fail-closes on ambiguous etcd
    transactions, unreachable/etc/quorum loss, fence failure/timeout, aux
-   identity/incarnation mismatch, or promotion not confirmed.
+   identity/incarnation mismatch, or promotion not confirmed. From the
+   acquisition CAS through `leader_ready`, failure cleanup, or shutdown it
+   keeps the candidate etcd lease alive on a dedicated background thread
+   (candidate-only `/v3/lease/keepalive`, no lease-file/etcd-key writes); before
+   writing the final primary lease state/`leader_ready` it stops/joins that
+   thread and performs a final synchronous lease keepalive (TTL > 0) plus
+   linearizable leader/term ownership check, failing closed on loss (W258;
+   offline fake-etcd/mock-aux tests only, see
+   [`docs/production/ha-acquisition-keepalive-w258.md`](../production/ha-acquisition-keepalive-w258.md)).
 3. **Fencing provider** is an operator-owned command (direct argv, safe
    `PGRUST_FENCE_*` environment, bounded timeout, exit 0 only on confirmed
    removal of the old primary's write capability). Reference adapters and the

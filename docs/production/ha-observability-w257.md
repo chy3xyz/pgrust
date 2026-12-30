@@ -95,7 +95,10 @@ live HA scrape or alert drill and no new hardware test. pgrust HA remains
   the supervision process remains observable via systemd/journald/lease file.
 - No live VM suspend/clock-jump fault injection or new hardware power-loss
   round; dual-clock behavior remains covered by unit/e2e tests from W255/W256.
-- Runtime lease keepalive during blocking fence (W256 follow-up) is not
-  implemented; `pgrust-ha status` read-only CLI is not implemented.
+- Runtime lease keepalive during blocking fence (W256 follow-up) was not
+  implemented in W257; W258 later added acquisition-scoped background
+  keepalive and final `leader_ready` re-verification with offline
+  fake-etcd/mock-aux tests only (`docs/production/ha-acquisition-keepalive-w258.md`).
+  `pgrust-ha status` read-only CLI is not implemented.
 - `pgrust HA production_supported=false`; native PostgreSQL 18 remains the
   production source of truth.

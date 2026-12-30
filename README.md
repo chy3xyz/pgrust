@@ -967,6 +967,22 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   `test_observability_live_drill.sh` 13, promtool 3.17.0 check/test rules
   SUCCESS; fixture/static only, no new live scrape/drill/hardware; supervisor/
   etcd metrics and long-fence keepalive still open; `production_supported=false`.
+- HA acquisition lease keepalive + pre-`leader_ready` re-verify (W258):
+  `pgrust-ha` runs an acquisition-scoped background thread (own `EtcdClient`,
+  candidate-only `/v3/lease/keepalive`) across blocking external fencing, aux
+  status/unfence, `POST /v1/promote`, and promotion poll wait; it never writes
+  lease state/etcd keys or calls aux, and is stopped/joined before failure
+  cleanup, final `leader_ready`, and shutdown (RAII Drop fallback). After
+  stopping it, a final synchronous keepalive (TTL > 0) and linearizable
+  leader/term ownership check must pass before writing final primary lease
+  state/`leader_ready`; loss fails closed (`lease_lost_before_leader_ready`/
+  `leader_key_lost_before_leader_ready`/etc) with local fence, standby state,
+  and lease revoke. Tests: ha_supervisor 33 integration (**leadership 16**,
+  five new W258 regressions), fmt/clippy `-D warnings`/doc-paths/script-lint/
+  workspace-deps/security-ratchet clean; offline fake-etcd/mock-aux only, no
+  new live slow-fence/promote/etcd-partition/hardware run; steady-state leader
+  keepalive, supervisor/etcd metrics, `pgrust-ha status` still open;
+  `production_supported=false`.
 - Clean 24 h 3,000-idle Linux x86_64 VPS soak (W246, 2026-12-30): fresh
   local `dist`/`main_main/full` artifact from `2e28f540c6` (`postgres` SHA-256
   `826de9ed...`), Ubuntu 24.04.3 VPS (2 vCPU, ~3.8 GiB RAM, unprivileged

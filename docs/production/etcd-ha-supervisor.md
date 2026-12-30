@@ -217,15 +217,48 @@ its acquisition transaction (still untouched by that transaction):
   pgrust, restores `last_leader` where applicable, revokes the lease and stops
   leading.
 
-If the fencing phase outlasts `lease_ttl_seconds`, the etcd acquisition lease
-can expire during fencing. Promotion then fails closed (`verify_leader_and_term`
-or the `last_leader` CAS fails), `last_leader` still points at the old leader,
-and the next attempt uses a higher term and fences the old leader again. Size
-`lease_ttl_seconds` above the configured fencing duration plus margin to avoid
-repeated retries (liveness, not safety). The W254 lab intentionally exercised a
-fence longer than the 8 s TTL and verified repeated `FENCE_UNCONFIRMED`
-fail-closed retries until fencing was allowed to succeed
-(`docs/production/ha-fault-injection-live.md`).
+During the whole acquisition phase after the acquisition CAS succeeds and
+before `leader_ready` (or failure cleanup), the supervisor runs a dedicated
+background acquisition keepalive thread (W258). It uses its own `EtcdClient`
+and only calls `/v3/lease/keepalive` for the candidate lease every
+`renew_interval_ms`; it never writes the lease-state file, calls aux, or
+mutates etcd keys. It covers blocking external fencing, aux status/unfence,
+`POST /v1/promote`, and the aux promotion poll wait. The thread is stopped and
+joined before any failure cleanup, final `leader_ready` validation, and
+shutdown (with an RAII `Drop` fallback). If spawning or client initialization
+fails, `acquire_keepalive_unavailable` is logged and the existing fail-closed
+synchronous checks still apply. When acquisition stops the background thread
+after at least one renewal/failure attempt, `acquire_keepalive` logs
+`renewals`, `failures`, `last_ttl_seconds`, and an optional bounded
+`last_error` (no secrets or fence output). See
+`docs/production/ha-acquisition-keepalive-w258.md`.
+
+After stopping the background thread and immediately before writing the final
+primary lease state/`leader_ready`, the supervisor performs a final synchronous
+`/v3/lease/keepalive` (requires returned TTL > 0) and linearizable
+`verify_leader_and_term` ownership check; the final lease-state remaining TTL
+is derived from the returned keepalive TTL (capped to `lease_ttl_ms`). Failure
+goes through `fail_acquired` (`lease_expired_before_leader_ready`,
+`lease_lost_before_leader_ready`, `leader_key_lost_before_leader_ready`, or
+`leader_verify_failed`), writes standby/invalid state, fences local pgrust,
+and revokes the lease instead of publishing `leader_ready`.
+
+If etcd is unreachable/partitioned or lease renewal fails during a blocking
+fence/promotion wait, the etcd acquisition lease can still expire. During
+fencing the failure occurs before `record_last_leader`, so `last_leader` still
+points at the old leader and the next higher-term attempt fences the old
+leader again. After `record_last_leader`, the final pre-`leader_ready`
+keepalive/leader-term verification fails closed and fences local aux;
+`last_leader` restoration remains best-effort when its CAS is still valid.
+External fence timeout/nonzero still produces `FENCE_UNCONFIRMED` regardless
+of keepalive. Size `lease_ttl_seconds` above expected etcd/fence/promote delays
+plus margin so renewal can succeed (liveness, not safety);
+`pgrust-ha check` still reports `fencing_timeout_may_outlive_lease_ttl` and the
+plan warning when `fencing_timeout_seconds >= lease_ttl_seconds`. The W254 lab
+intentionally exercised a fence longer than the 8 s TTL and verified repeated
+`FENCE_UNCONFIRMED` fail-closed retries until fencing was allowed to succeed
+(`docs/production/ha-fault-injection-live.md`); background acquire keepalive
+was added later in W258 and has offline fake-etcd/mock-aux tests only.
 
 On leader loss the supervisor writes standby/invalid lease state, queries aux
 status for the current epoch, sends aux `POST /v1/fence` with `fenced:true` and
@@ -307,8 +340,8 @@ No SI or safety-integrity claim is made.
 
 ## Validation and tests
 
-- `cargo test --locked --offline -p pgrust_ha_supervisor`: **27 integration
-  tests** (config/lease 5, etcd client 4, fencing/watchdog 4, leadership 10,
+- `cargo test --locked --offline -p pgrust_ha_supervisor`: **33 integration
+  tests** (config/lease 5, etcd client 4, fencing/watchdog 4, leadership 16,
   aux TLS/CLI 4). Coverage includes strict config validation and permissions,
   atomic mode-0600 lease state and symlink rejection, fake etcd JSON shapes
   including chunked keepalive and string int64s, auth token reuse/re-auth,
@@ -317,7 +350,10 @@ No SI or safety-integrity claim is made.
   leader-key step-down, ambiguous txn fail-closed, FENCE_UNCONFIRMED no-promote
   with `last_leader` ordering/fail-closed retry under lease expiry during
   fencing, local-primary/old-leader cases, promotion
-  failure/timeout fencing, shutdown idempotence, direct-argv fencing env/timeout
+  failure/timeout fencing, acquisition lease keepalive during blocking
+  fence/promotion wait with final `leader_ready` lease/leader re-verification
+  and fail-closed lease/lost-leader-key regressions (W258), shutdown
+  idempotence, direct-argv fencing env/timeout
   with secret-free logs, watchdog notify (filesystem + Linux abstract), real
   mTLS aux client handshake/hostname/client-cert rejections, and CLI
   `check`/`run --once`/SIGTERM graceful shutdown over a real TLS aux server.
@@ -349,7 +385,9 @@ No SI or safety-integrity claim is made.
   adds a plan warning when `fencing_timeout_seconds >= lease_ttl_seconds`:
   a slow fence can outlive the acquisition lease (safety remains fail-closed
   higher-term retries, but liveness suffers). Runtime background keepalive
-  during a blocking fence is not yet implemented.
+  during a blocking fence was not yet implemented in W256; it was added later
+  in W258 (`docs/production/ha-acquisition-keepalive-w258.md`, offline
+  fake-etcd/mock-aux tests only).
 - Acquisition failure paths before `record_last_leader` (pre-update aux,
   local-primary, keepalive/verify failures) no longer attempt a redundant
   `last_leader` restore CAS (`restore=false`); pre-update `last_leader` is

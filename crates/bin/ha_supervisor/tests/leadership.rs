@@ -33,9 +33,33 @@ impl Node {
         aux: MockAux,
         fence: MockFence,
     ) -> Self {
+        Self::new_with_lease_ttl(
+            pki,
+            fake,
+            node_id,
+            renew_ms,
+            10,
+            fencing_timeout_s,
+            aux,
+            fence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_lease_ttl(
+        pki: &Pki,
+        fake: &FakeEtcd,
+        node_id: &str,
+        renew_ms: u64,
+        lease_ttl_seconds: u64,
+        fencing_timeout_s: u64,
+        aux: MockAux,
+        fence: MockFence,
+    ) -> Self {
         let dir = TempDir::new(node_id);
         let mut cfg = make_config(dir.path(), node_id, &fake.url(), pki);
         cfg.renew_interval_ms = renew_ms;
+        cfg.lease_ttl_seconds = lease_ttl_seconds;
         cfg.poll_interval_ms = 10;
         cfg.fencing_timeout_seconds = fencing_timeout_s;
         cfg.lease_state_file = dir
@@ -667,6 +691,254 @@ fn shutdown_revokes_fences_writes_standby_and_is_idempotent() {
     node.engine.shutdown("signal");
     assert_eq!(node.aux.calls().len(), fence_calls_before);
     assert_eq!(node.log_events().len(), events_before);
+}
+
+#[test]
+fn fencing_keeps_candidate_lease_alive_without_publishing_primary() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-fence-keepalive");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let hook_state = state.clone();
+    let lease_path: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let hook_lease = lease_path.clone();
+    let aux = MockAux::new();
+    let hook_aux = aux.clone();
+    let fence = MockFence::confirmed().with_hook(move || {
+        std::thread::sleep(Duration::from_millis(320));
+        let keepalives = hook_state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v3/lease/keepalive")
+            .count();
+        assert!(
+            keepalives >= 1,
+            "no background keepalive during blocking fence: {keepalives}"
+        );
+        assert!(
+            hook_aux.promote_calls().is_empty(),
+            "promotion started while fence was still blocking"
+        );
+        let path = hook_lease
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("lease path initialized before step");
+        let text = std::fs::read_to_string(path).unwrap();
+        let st = parse_lease_state(&text).unwrap();
+        assert_eq!(st.role, LeaseRole::Standby);
+        assert_eq!(st.lease_remaining_ms, 0);
+    });
+    let mut node = Node::new_with_lease_ttl(&pki, &fake, "node-a", 50, 2, 1, aux, fence);
+    *lease_path.lock().unwrap() = Some(node.lease_path.clone());
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Primary);
+    assert_eq!(st.term, 2);
+    assert!(st.lease_remaining_ms > 0);
+    assert_eq!(node.aux.promote_calls().len(), 1);
+    let leader: Value =
+        serde_json::from_slice(&fake.key("/pgrust/test-cluster/ha/leader").unwrap()).unwrap();
+    assert_eq!(leader["node_id"], "node-a");
+    let keepalives_after_promote = fake.count_requests("/v3/lease/keepalive");
+    assert!(keepalives_after_promote >= 1);
+    let logs = node.log_text();
+    assert!(logs.contains("acquire_keepalive"), "{logs}");
+    assert!(logs.contains("leader_ready"), "{logs}");
+    // The background thread was stopped and joined before promotion completed.
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        fake.count_requests("/v3/lease/keepalive"),
+        keepalives_after_promote
+    );
+}
+
+#[test]
+fn fencing_timeout_stops_keepalive_and_fails_closed() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-fence-timeout-keepalive");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let hook_state = state.clone();
+    let fence = MockFence::outcome(FenceOutcome::TimedOut).with_hook(move || {
+        std::thread::sleep(Duration::from_millis(220));
+        let keepalives = hook_state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v3/lease/keepalive")
+            .count();
+        assert!(
+            keepalives >= 1,
+            "no background keepalive during timed-out fence: {keepalives}"
+        );
+    });
+    let mut node = Node::new_with_lease_ttl(&pki, &fake, "node-a", 40, 2, 1, MockAux::new(), fence);
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(!node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Standby);
+    assert_eq!(st.lease_remaining_ms, 0);
+    assert_eq!(st.term, 2);
+    assert!(node.aux.promote_calls().is_empty());
+    assert!(node.aux.fence_calls().is_empty());
+    assert!(fake.key("/pgrust/test-cluster/ha/leader").is_none());
+    let last: Value =
+        serde_json::from_slice(&fake.key("/pgrust/test-cluster/ha/last_leader").unwrap()).unwrap();
+    assert_eq!(last["node_id"], "old-node");
+    assert_eq!(last["term"].as_u64(), Some(1));
+    assert_eq!(fake.with_state(|s| s.leases.len()), 0);
+    let keepalives_after_failure = fake.count_requests("/v3/lease/keepalive");
+    assert!(keepalives_after_failure >= 1);
+    let logs = node.log_text();
+    assert!(logs.contains("acquire_keepalive"), "{logs}");
+    assert!(logs.contains("fence_unconfirmed"), "{logs}");
+    assert!(logs.contains("unconfirmed:timeout"), "{logs}");
+    assert!(!logs.contains("leader_ready"), "{logs}");
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!(
+        fake.count_requests("/v3/lease/keepalive"),
+        keepalives_after_failure
+    );
+}
+
+#[test]
+fn promotion_wait_keeps_candidate_lease_alive() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-promote-keepalive");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let hook_state = state.clone();
+    let aux = MockAux::new().with_promote_hook(move || {
+        std::thread::sleep(Duration::from_millis(320));
+        let keepalives = hook_state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v3/lease/keepalive")
+            .count();
+        assert!(
+            keepalives >= 2,
+            "expected background keepalive during promotion wait, got {keepalives}"
+        );
+    });
+    let mut node =
+        Node::new_with_lease_ttl(&pki, &fake, "node-a", 50, 2, 1, aux, MockFence::confirmed());
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Primary);
+    assert_eq!(st.term, 2);
+    assert!(st.lease_remaining_ms > 0);
+    let keepalives_after_promote = fake.count_requests("/v3/lease/keepalive");
+    assert!(keepalives_after_promote >= 2);
+    let logs = node.log_text();
+    assert!(logs.contains("acquire_keepalive"), "{logs}");
+    assert!(logs.contains("leader_ready"), "{logs}");
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        fake.count_requests("/v3/lease/keepalive"),
+        keepalives_after_promote
+    );
+}
+
+#[test]
+fn lease_loss_during_promotion_fails_closed_before_leader_ready() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-promote-lease-loss");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let hook_state = state.clone();
+    let aux = MockAux::new().with_promote_hook(move || {
+        expire_all_leases_in(&hook_state);
+    });
+    let mut node =
+        Node::new_with_lease_ttl(&pki, &fake, "node-a", 40, 2, 1, aux, MockFence::confirmed());
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(!node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Standby);
+    assert_eq!(st.lease_remaining_ms, 0);
+    assert_eq!(st.term, 2);
+    assert!(fake.key("/pgrust/test-cluster/ha/leader").is_none());
+    assert!(fake.with_state(|s| s.leases.is_empty()));
+    let logs = node.log_text();
+    assert!(!logs.contains("\"action\":\"leader_ready\""), "{logs}");
+    assert!(logs.contains("lease_lost_before_leader_ready"), "{logs}");
+    assert!(node.aux.fence_calls().iter().any(|c| matches!(
+        c,
+        AuxCall::Fence { fenced: true, reason, .. } if reason == "lease_lost_before_leader_ready"
+    )));
+}
+
+#[test]
+fn leader_key_loss_before_leader_ready_fails_closed() {
+    let fake = fresh_fake();
+    fake.seed_key("/pgrust/test-cluster/ha/term", b"1");
+    fake.seed_key(
+        "/pgrust/test-cluster/ha/last_leader",
+        br#"{"node_id":"old-node","term":1}"#,
+    );
+    let dir = TempDir::new("pki-leader-key-loss");
+    let pki = gen_pki(&dir.file("pki"));
+    let state = fake.state();
+    let hook_state = state.clone();
+    let aux = MockAux::new().with_promote_hook(move || {
+        let mut s = hook_state.lock().unwrap();
+        s.keys.remove(b"/pgrust/test-cluster/ha/leader".as_slice());
+    });
+    let mut node =
+        Node::new_with_lease_ttl(&pki, &fake, "node-a", 40, 2, 1, aux, MockFence::confirmed());
+    node.engine.startup().unwrap();
+    node.engine.step();
+    assert!(!node.engine.is_leader());
+    let st = node.state();
+    assert_eq!(st.role, LeaseRole::Standby);
+    assert_eq!(st.lease_remaining_ms, 0);
+    assert_eq!(st.term, 2);
+    assert!(fake.key("/pgrust/test-cluster/ha/leader").is_none());
+    assert!(fake.with_state(|s| s.leases.is_empty()));
+    assert!(node.aux.state.lock().unwrap().fenced);
+    let logs = node.log_text();
+    assert!(!logs.contains("\"action\":\"leader_ready\""), "{logs}");
+    assert!(
+        logs.contains("leader_key_lost_before_leader_ready"),
+        "{logs}"
+    );
+    assert!(node.aux.fence_calls().iter().any(|c| matches!(
+        c,
+        AuxCall::Fence { fenced: true, reason, .. }
+            if reason == "leader_key_lost_before_leader_ready"
+    )));
 }
 
 #[test]

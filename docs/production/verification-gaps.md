@@ -5428,3 +5428,56 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   artifact is a local dist/full build not a signed release tarball. Prior
   W133/W139 gap-tainted/incomplete runs remain documented; thresholds
   unchanged.
+
+## W258 update: HA acquisition lease keepalive + pre-`leader_ready` re-verify
+
+- **Delivered:** `crates/bin/ha_supervisor/src/engine.rs` now starts an
+  `Engine`-owned `LeaseKeepalive` thread immediately after the acquisition log
+  entry, covering external fencing, aux status/unfence, `POST /v1/promote`, and
+  the aux promotion poll wait. The thread uses its own
+  `EtcdClient::from_config` and only calls candidate lease
+  `/v3/lease/keepalive` every `renew_interval_ms`; it never writes the
+  lease-state file, calls aux, or mutates etcd keys. `LeaseKeepalive` provides
+  explicit stop+join and an RAII `Drop` fallback, with bounded stats logging
+  (`acquire_keepalive`: `role=standby`, exact `term`, `renewals`, `failures`,
+  `last_ttl_seconds`, optional bounded `last_error`; no secrets/fence output).
+  Spawn/client-init failure logs `acquire_keepalive_unavailable` and retains the
+  existing fail-closed paths.
+- **Pre-`leader_ready` final re-verify:** after stopping/joining the background
+  thread and before writing the final primary lease state/`leader_ready`, the
+  supervisor performs a synchronous final `/v3/lease/keepalive` (returned TTL
+  must be > 0; final remaining TTL derived from returned TTL and capped to
+  `lease_ttl_ms`) and linearizable `verify_leader_and_term`. Failures route
+  through `fail_acquired` (`lease_expired_before_leader_ready`,
+  `lease_lost_before_leader_ready`, `leader_key_lost_before_leader_ready`,
+  `leader_verify_failed`, existing state write failure): standby state, local
+  pgrust fence, lease revoke, no `leader_ready`; `last_leader` restore remains
+  best-effort where applicable. External fence failure/timeout/nonzero still
+  yields `FENCE_UNCONFIRMED` and preserves the old leader.
+- **Tests:** `tests/common/mod.rs` `MockAux::with_promote_hook`; `tests/leadership.rs`
+  `Node::new_with_lease_ttl` and five new regressions:
+  `fencing_keeps_candidate_lease_alive_without_publishing_primary`,
+  `fencing_timeout_stops_keepalive_and_fails_closed`,
+  `promotion_wait_keeps_candidate_lease_alive`,
+  `lease_loss_during_promotion_fails_closed_before_leader_ready`,
+  `leader_key_loss_before_leader_ready_fails_closed`.
+- **Validation (local macOS arm64, offline):** `cargo fmt -p
+  pgrust_ha_supervisor -- --check`; `cargo clippy -p pgrust_ha_supervisor
+  --all-targets --locked --offline -- -D warnings`; `cargo test -p
+  pgrust_ha_supervisor --locked --offline` **33 integration passed**
+  (config/lease 5, etcd client 4, fencing/watchdog 4, leadership **16**, aux
+  TLS/CLI 4; unit binaries 0 tests); `doc-paths`, `script-lint`,
+  `cargo xtask check workspace-deps --enforce`, `security-ratchet`, `git diff
+  --check`. No dependency/lockfile/config/lease-file/etcd-key/aux-API changes.
+- **Honest limits:** offline fake-etcd/mock-aux integration tests only; no new
+  live slow-fence/slow-promote/etcd-partition/hardware power-loss run (W254/
+  W255 live labs predate W258); acquisition-scoped keepalive only — no
+  separate steady-state leader keepalive thread, no supervisor/etcd metrics or
+  alerts, no read-only `pgrust-ha status` CLI, no etcd systemd/backup-restore/
+  member-change/cert-rotation/CRL/JWT work; stop/join can wait up to the
+  configured etcd request timeout (bounded <= lease TTL/2 by config validation);
+  if etcd is unreachable/partitioned until lease expiry, acquisition still
+  fails closed and retries at a higher term; check-time
+  `fencing_timeout_may_outlive_lease_ttl` warning remains; pgrust HA remains
+  `production_supported=false`. Details:
+  `docs/production/ha-acquisition-keepalive-w258.md`.

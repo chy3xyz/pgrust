@@ -963,13 +963,20 @@ impl MockAuxState {
 #[derive(Clone)]
 pub struct MockAux {
     pub state: Arc<Mutex<MockAuxState>>,
+    pub promote_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
 }
 
 impl MockAux {
     pub fn new() -> Self {
         MockAux {
             state: Arc::new(Mutex::new(MockAuxState::new())),
+            promote_hook: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_promote_hook(self, hook: impl FnMut() + Send + 'static) -> Self {
+        *self.promote_hook.lock().unwrap() = Some(Box::new(hook));
+        self
     }
 
     pub fn handle(&self) -> Arc<Mutex<MockAuxState>> {
@@ -1062,27 +1069,34 @@ impl AuxControl for MockAux {
         expected_term: u64,
         wait_seconds: u64,
     ) -> Result<AuxPromoteResult, String> {
-        let mut s = self.state.lock().unwrap();
-        s.calls.push(AuxCall::Promote {
-            epoch,
-            incarnation: incarnation.to_string(),
-            expected_term,
-            wait_seconds,
-        });
-        if s.fail_promote {
-            return Err("mock promote failure".into());
+        let result = {
+            let mut s = self.state.lock().unwrap();
+            s.calls.push(AuxCall::Promote {
+                epoch,
+                incarnation: incarnation.to_string(),
+                expected_term,
+                wait_seconds,
+            });
+            if s.fail_promote {
+                Err("mock promote failure".into())
+            } else {
+                if !s.promote_no_effect {
+                    s.role = "primary".into();
+                    s.fenced = false;
+                    s.epoch = s.epoch.max(epoch);
+                    s.term = Some(expected_term);
+                }
+                Ok(AuxPromoteResult {
+                    promoted: true,
+                    term: Some(expected_term),
+                    timeline: Some(1),
+                })
+            }
+        };
+        if let Some(hook) = self.promote_hook.lock().unwrap().as_mut() {
+            hook();
         }
-        if !s.promote_no_effect {
-            s.role = "primary".into();
-            s.fenced = false;
-            s.epoch = s.epoch.max(epoch);
-            s.term = Some(expected_term);
-        }
-        Ok(AuxPromoteResult {
-            promoted: true,
-            term: Some(expected_term),
-            timeline: Some(1),
-        })
+        result
     }
 }
 
