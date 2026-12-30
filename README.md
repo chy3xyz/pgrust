@@ -951,6 +951,17 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   lib 22, ha_supervisor 28 integration, instaux e2e 14/14; code/e2e only, no
   new hardware test; long-fence runtime keepalive still open;
   `production_supported=false`.
+- HA observability (W257): instance aux exposes the leader-lease snapshot via
+  `/v1/status` `ext.ha_lease_*` and native `/metrics`
+  `pgrust_instance_aux_ha_lease_*` (7 optional gauges, emitted only when
+  `pgrust.ha_lease_file` is configured) plus the Python aux bridge; new alerts
+  `PgrustHALeaseInvalid` (valid=0 for 1m) and `PgrustHALeaseExpiring`
+  (remaining_ms<2000 for 30s) bring the rule set to 41; dashboard row/panels
+  65-67 (67 panels, 112 targets, 36 native aux contract). Tests: instaux lib
+  27, monitoring unittest 17, dashboard validator/self-test,
+  `test_observability_live_drill.sh` 13, promtool 3.17.0 check/test rules
+  SUCCESS; fixture/static only, no new live scrape/drill/hardware; supervisor/
+  etcd metrics and long-fence keepalive still open; `production_supported=false`.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

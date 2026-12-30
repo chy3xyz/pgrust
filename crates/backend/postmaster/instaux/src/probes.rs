@@ -35,6 +35,7 @@ pub(crate) struct View<'a> {
     pub fence_reason: String,
     pub write_wedged: bool,
     pub limits: Thresholds,
+    pub ha_lease: Option<crate::ha::LeaseStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

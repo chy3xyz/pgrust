@@ -204,6 +204,64 @@ class BridgeFixtureTests(unittest.TestCase):
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o644)
 
+    def test_ha_lease_ext_metrics_and_absent_when_unconfigured(self):
+        self.write_fixture(healthy_status())
+        result = self.run_bridge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        samples = parse_prometheus(self.output.read_text(encoding="utf-8"))
+        self.assertFalse(
+            any(
+                (key if isinstance(key, str) else key[0]).startswith(
+                    "pgrust_instance_aux_ha_lease"
+                )
+                for key in samples
+            )
+        )
+
+        ext = {
+            "ha_lease_valid": True,
+            "ha_lease_block": "ok",
+            "ha_lease_role": "primary",
+            "ha_lease_term": 12,
+            "ha_lease_epoch": 9,
+            "ha_lease_remaining_ms": 12345,
+            "ha_lease_wall_remaining_ms": 13000,
+        }
+        self.write_fixture(healthy_status(ext=ext))
+        result = self.run_bridge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        samples = parse_prometheus(self.output.read_text(encoding="utf-8"))
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_valid"), 1)
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_remaining_ms"), 12345)
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_wall_remaining_ms"), 13000)
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_term"), 12)
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_epoch"), 9)
+        self.assertEqual(
+            metric(samples, "pgrust_instance_aux_ha_lease_role_info", role="primary"), 1
+        )
+        self.assertEqual(
+            metric(samples, "pgrust_instance_aux_ha_lease_block_info", block="ok"), 1
+        )
+
+        ext_invalid = {
+            "ha_lease_valid": False,
+            "ha_lease_block": "ha_lease_expired",
+            "ha_lease_role": "none",
+            "ha_lease_term": 12,
+            "ha_lease_epoch": 9,
+            "ha_lease_remaining_ms": 0,
+            "ha_lease_wall_remaining_ms": 0,
+        }
+        self.write_fixture(healthy_status(ext=ext_invalid))
+        result = self.run_bridge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        samples = parse_prometheus(self.output.read_text(encoding="utf-8"))
+        self.assertEqual(metric(samples, "pgrust_instance_aux_ha_lease_valid"), 0)
+        self.assertEqual(
+            metric(samples, "pgrust_instance_aux_ha_lease_block_info", block="ha_lease_expired"),
+            1,
+        )
+
     def test_fenced_crash_not_ready_and_https_style_failure_fields(self):
         payload = healthy_status(
             fenced=True,

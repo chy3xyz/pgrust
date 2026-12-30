@@ -114,8 +114,8 @@ tests_text = Path(sys.argv[2]).read_text(encoding="utf-8")
 
 alert_re = re.compile(r"^\s*-\s+alert:\s+([A-Za-z0-9_]+)\s*$", re.M)
 alerts = alert_re.findall(alerts_text)
-assert len(alerts) == 39, "expected 39 alerts, got %d" % len(alerts)
-assert len(set(alerts)) == 39, "duplicate alert names"
+assert len(alerts) == 41, "expected 41 alerts, got %d" % len(alerts)
+assert len(set(alerts)) == 41, "duplicate alert names"
 severity = {}
 for match in alert_re.finditer(alerts_text):
     name = match.group(1)
@@ -159,9 +159,9 @@ empty_count = len(re.findall(r"^\s+exp_alerts:\s*\[\]\s*$", tests_text, re.M))
 assert empty_count >= 10, "healthy baseline empty expectations: %d" % empty_count
 PY
 then
-  pass "alerts.yml 39 rules all covered by severity-checked unit tests"
+  pass "alerts.yml 41 rules all covered by severity-checked unit tests"
 else
-  fail "alerts.yml 39 rules all covered by severity-checked unit tests"
+  fail "alerts.yml 41 rules all covered by severity-checked unit tests"
 fi
 
 # 6. Drill references all helper phases and documents no unpinned pulls.

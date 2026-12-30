@@ -33,7 +33,7 @@ code alone.
 | Cert rotation/CRL/revocation; auth token policy | OPEN | etcd simple tokens documented; no rotation/CRL/HSM/KMS; no JWT/config hardening drill. |
 | Fencing/etcd credential custody/rotation/dual control | OPEN / OWNER | Operator-owned; needs secrets management, least privilege, audit trail, rotation/revocation. |
 | Operator rejoin/runbook + failure drills | PARTIAL | W250 rejoin rebuilt via `pg_basebackup`; broader runbooks/W252/W251 docs; needs tabletop + fault drills. |
-| Monitoring/alerts for HA term/lease/fence/etcd | PARTIAL | Existing aux metrics/health; no dedicated HA lease-age/fence-failure/etcd-quorum alert drills. |
+| Monitoring/alerts for HA term/lease/fence/etcd | PARTIAL | W257 ships instance aux `ha_lease_*` gauges + `PgrustHALeaseInvalid`/`PgrustHALeaseExpiring` rules/dashboard panels (unit/fixture/promtool validation only; no live HA scrape/alert drill); supervisor/etcd metrics and alert drills remain open. |
 | Hosted CI | OPEN / OWNER | GitHub Actions disabled (HTTP 422) on fork; evidence is local/VPS only. |
 | External security/safety audit + STONITH/SI certification | OPEN / OWNER | Not performed; required before production claim. |
 | Backup/PITR + HA interaction; major upgrade while HA active | OPEN | Existing backup/PITR drills not combined with etcd/supervisor failover; upgrade procedure while HA active unvalidated. |

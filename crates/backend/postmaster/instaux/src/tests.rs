@@ -14,7 +14,7 @@ use openssl::ssl::{
 };
 use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
 use openssl::x509::{X509Name, X509};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::{self, ConfigState, Effective};
 use crate::http::{read_request, HttpError, Request};
@@ -183,6 +183,7 @@ fn view(s: Option<&Sample>) -> View<'_> {
         fence_reason: String::new(),
         write_wedged: false,
         limits: limits(),
+        ha_lease: None,
     }
 }
 
@@ -1391,4 +1392,87 @@ fn tls_clients_that_try_to_resume_get_a_full_handshake_with_their_identity() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_ext_and_metrics_expose_ha_lease_snapshot() {
+    use crate::ha::LeaseStatus;
+    let s = fixture();
+    let mut v = view(Some(&s));
+    v.ha_lease = Some(LeaseStatus {
+        valid: true,
+        block: "ok",
+        role: "primary",
+        term: 12,
+        epoch: 9,
+        remaining_ms: 12345,
+        wall_remaining_ms: 13000,
+    });
+    let st: Value = serde_json::from_str(&crate::status::render(&v)).unwrap();
+    assert_eq!(st["ext"]["ha_lease_valid"], json!(true));
+    assert_eq!(st["ext"]["ha_lease_block"], json!("ok"));
+    assert_eq!(st["ext"]["ha_lease_role"], json!("primary"));
+    assert_eq!(st["ext"]["ha_lease_term"], json!(12));
+    assert_eq!(st["ext"]["ha_lease_epoch"], json!(9));
+    assert_eq!(st["ext"]["ha_lease_remaining_ms"], json!(12345));
+    assert_eq!(st["ext"]["ha_lease_wall_remaining_ms"], json!(13000));
+
+    let text = crate::metrics::render(&v);
+    assert_prometheus_text(&text);
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_valid"),
+        "1"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_remaining_ms"),
+        "12345"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_wall_remaining_ms"),
+        "13000"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_term"),
+        "12"
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_epoch"),
+        "9"
+    );
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_ha_lease_role_info{role="primary"}"#
+        ),
+        "1"
+    );
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_ha_lease_block_info{block="ok"}"#
+        ),
+        "1"
+    );
+
+    v.ha_lease = Some(LeaseStatus {
+        valid: false,
+        block: "ha_lease_expired",
+        role: "none",
+        term: 12,
+        epoch: 9,
+        remaining_ms: 0,
+        wall_remaining_ms: 0,
+    });
+    let text = crate::metrics::render(&v);
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_ha_lease_valid"),
+        "0"
+    );
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_ha_lease_block_info{block="ha_lease_expired"}"#
+        ),
+        "1"
+    );
 }

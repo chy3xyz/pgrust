@@ -244,6 +244,50 @@ pub(crate) fn render(v: &View<'_>) -> String {
             term,
         );
     }
+    if let Some(ha) = &v.ha_lease {
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_valid",
+            "instance_aux HA lease valid from /metrics (1 valid)",
+            &[],
+            flag(ha.valid),
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_remaining_ms",
+            "instance_aux HA lease remaining until local fence deadline (min mono/wall)",
+            &[],
+            ha.remaining_ms,
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_wall_remaining_ms",
+            "instance_aux HA lease remaining until wall deadline",
+            &[],
+            ha.wall_remaining_ms,
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_term",
+            "instance_aux HA lease term from /metrics",
+            &[],
+            ha.term,
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_epoch",
+            "instance_aux HA lease epoch from /metrics",
+            &[],
+            ha.epoch,
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_role_info",
+            "instance_aux HA lease role info (primary|standby|none)",
+            &[("role", ha.role)],
+            1,
+        );
+        m.gauge(
+            "pgrust_instance_aux_ha_lease_block_info",
+            "instance_aux HA lease block reason info",
+            &[("block", ha.block)],
+            1,
+        );
+    }
     m.gauge(
         "pgrust_instance_aux_write_wedged",
         "instance_aux liveness.write_wedged flag from /metrics (1 wedged)",

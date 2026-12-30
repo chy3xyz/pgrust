@@ -5,7 +5,7 @@ Production dashboard artifacts for the observability stack in
 
 | File | Purpose |
 |---|---|
-| `pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39): 64 panel entries (6 rows + 58 `stat`/`timeseries` panels) with 105 PromQL targets, 8 template variables. Covers all 36 SQL metrics (10 alert contract + 26 W229 diagnostic `pgrust_memory_pool_*`), all 29 native `pgrust_instance_aux_*` gauges, all 26 watcher textfile metrics, aux bridge timestamps, `node_exporter` host capacity, and `up`. |
+| `pgrust-overview.json` | Grafana dashboard `pgrust-overview` (`schemaVersion` 39): 67 panel entries (7 rows + 60 `stat`/`timeseries` panels) with 112 PromQL targets, 8 template variables. Covers all 36 SQL metrics (10 alert contract + 26 W229 diagnostic `pgrust_memory_pool_*`), all 36 native `pgrust_instance_aux_*` gauges (29 core + 7 optional W257 HA lease gauges), all 26 watcher textfile metrics, aux bridge timestamps, `node_exporter` host capacity, and `up`. |
 | `dashboards-provisioning.yaml` | Example Grafana file-provisioning provider for `/var/lib/grafana/dashboards/pgrust` (no credentials, no datasource secrets). |
 | `README.md` | This document: scrape/job assumptions, variables, panel/metric mapping, provisioning steps, validation, and limits. |
 
@@ -26,7 +26,7 @@ names into alert rules unless you also relabel.
 |---|---|---|
 | `job` (`pgrust`) | Prometheus scrape of external `postgres_exporter` (`postgres_exporter.yml` custom queries). `PgrustInstanceDown` uses `up{job="pgrust"}`. Target `instance` label is per deployment (example `pgrust-main`). | `pgrust_connections_current`, `pgrust_connections_max`, `pgrust_admission_gate_waiters`, `pgrust_active_queries_over_60s`, `pgrust_checksum_failures_total`, `pgrust_replication_lag_seconds`, `pgrust_replication_streaming_standbys`, `pgrust_replication_expected_standbys`, `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing`; W229 diagnostic `pgrust_memory_pool_*` (requires optional view); `up`. |
 | `node_job` (`node`) | Prometheus scrape of external `node_exporter` with `--collector.textfile.directory` (watcher textfile) and filesystem/memory/systemd collectors. Watcher metrics arrive through the `node` job/instance labels, not through `pgrust`. | Host `node_filesystem_avail_bytes`, `node_filesystem_size_bytes`, `node_filesystem_files`, `node_filesystem_files_free`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_systemd_unit_state`; watcher `pgrust_healthcheck_exit_code`, `pgrust_crash_log_events_total`, memory watchdog/governor/cancel counters, admission queue/notice gauges, slow-query counter, disk gauges, TLS expiry, backup/restore/PITR reports, `pgrust_watcher_last_run_timestamp_seconds`. |
-| `aux_job` (`pgrust-aux`) | Direct Prometheus mTLS scrape of the opt-in `pgrust.instance_aux` native read-only `GET /metrics` endpoint (`honor_labels: true` recommended to preserve `identity_info{instance}`; otherwise Prometheus stores it as `exported_instance`). For `pgrust_aux_bridge.sh` textfile deployments set `aux_job=node` and `aux_instance` to the node_exporter target (the bridge file is collected by `node_exporter`). | All 29 `pgrust_instance_aux_*` gauges from `crates/backend/postmaster/instaux/src/metrics.rs`, plus bridge-only `pgrust_instance_aux_last_success_timestamp_seconds` / `_scrape_timestamp_seconds` when using the bridge. |
+| `aux_job` (`pgrust-aux`) | Direct Prometheus mTLS scrape of the opt-in `pgrust.instance_aux` native read-only `GET /metrics` endpoint (`honor_labels: true` recommended to preserve `identity_info{instance}`; otherwise Prometheus stores it as `exported_instance`). For `pgrust_aux_bridge.sh` textfile deployments set `aux_job=node` and `aux_instance` to the node_exporter target (the bridge file is collected by `node_exporter`). | All 36 `pgrust_instance_aux_*` gauges from `crates/backend/postmaster/instaux/src/metrics.rs` (29 core + 7 optional W257 HA lease gauges emitted only when `pgrust.ha_lease_file` is configured), plus bridge-only `pgrust_instance_aux_last_success_timestamp_seconds` / `_scrape_timestamp_seconds` when using the bridge. |
 
 Important label caveats:
 
@@ -86,15 +86,17 @@ Rows and panel groups in `pgrust-overview.json`:
    `pgrust_instance_aux_crash_restart` (`PgrustInstanceFenced`,
    `PgrustAuxReportsCrashRestart`), `node_systemd_unit_state{name="pgrust.service",state="failed"}`
    (`PgrustSystemdUnitFailed`).
-2. **Instance aux (mTLS `/metrics` or bridge textfile)** — all 29 native
+2. **Instance aux (mTLS `/metrics` or bridge textfile)** — all 36 native
    gauges: `up`, `ready`, `probe_startup_ok`, `probe_live_ok`, `fenced`,
    `crash_restart`, `role_info`, `server_state_info`, `epoch`, `identity_info`,
    `timeline`, `sample_age_ms`, `liveness_seq`, `liveness_source_info`,
    `wal_budget_bytes`, `connections_current`, `connections_max`, `term`,
    `write_wedged`, `liveness_commit_age_ms`, data/wal
    `disk_{total,avail,used}_bytes`, `lag_bytes`, `lag_ms`,
-   `tls_not_after_timestamp_seconds`; plus bridge-only
-   `last_success_timestamp_seconds` / `scrape_timestamp_seconds`. TLS panel
+   `tls_not_after_timestamp_seconds`, optional W257
+   `ha_lease_{valid,remaining_ms,wall_remaining_ms,term,epoch,role_info,block_info}`;
+   plus bridge-only `last_success_timestamp_seconds` /
+   `scrape_timestamp_seconds`. TLS panel
    thresholds mirror the 14d warning / 3d critical alert baselines (authoritative
    alert metric is watcher `pgrust_tls_cert_expiry_timestamp_seconds`).
 3. **SQL contract (postgres_exporter)** — the 10 alert-contract names from
@@ -170,6 +172,15 @@ Rows and panel groups in `pgrust-overview.json`:
      contract. Under mimalloc the Hearth fields are zero/off, resident series
      are absent, and mimalloc-specific fields remain limited.
 
+7. **HA lease (W257, optional `pgrust.ha_lease_file`)** — panels 66-67 after
+   row id 65: `ha_lease_valid`, `ha_lease_remaining_ms` (min monotonic/wall
+   deadline), `ha_lease_wall_remaining_ms`, `ha_lease_term`, `ha_lease_epoch`,
+   `ha_lease_role_info{role}`, `ha_lease_block_info{block}`. All series are
+   emitted only when HA is configured (aux `ext.ha_lease_*` or native
+   `/metrics`); `PgrustHALeaseInvalid` fires when valid=0 for 1m,
+   `PgrustHALeaseExpiring` warns when valid=1 and remaining_ms<2000 for 30s.
+   Panels are diagnostic; see `docs/production/ha-observability-w257.md`.
+
 Panel thresholds mirror the alert rule thresholds where an alert exists, but
 the alert rules in `alerts.yml` remain the alerting source of truth; dashboard
 thresholds are visual only. Tune `postgres_exporter.yml` expected standbys,
@@ -244,8 +255,9 @@ The validator parses the dashboard JSON and checks:
   watcher metrics, and `node_*`/`up` from alerts) and fails closed on unknown
   or misnamed metrics, parser/source drift, or duplicate/secret-like keys and
   credential patterns;
-- dashboard coverage of all 36 SQL (10 alert + 26 W229 pool diagnostic), 29
-  native aux, 26 watcher, and 2 bridge timestamp metrics;
+- dashboard coverage of all 36 SQL (10 alert + 26 W229 pool diagnostic), 36
+  native aux (29 core + 7 optional W257 HA lease), 26 watcher, and 2 bridge
+  timestamp metrics;
 - `queries.sql` still contains the expected observability queries including
   `pgrust_memory_pool`; the exporter YAML still queries that view;
 - optional `promtool check rules` on a temporary generated file with all
@@ -257,8 +269,9 @@ The validator parses the dashboard JSON and checks:
   W229's 105-expression dashboard file was checked in the same cached image:
   **`SUCCESS: 105 rules found`** (see §5 / `docs/production/observability-live-results.md` W229).
 
-Limits: W217/W229 validated the dashboard statically only. **W234
-live-validated** it on one local arm64 Docker host: all 105 targets passed
+Limits: W217/W229 validated the dashboard statically only; W257 extends it
+statically with the HA lease row (67 panels / 112 targets; validator PASS).
+**W234 live-validated** it on one local arm64 Docker host at that time: all 105 targets passed
 Prometheus 3.17.0 API instant/range validation (0 parse/type errors; 41
 non-empty, 64 legitimately empty without aux/watcher/standby/systemd/TLS-
 report fixtures), and Grafana 13.4.1 file-provisioned the datasource +

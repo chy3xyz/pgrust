@@ -106,8 +106,9 @@ EXPECTED_SQL_ALERT_METRICS = {
 }
 
 EXPECTED_NATIVE_AUX_METRICS = {
-    # crates/backend/postmaster/instaux/src/metrics.rs (29 gauges; W195
-    # live scrape emitted the 26 always/usually-present families)
+    # crates/backend/postmaster/instaux/src/metrics.rs (36 gauges; W195
+    # live scrape emitted the 26 always/usually-present families; W257 adds
+    # 7 optional HA lease gauges emitted only when pgrust.ha_lease_file is set)
     "pgrust_instance_aux_up",
     "pgrust_instance_aux_ready",
     "pgrust_instance_aux_probe_startup_ok",
@@ -137,6 +138,13 @@ EXPECTED_NATIVE_AUX_METRICS = {
     "pgrust_instance_aux_lag_bytes",
     "pgrust_instance_aux_lag_ms",
     "pgrust_instance_aux_tls_not_after_timestamp_seconds",
+    "pgrust_instance_aux_ha_lease_valid",
+    "pgrust_instance_aux_ha_lease_remaining_ms",
+    "pgrust_instance_aux_ha_lease_wall_remaining_ms",
+    "pgrust_instance_aux_ha_lease_term",
+    "pgrust_instance_aux_ha_lease_epoch",
+    "pgrust_instance_aux_ha_lease_role_info",
+    "pgrust_instance_aux_ha_lease_block_info",
 }
 
 EXPECTED_BRIDGE_ONLY_METRICS = {
@@ -688,7 +696,7 @@ def validate_dashboard(
                 )
 
     # Required dashboard coverage: SQL (36: 10 alert + 26 W229 pool diagnostic),
-    # native aux (29), watcher (26).
+    # native aux (36 incl. W257 optional HA lease family), watcher (26).
     for label, required in (
         ("postgres_exporter SQL", contract["sql"]),
         ("native instance_aux /metrics", contract["native"]),

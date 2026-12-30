@@ -23,6 +23,7 @@ pub(crate) fn with_view<R>(f: impl FnOnce(&View<'_>) -> R) -> R {
         fence_reason: pgsync::lock(&SHARED.fence_reason).clone(),
         write_wedged: crate::liveness::write_wedged(now, limits.wedge_ms, external_wedged),
         limits,
+        ha_lease: crate::ha::status_snapshot(),
     };
     f(&v)
 }

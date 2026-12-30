@@ -25,10 +25,11 @@ compatible) deployment on a VPS. Companion files:
 - `deploy/monitoring/tests/test_monitoring.py` — stdlib unittest fixture and
   local mTLS mock-server regressions for both wrappers.
 - `deploy/monitoring/dashboards/pgrust-overview.json` — Grafana dashboard
-  `pgrust-overview` (W217, W229 memory pool; schemaVersion 39) covering SQL
-  contract (alert metrics + W229 `pgrust_memory_pool_*` diagnostics), native
-  aux `/metrics`, watcher textfile, host capacity, replication, and
-  TLS/backup/drill signals; `deploy/monitoring/dashboards/README.md` documents
+  `pgrust-overview` (W217, W229 memory pool, W257 HA lease; schemaVersion 39;
+  67 panels / 112 targets) covering SQL contract (alert metrics + W229
+  `pgrust_memory_pool_*` diagnostics), native aux `/metrics` (36 gauges
+  including optional W257 HA lease gauges), watcher textfile, host capacity,
+  replication, and TLS/backup/drill signals; `deploy/monitoring/dashboards/README.md` documents
   job-label assumptions, variables, metric/panel mapping, and provisioning;
   `deploy/monitoring/dashboards/dashboards-provisioning.yaml` is an example
   Grafana file-provisioning provider (no credentials).
@@ -96,8 +97,13 @@ Owned elsewhere (handoff pointers, not duplicated here):
 > endpoint is covered by local Rust unit tests and compiled e2e tests
 > (`crates/backend/postmaster/instaux`); W178 additionally live-validated it
 > with a real Prometheus 3.17.0 mTLS scrape (26 gauges, stability window,
-> 39 rules loaded/unit-tested) in a disposable Docker drill. See §9/§10 and
-> the W178 section of the live results doc. W195 additionally live-validated
+> 39 rules loaded/unit-tested at that time) in a disposable Docker drill. See
+> §9/§10 and the W178 section of the live results doc. W257 adds 7 optional
+> HA-lease aux gauges (`pgrust_instance_aux_ha_lease_*`, emitted only when
+> `pgrust.ha_lease_file` is configured) and 2 HA-lease alert rules
+> (`PgrustHALeaseInvalid`, `PgrustHALeaseExpiring`, 41 total), plus dashboard
+> panels 65-67; validation was local unit/bridge-fixture/promtool (3.17.0)
+> static only, no new live drill. W195 additionally live-validated
 > a real `node_exporter` textfile scrape of the watcher output
 > (healthcheck exit_code 0 healthy / 2 stopped), a real Alertmanager
 > firing+resolved notification for `PgrustInstanceDown` (live test-copy
@@ -115,7 +121,9 @@ Owned elsewhere (handoff pointers, not duplicated here):
 > the dashboard to 64 entries (6 rows / 58 panels, 105 targets) with a Hearth
 > memory-pool row for 26 diagnostic `pgrust_memory_pool_*` exporter gauges
 > from the optional `pgrust_memory_pool` view (SQL contract now 36 = 10 alert
-> + 26 pool diagnostics; no new alert rules). Validation was static only (no
+> + 26 pool diagnostics; no new alert rules at W229). W257 extends the dashboard
+> to 67 entries (7 rows / 60 panels, 112 targets) with HA lease panels 66-67
+> and 7 optional native aux HA lease gauges (native contract 36). Validation was static only (no
 > live Grafana rendering/datasource wiring or live postgres_exporter/
 > Prometheus scrape in W229); multi-host/clean-host deployments, x86_64, and
 > hosted CI remain open.
@@ -791,8 +799,8 @@ observability rows for one or more instances. Details live in
 
 - **UID/title/tags:** `pgrust-overview`, `pgrust Observability Overview`,
   tags `pgrust`, `postgres`, `observability`, `metrics`; Grafana
-  `schemaVersion` 39 (6 rows + 58 `stat`/`timeseries` panels, 105 PromQL
-  targets). No secrets, placeholder credentials, hardcoded datasource uid,
+  `schemaVersion` 39 (7 rows + 60 `stat`/`timeseries` panels, 112 PromQL
+  targets after W257). No secrets, placeholder credentials, hardcoded datasource uid,
   or raw SQL/log bodies.
 - **Template variables:** `datasource` (Prometheus datasource picker,
   referenced as `${datasource}` on every panel/target/query variable), `job`
@@ -805,11 +813,14 @@ observability rows for one or more instances. Details live in
   - **Status & availability:** `up{job="pgrust"}`, watcher
     `pgrust_healthcheck_exit_code`, `pgrust_instance_aux_up`/`ready`/`fenced`/
     `crash_restart`, `node_systemd_unit_state{name="pgrust.service",state="failed"}`.
-  - **Instance aux (mTLS `/metrics` or bridge):** all 29 native
+  - **Instance aux (mTLS `/metrics` or bridge):** all 36 native
     `pgrust_instance_aux_*` gauges from
     `crates/backend/postmaster/instaux/src/metrics.rs` (probes, flags, role/
     state/identity/epoch/term/timeline/liveness seq/age/wedged, connections,
-    data/wal disk bytes + budget, lag bytes/ms, TLS expiry) plus bridge-only
+    data/wal disk bytes + budget, lag bytes/ms, TLS expiry) plus optional
+    W257 HA lease gauges (`ha_lease_valid`, `_remaining_ms`,
+    `_wall_remaining_ms`, `_term`, `_epoch`, `_role_info`, `_block_info`;
+    emitted only when `pgrust.ha_lease_file` is set) and bridge-only
     `last_success_timestamp_seconds`/`scrape_timestamp_seconds`.
   - **SQL contract (`postgres_exporter`):** all 36 names from
     `postgres_exporter.yml`/`metrics_queries.sql` — the 10 alert-contract
@@ -826,6 +837,13 @@ observability rows for one or more instances. Details live in
     (`hearth`/`mimalloc`), resident sweep age, and warm-free share of claimed
     bytes. No alert rule/threshold contract; interpretation notes are in
     `deploy/monitoring/dashboards/README.md` §3 row 6.
+  - **HA lease (W257, optional `pgrust.ha_lease_file`):** panels 66-67 show
+    `/v1/status` `ext.ha_lease_*` (bridge) or native `/metrics` gauges:
+    validity, remaining until local fence deadline (min monotonic/wall),
+    wall-only remaining, term/epoch, role/block info labels. `valid=0` for 1m
+    triggers `PgrustHALeaseInvalid`; `valid=1` with `remaining_ms<2000` for
+    30s warns `PgrustHALeaseExpiring`. Series absent when HA is not
+    configured.
   - **Watcher textfile (`node_exporter`):** all 26 watcher metrics
     (healthcheck exit code/history, watcher last-run age, crash/memory
     counters, admission queue depth/alias/active/waiters/total_wait_ms/
@@ -860,7 +878,8 @@ observability rows for one or more instances. Details live in
   references, every metric/identifier in every expression against contracts
   parsed from `alerts.yml`, `postgres_exporter.yml`/`metrics_queries.sql`,
   `instaux/src/metrics.rs`, `pgrust_aux_bridge.py`, and
-  `pgrust_metrics_watcher.py`, full 36/29/26/2 coverage, no secret-like
+  `pgrust_metrics_watcher.py`, full 36/36/26/2 coverage (W257 native contract
+  36 = 29 core + 7 optional HA lease), no secret-like
   keys/values, and optional `promtool check rules` over all expressions
   (explicit `SKIP` if local `promtool` is absent). W217/W229 ran this
   statically only; there was no live Grafana server/datasource provisioning
@@ -1131,6 +1150,22 @@ Response playbooks:
    metadata without understanding epoch/term. If ready fails due to writes
    wedged/commit age, investigate disk/WAL stall before restarting.
 
+### HA lease invalid/expiring (`PgrustHALeaseInvalid`, `PgrustHALeaseExpiring`)
+
+1. Confirm HA is intended on this instance (`pgrust.ha_lease_file` set); the
+   `pgrust_instance_aux_ha_lease_*` series are absent otherwise.
+2. Check `ext.ha_lease_block` / `block_info` (`ok`, `ha_lease_expired`,
+   `ha_lease_missing`, `ha_lease_invalid`, `ha_lease_term_stale`,
+   `ha_lease_within_margin`, or `ha_lease_role_standby`) and `/v1/status`
+   `fence_reason`; inspect `pgrust-ha` supervisor logs, etcd quorum, lease
+   state file mode/owner/content age (`updated_unix_ms`), and
+   `pgrust-ha status`/`check` output. Do not hand-edit the lease file or
+   bypass fencing; a primary that fences itself requires controller
+   unfence/promote with higher term/epoch per `ha-production-deployment.md`.
+3. Expiring warnings with `valid=1` mean renewals are late or clock freshness
+   is off: check supervisor etcd latency/quorum, fencing runs blocking renewal,
+   host clock/NTP, and the W256 dual monotonic/wall deadline gate.
+
 ---
 
 ## 7. Capturing evidence for bug reports
@@ -1330,6 +1365,11 @@ wired):
    - `pgrust_instance_aux_ready` (`probes.ready.ok`; also 0 on bridge failure)
    - `pgrust_instance_aux_fenced` (`fenced`; omitted on bridge failure)
    - `pgrust_instance_aux_crash_restart` (`crash_restart`; omitted on failure)
+   - optional HA lease gauges (only when `pgrust.ha_lease_file` is set):
+     `pgrust_instance_aux_ha_lease_valid`, `_remaining_ms`,
+     `_wall_remaining_ms`, `_term`, `_epoch`, `_role_info{role}`,
+     `_block_info{block}` from `ext.ha_lease_*` (native `/metrics` emits the
+     same gauges)
    - diagnostic gauges listed in §1.4 (`probes.{startup,live}.ok`, role/
      server_state info, identity info, liveness seq/source/commit age/
      write_wedged, sample_age_ms, epoch/term/timeline, disk data/wal
@@ -1423,7 +1463,8 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   `docs/production/observability-live-results.md`). W178 also live-validated
   healthcheck (healthy and exit 2 after stop), watcher output,
   `postgres_exporter` custom queries ingested by Prometheus, and promtool unit
-  tests for all 39 alert rules.
+  tests for all 39 alert rules at that time (41 rules after W257, validated
+  locally with promtool 3.17.0 `check rules` and `test rules`).
 - **No default HTTP health endpoint.** Cross-reference:
   `docs/runbooks/operations.md` §9 states there is no built-in HTTP health
   endpoint; that is true for default config. `pgrust.instance_aux` is opt-in,
