@@ -5397,3 +5397,34 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   clock-jump injection or hardware run; runtime keepalive during blocking
   fence and `pgrust-ha status` CLI remain open; pgrust HA remains
   `production_supported=false`.
+
+## W246 update: clean 24 h 3,000-connection Linux x86_64 VPS soak (2026-12-30)
+
+- **Delivered/evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/`
+  (`README.md`, `evidence/soak-run-24h/{container-meta,run-meta,long-soak-meta,summary}.json`,
+  `samples.csv`, 289 checkpoints, `soak-long.driver.log`, `server.log`,
+  `server-stop.log`, `soak-launch.log`, `initdb.log`, `BUILD_INFO.txt`,
+  `SHA256SUMS`, `reanalysis-summary.json`). Local x86_64 `dist`/full artifact
+  from `2e28f540c6` (`postgres` SHA-256 `826de9ed...`), Ubuntu 24.04.3 VPS
+  (2 vCPU ~3.8 GiB RAM, unprivileged `pgrustlab`), fresh data-checksum
+  `initdb` on loopback, PG18.7 `pgbench`, `soak_long.sh` 3,000 idle / 0
+  active / 10×30s ramp / 24h hold / 30s samples / 300s checkpoints with default
+  thresholds unchanged.
+- **Result:** PASS all 7 checks; 2,892 rows / 86,676 s; cadence `max_gap_s=31`
+  `gap_count=0` `missed_intervals=0`; 289 checkpoints; 3,000 connections,
+  server alive; 0 errors/timeouts/cancels/sampler/server errors; RSS baseline
+  387.121 MB / peak 3,154.344 MB / steady 2,566.438 MB / end 2,187.988 MB;
+  0.7264 MB/conn (peak-delta 0.9224, limit 1.0); slope −3.428 MB/h (R² 0.0860,
+  2,881 hold points, limit 1.0); PSS baseline 367.366 / peak 3,145.363 MB;
+  clean shutdown (`cleanup_rc=0`). Local `soak_report.py` re-analysis matches
+  `summary.json` on all keys except `generated_at`. Host
+  `tcp_max_syn_backlog=256` warning recorded/not tuned. VPS4 temporary soak
+  data/artifact and temporary authorized key removed; no VPS1–VPS3 or other
+  services touched.
+- **Honest limits:** one 24h 3,000-idle run on a single 2-vCPU/4-GiB cloud VPS
+  over loopback; **not** the 72h G3 gate, not 5k connections, not active/OLTP,
+  no p99 latency, no passivated-floor/reconnect-storm, no native PG18
+  comparison, no multi-run variance, no HA/power-loss/hosted CI, and the
+  artifact is a local dist/full build not a signed release tarball. Prior
+  W133/W139 gap-tainted/incomplete runs remain documented; thresholds
+  unchanged.

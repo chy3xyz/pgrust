@@ -45,7 +45,17 @@ while `per_connection_memory`/`rss_slope`/errors still PASS (evidence under
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w171-long-soak-cadence/`). The
 already-running W139 automation still uses its old worktree scripts, so its
 final collect must still be recorded as gap-tainted manually; future runs use
-the gated analyzer.
+the gated analyzer. **W246 (2026-12-30)** then completed a separate clean 24h
+3,000-idle Linux x86_64 soak on a dedicated Ubuntu 24.04 VPS using the default
+harness and thresholds (fresh local `dist`/full artifact from `2e28f540c6`):
+2,892 samples, `max_gap_s=31`, `missed_intervals=0`, 0 errors/timeouts/
+cancels, 289 checkpoints, 0.7264 MB/conn steady delta, slope −3.428 MB/h
+(R²=0.0860), all 7 checks PASS, graceful shutdown; local re-analysis matches
+`summary.json`. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/` and
+`docs/production/soak-linux-results.md` W246 section. This closes the clean
+24h x86_64 3,000-idle result, not the 72h G3 gate, active/5k workload,
+multi-run variance, or hosted CI.
 
 ## Why this exists
 

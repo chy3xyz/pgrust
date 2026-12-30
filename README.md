@@ -291,8 +291,13 @@ plus archive-corruption scenarios, but they are not production PITR evidence.
 W145 adds a bounded weekly+manual soak CI lane (`.github/workflows/soak-ci.yml`,
 default 10m 1k idle + 64 active in a disposable `postgres:18` container); it is
 locally validated only (hosted dispatch pending) and is **not** a 24–72h soak
-replacement. W148 extends the experimental synchronous-replication drill with
-a bounded 30s soak (p50/p95/p99, acked-row verification, standby pause/restart
+replacement. W246 adds a separate clean 24h x86_64 3,000-idle VPS soak PASS
+(fresh `2e28f540c6` `dist`/full artifact; 2,892 samples, 0 missed intervals,
+0 errors/timeouts, 0.7264 MB/conn, slope −3.428 MB/h, 289 checkpoints; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/`), closing
+that 24h idle leg but not the 72h G3/5k/active/hosted soak gates. W148 extends
+the experimental synchronous-replication drill with a bounded 30s soak
+(p50/p95/p99, acked-row verification, standby pause/restart
 fault injection) and cross-flavor pgrust primary -> official PG18.7 standby
 validation; W150 adds a cascading async-only sync standby scenario and a
 repeated timeline 1->2->3 promotion chain (plus a 120 s bounded soak run); it
@@ -962,6 +967,21 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   `test_observability_live_drill.sh` 13, promtool 3.17.0 check/test rules
   SUCCESS; fixture/static only, no new live scrape/drill/hardware; supervisor/
   etcd metrics and long-fence keepalive still open; `production_supported=false`.
+- Clean 24 h 3,000-idle Linux x86_64 VPS soak (W246, 2026-12-30): fresh
+  local `dist`/`main_main/full` artifact from `2e28f540c6` (`postgres` SHA-256
+  `826de9ed...`), Ubuntu 24.04.3 VPS (2 vCPU, ~3.8 GiB RAM, unprivileged
+  `pgrustlab`), fresh data-checksum `initdb`, default `soak_long.sh` workload
+  (3,000 idle / 0 active, 10×30s ramp, 24h hold, 30s samples, 300s checkpoints,
+  thresholds unchanged). **PASS** all 7 checks: 2,892 samples / 86,676 s,
+  cadence `max_gap_s=31.0` / `missed_intervals=0`, 289 checkpoints, server
+  alive with 0 errors/timeouts/cancels/sampler/server errors, RSS baseline
+  387.121 / peak 3,154.344 / steady 2,566.438 / end 2,187.988 MB, **0.7264
+  MB/conn** (peak-delta 0.9224, limit 1.0), slope **−3.428 MB/h** (R² 0.0860),
+  clean shutdown; local `soak_report.py` re-analysis matches `summary.json`.
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w246-vps-clean-soak/`,
+  details `docs/production/soak-linux-results.md`; temporary VPS4 data/key
+  cleaned. **Limits:** single 24h idle/loopback run, not 72h G3/5k/active/
+  OLTP/multi-run/native-PG18/hosted CI/signed release.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

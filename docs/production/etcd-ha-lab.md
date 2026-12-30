@@ -5,8 +5,9 @@ three-member etcd v3.5.37 cluster was installed on three dedicated x86_64 KVM
 VPS (VPS1/VPS2/VPS3), secured with TLS/mTLS + etcd auth/RBAC and
 peer-restricted firewall rules, validated from VPS3, failure-tested by
 stopping one etcd process, and left running for subsequent pgrust HA live
-integration. VPS4 (active soak) was not touched; no existing
-`/opt/pgrust-lab/{art,pg18}` data or services were modified.
+integration. VPS4 (active soak) was not touched; the separate W246 soak later
+completed as a clean 24 h 3,000-idle PASS (`soak-linux-results.md`); no
+existing `/opt/pgrust-lab/{art,pg18}` data or services were modified.
 
 Evidence (no passwords/private keys; public certs only):
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w249-etcd-lab/`.
