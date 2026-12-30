@@ -222,6 +222,38 @@ groups:
             The server refuses client connections until the lifecycle
             controller unfences/promotes it; verify the fence reason.
 
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh ext.ha_lease_*
+      # fields (present only when pgrust.ha_lease_file HA is configured).
+      - alert: PgrustHALeaseInvalid
+        expr: pgrust_instance_aux_ha_lease_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust HA lease is invalid or expired"
+          description: >-
+            The instance aux reports the HA leader lease as invalid/expired/
+            fenced (ha_lease_block label and fence_reason in /v1/status). Check
+            pgrust-ha supervisor, etcd quorum, fencing outcome and lease state
+            file freshness; do not bypass fencing manually.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh ext.ha_lease_*
+      # fields (present only when pgrust.ha_lease_file HA is configured).
+      - alert: PgrustHALeaseExpiring
+        expr: pgrust_instance_aux_ha_lease_valid == 1 and pgrust_instance_aux_ha_lease_remaining_ms < 2000
+        for: 30s
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust HA lease is close to local expiry"
+          description: >-
+            The instance aux HA lease has less than 2 seconds remaining before
+            the local fence deadline. Check pgrust-ha supervisor renewals, etcd
+            reachability/quorum, request timeouts and clock freshness before
+            the primary fences itself.
+
   - name: pgrust-crash-recovery
     rules:
       # Source: pgrust_metrics_watcher.sh over <artifact-dir>/crashes.jsonl,

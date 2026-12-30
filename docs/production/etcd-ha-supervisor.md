@@ -332,6 +332,17 @@ No SI or safety-integrity claim is made.
   authenticated client smoke of the committed `EtcdClient`; automated tests are
   offline against a fake etcd server with the observed shapes.
 
+## W257: HA lease observability in instance aux metrics/alerts
+
+- `instaux/src/ha.rs` exposes a read-only `LeaseStatus` snapshot (`valid`,
+  `block`, `role`, `term`, `epoch`, `remaining_ms`, `wall_remaining_ms`) for
+  `/v1/status` `ext.ha_lease_*`, native `/metrics`
+  `pgrust_instance_aux_ha_lease_*`, and the Python aux bridge; emitted only
+  when `pgrust.ha_lease_file` is configured.
+- Two new optional alert rules (`PgrustHALeaseInvalid`, `PgrustHALeaseExpiring`)
+  and dashboard panels 65-67 cover the lease; supervisor/etcd metrics remain
+  TODO. See `docs/production/ha-observability-w257.md`.
+
 ## W256: fencing/lease liveness note and pre-update cleanup
 
 - `pgrust-ha check` now reports `fencing_timeout_may_outlive_lease_ttl` and

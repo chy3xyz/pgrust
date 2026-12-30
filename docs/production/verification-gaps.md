@@ -5363,3 +5363,37 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   check liveness warning; safety remains higher-term fail-closed retries); no
   new hardware/BMC/cloud fence or Linux filesystem power-loss, HA soak,
   hosted CI or external audit; pgrust HA remains `production_supported=false`.
+
+
+## W257 update: HA lease observability (instance aux metrics/alerts/dashboard)
+
+- **Delivered:** `instaux/src/ha.rs` now exposes a read-only `LeaseStatus`
+  snapshot (`valid`, `block`, `role`, `term`, `epoch`, `remaining_ms`,
+  `wall_remaining_ms`) and `status_at` returns `Problem::Expired` on wall
+  deadline; `/v1/status` `ext.ha_lease_*` and native `/metrics`
+  `pgrust_instance_aux_ha_lease_{valid,remaining_ms,wall_remaining_ms,term,epoch,role_info,block_info}`
+  are emitted only when `pgrust.ha_lease_file` is configured (golden
+  status_v1/non-HA behavior unchanged). `deploy/monitoring/pgrust_aux_bridge.py`
+  emits the same seven gauges from `ext.ha_lease_*`. Alerts
+  `PgrustHALeaseInvalid` (valid==0 for 1m, critical) and
+  `PgrustHALeaseExpiring` (valid==1 and remaining_ms<2000 for 30s, warning)
+  added (41 rules / 7 groups) with promtool unit tests + healthy baseline.
+  Dashboard gets row 65 and panels 66-67 (67 panels, 112 targets, 36 native
+  aux / 36 SQL / 26 watcher / 2 bridge contract). Docs updated: monitoring
+  README, dashboard README, `docs/runbooks/observability.md` (alert response +
+  §8.3 bridged sources), `docs/runbooks/ha-production-deployment.md` monitoring
+  checklist, HA qualification checklist, `docs/production/etcd-ha-supervisor.md`,
+  and new `docs/production/ha-observability-w257.md`.
+- **Validation:** instaux lib **27 passed**; init_small lib 22; ha_supervisor
+  28 integration; monitoring unittest **17 passed** (new
+  `test_ha_lease_ext_metrics_and_absent_when_unconfigured`); dashboard validator
+  PASS (`--self-test` 10 passed); `test_observability_live_drill.sh` 13
+  passed; promtool 3.17.0 `check rules` (41 rules found) and `test rules`
+  SUCCESS via local Docker; clippy `-D warnings` (instaux/init_small/
+  ha_supervisor), fmt, doc-paths, script-lint, security-ratchet clean.
+- **Honest limits:** fixture/static/unit/promtool validation only; no new live
+  Prometheus/Grafana scrape, Alertmanager firing, or HA end-to-end live drill
+  in W257; supervisor/etcd metrics/alerts not shipped; no new VM suspend/
+  clock-jump injection or hardware run; runtime keepalive during blocking
+  fence and `pgrust-ha status` CLI remain open; pgrust HA remains
+  `production_supported=false`.

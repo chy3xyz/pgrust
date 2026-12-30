@@ -835,7 +835,7 @@ save("prometheus-rules.json", rules_raw)
 groups = json.loads(rules_raw)["data"]["groups"]
 all_rules = [rule for group in groups for rule in group.get("rules", [])]
 assert len(groups) == 7, len(groups)
-assert len(all_rules) == 39, len(all_rules)
+assert len(all_rules) == 41, len(all_rules)
 assert all(rule.get("type") == "alerting" for rule in all_rules), [r.get("type") for r in all_rules]
 assert all(rule.get("health") != "err" for rule in all_rules), [r["name"] for r in all_rules if r.get("health") == "err"]
 
@@ -848,7 +848,7 @@ save("prometheus-query-liveness.json", fetch("/api/v1/query", {"query": "pgrust_
 summary = (
     "Prometheus healthy PASS: targets pgrust+pgrust-aux+node up; native 26 series; "
     "SQL exporter 10 metric names present; watcher healthcheck=0/queue=0 via "
-    "node job; 39 alert rules in 7 groups; 0 alerts; "
+    "node job; 41 alert rules in 7 groups; 0 alerts; "
     "identity_info keeps instance label (honor_labels=true)\n"
 )
 (evidence / "prometheus-healthy-validation.txt").write_text(summary, encoding="utf-8")

@@ -408,6 +408,65 @@ def add_verdict_family(families, probes, key):
         )
 
 
+def add_ha_lease_families(families, data):
+    ext = data.get("ext")
+    if not isinstance(ext, dict):
+        return
+    valid = ext.get("ha_lease_valid")
+    if not isinstance(valid, bool):
+        return
+    add_sample(
+        families,
+        "pgrust_instance_aux_ha_lease_valid",
+        "instance_aux HA lease valid from /v1/status (1 valid)",
+        "gauge",
+        {},
+        _bool_value(valid),
+    )
+    for field, metric, help_text in (
+        (
+            "ha_lease_remaining_ms",
+            "pgrust_instance_aux_ha_lease_remaining_ms",
+            "instance_aux HA lease remaining until local fence deadline (min mono/wall)",
+        ),
+        (
+            "ha_lease_wall_remaining_ms",
+            "pgrust_instance_aux_ha_lease_wall_remaining_ms",
+            "instance_aux HA lease remaining until wall deadline",
+        ),
+        (
+            "ha_lease_term",
+            "pgrust_instance_aux_ha_lease_term",
+            "instance_aux HA lease term from /v1/status",
+        ),
+        (
+            "ha_lease_epoch",
+            "pgrust_instance_aux_ha_lease_epoch",
+            "instance_aux HA lease epoch from /v1/status",
+        ),
+    ):
+        value = _number(ext.get(field))
+        if value is not None:
+            add_sample(families, metric, help_text, "gauge", {}, value)
+    for field, metric, label, help_text in (
+        (
+            "ha_lease_role",
+            "pgrust_instance_aux_ha_lease_role_info",
+            "role",
+            "instance_aux HA lease role info from /v1/status (primary|standby|none)",
+        ),
+        (
+            "ha_lease_block",
+            "pgrust_instance_aux_ha_lease_block_info",
+            "block",
+            "instance_aux HA lease block reason info from /v1/status",
+        ),
+    ):
+        value = ext.get(field)
+        if isinstance(value, str) and value:
+            add_sample(families, metric, help_text, "gauge", {label: value}, 1)
+
+
 def build_success_families(data, now):
     families = {}
     add_sample(
@@ -500,6 +559,8 @@ def build_success_families(data, now):
                 {},
                 value,
             )
+
+    add_ha_lease_families(families, data)
 
     liveness = data.get("liveness")
     if isinstance(liveness, dict):

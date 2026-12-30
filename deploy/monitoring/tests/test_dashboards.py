@@ -31,15 +31,15 @@ class DashboardValidatorTests(unittest.TestCase):
         summary = json.loads(proc.stdout)
         self.assertEqual(summary["status"], "PASS")
         self.assertEqual(summary["contract"]["sql_metrics"], 36)
-        self.assertEqual(summary["contract"]["native_aux_metrics"], 29)
+        self.assertEqual(summary["contract"]["native_aux_metrics"], 36)
         self.assertEqual(summary["contract"]["watcher_metrics"], 26)
         self.assertEqual(len(summary["dashboards"]), 1)
         report = summary["dashboards"][0]
         self.assertEqual(report["uid"], "pgrust-overview")
         self.assertEqual(report["errors"], [])
-        self.assertGreaterEqual(report["panel_count"], 64)
-        self.assertGreaterEqual(report["target_count"], 105)
-        self.assertEqual(len(report["metrics_used"]), 101)
+        self.assertGreaterEqual(report["panel_count"], 67)
+        self.assertGreaterEqual(report["target_count"], 112)
+        self.assertEqual(len(report["metrics_used"]), 108)
         for metric in (
             "pgrust_memory_pool_claimed_bytes",
             "pgrust_memory_pool_warm_free_bytes",

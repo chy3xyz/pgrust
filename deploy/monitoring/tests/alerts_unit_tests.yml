@@ -95,6 +95,38 @@ tests:
             exp_annotations:
               description: "The instance aux reports fenced=true (fence_reason in /v1/status). The server refuses client connections until the lifecycle controller unfences/promotes it; verify the fence reason."
               summary: "pgrust instance is fenced"
+  # PgrustHALeaseInvalid: pgrust_instance_aux_ha_lease_valid == 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_instance_aux_ha_lease_valid"
+        values: "0+0x3"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PgrustHALeaseInvalid
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              summary: "pgrust HA lease is invalid or expired"
+              description: "The instance aux reports the HA leader lease as invalid/expired/ fenced (ha_lease_block label and fence_reason in /v1/status). Check pgrust-ha supervisor, etcd quorum, fencing outcome and lease state file freshness; do not bypass fencing manually."
+  # PgrustHALeaseExpiring: valid == 1 and remaining_ms < 2000
+  - interval: 1m
+    input_series:
+      - series: "pgrust_instance_aux_ha_lease_valid"
+        values: "1+0x3"
+      - series: "pgrust_instance_aux_ha_lease_remaining_ms"
+        values: "1000+0x3"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PgrustHALeaseExpiring
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              summary: "pgrust HA lease is close to local expiry"
+              description: "The instance aux HA lease has less than 2 seconds remaining before the local fence deadline. Check pgrust-ha supervisor renewals, etcd reachability/quorum, request timeouts and clock freshness before the primary fences itself."
   # PgrustCrashRestartLogged: increase(pgrust_crash_log_events_total[15m]) > 0
   - interval: 1m
     input_series:
@@ -642,6 +674,10 @@ tests:
         values: "0+0x25"
       - series: "pgrust_instance_aux_crash_restart"
         values: "0+0x25"
+      - series: "pgrust_instance_aux_ha_lease_valid"
+        values: "1+0x25"
+      - series: "pgrust_instance_aux_ha_lease_remaining_ms"
+        values: "15000+0x25"
       - series: "pgrust_connections_current"
         values: "10+0x25"
       - series: "pgrust_connections_max"
@@ -677,6 +713,12 @@ tests:
         exp_alerts: []
       - eval_time: 20m
         alertname: PgrustInstanceFenced
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustHALeaseInvalid
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustHALeaseExpiring
         exp_alerts: []
       - eval_time: 20m
         alertname: PgrustAuxReportsCrashRestart

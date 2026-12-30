@@ -67,6 +67,17 @@ pub(crate) enum Status {
     Invalid(Problem),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseStatus {
+    pub valid: bool,
+    pub block: &'static str,
+    pub role: &'static str,
+    pub term: u64,
+    pub epoch: u64,
+    pub remaining_ms: i64,
+    pub wall_remaining_ms: i64,
+}
+
 fn parse_u64(field: &str, value: &str) -> Result<u64, String> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{field} must be an unsigned integer"));
@@ -305,11 +316,14 @@ impl Tracker {
         self.wall_deadline_ms
     }
 
-    fn status_at(&self, now: i64) -> Status {
+    fn status_at(&self, now: i64, now_wall_ms: i64) -> Status {
         match &self.base {
             Base::Problem(p) => Status::Invalid(p.clone()),
             Base::Valid => {
-                if self.deadline_ms <= 0 || now >= self.deadline_ms {
+                if self.deadline_ms <= 0
+                    || now >= self.deadline_ms
+                    || (self.wall_deadline_ms > 0 && now_wall_ms >= self.wall_deadline_ms)
+                {
                     Status::Invalid(Problem::Expired)
                 } else if self.term == 0 || self.last_content.is_none() {
                     Status::Invalid(Problem::Missing)
@@ -337,16 +351,16 @@ impl Tracker {
                 Ok(lease) => lease,
                 Err(msg) => {
                     self.base = Base::Problem(Problem::Invalid(msg));
-                    return self.status_at(now);
+                    return self.status_at(now, now_wall_ms);
                 }
             },
             Err(ReadError::Missing) => {
                 self.base = Base::Problem(Problem::Missing);
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             Err(ReadError::Io(msg)) => {
                 self.base = Base::Problem(Problem::Invalid(msg));
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
         };
         let changed = self.last_content.as_ref() != Some(&lease);
@@ -357,11 +371,11 @@ impl Tracker {
                     term: lease.term,
                     stored: self.term,
                 });
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             if lease.lease_remaining_ms <= self.margin_ms.max(0) as u64 {
                 self.base = Base::Problem(Problem::WithinMargin);
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             // Adopt the parsed term/epoch for diagnostics before the wall-clock
             // rejection so a stale primary lease reports its real term/epoch
@@ -378,17 +392,17 @@ impl Tracker {
                 self.base = Base::Problem(Problem::Invalid(
                     "updated_unix_ms is in the future".to_string(),
                 ));
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             let age_ms = now_wall_ms.saturating_sub(lease.updated_unix_ms).max(0);
             if age_ms >= lease.lease_remaining_ms as i64 {
                 self.base = Base::Problem(Problem::Expired);
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             let wall_remaining = (lease.lease_remaining_ms as i64).saturating_sub(age_ms);
             if wall_remaining <= self.margin_ms.max(0) {
                 self.base = Base::Problem(Problem::WithinMargin);
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             let usable = wall_remaining.saturating_sub(self.margin_ms.max(0));
             self.deadline_ms = now.saturating_add(usable);
@@ -403,11 +417,11 @@ impl Tracker {
                     term: lease.term,
                     stored: self.term,
                 });
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             if lease.lease_remaining_ms <= self.margin_ms.max(0) as u64 {
                 self.base = Base::Problem(Problem::WithinMargin);
-                return self.status_at(now);
+                return self.status_at(now, now_wall_ms);
             }
             if matches!(
                 self.base,
@@ -426,12 +440,16 @@ impl Tracker {
                 self.base = Base::Problem(Problem::Expired);
             }
         }
-        self.status_at(now)
+        self.status_at(now, now_wall_ms)
+    }
+
+    pub(crate) fn current_status_at(&self, now: i64, now_wall_ms: i64) -> Status {
+        self.status_at(now, now_wall_ms)
     }
 
     #[cfg(test)]
     pub(crate) fn current_status(&self, now: i64) -> Status {
-        self.status_at(now)
+        self.status_at(now, crate::shared::wall_ms())
     }
 }
 
@@ -562,6 +580,50 @@ pub(crate) fn reported_term() -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Read-only diagnostic snapshot for `/v1/status` ext + `/metrics`; None when
+/// HA is not configured. `remaining_ms` is the smaller of the local monotonic
+/// and wall deadlines (until this node fences itself), clamped at 0.
+pub(crate) fn status_snapshot() -> Option<LeaseStatus> {
+    let rt = pgsync::lock(&MONITOR);
+    if !rt.configured {
+        return None;
+    }
+    let now = crate::shared::now_ms();
+    let now_wall = crate::shared::wall_ms();
+    let status = rt.tracker.current_status_at(now, now_wall);
+    let block = status_block(&status).label();
+    let (valid, role, remaining_ms, wall_remaining_ms) = match &status {
+        Status::Valid { role, .. } => {
+            let mono_left = rt.tracker.deadline_ms().saturating_sub(now).max(0);
+            let wall_left = rt
+                .tracker
+                .wall_deadline_ms()
+                .saturating_sub(now_wall)
+                .max(0);
+            let remaining = mono_left.min(wall_left);
+            (
+                true,
+                match role {
+                    Role::Primary => "primary",
+                    Role::Standby => "standby",
+                },
+                remaining,
+                wall_left,
+            )
+        }
+        Status::Invalid(_) => (false, "none", 0, 0),
+    };
+    Some(LeaseStatus {
+        valid,
+        block,
+        role,
+        term: rt.tracker.term,
+        epoch: rt.tracker.epoch,
+        remaining_ms,
+        wall_remaining_ms,
+    })
 }
 
 /// Poll once for the aux loop. Returns a fence reason when a local primary has

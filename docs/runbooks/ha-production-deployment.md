@@ -392,8 +392,14 @@ is healthy and its local files are ready.
 - Aux mTLS `/metrics`/status: `pgrust_instance_aux_fenced==1`,
   `pgrust_instance_aux_ready!=1`, `role_info` not primary on intended leader,
   unexpected term/epoch/timeline jumps, certificate expiry; existing alerts
-  `PgrustInstanceFenced`, `PgrustInstanceAuxNotReady`; add supervisor/lease/
-  etcd alerts in your monitoring system (not yet shipped as production rules).
+  `PgrustInstanceFenced`, `PgrustInstanceAuxNotReady`. W257 adds optional HA
+  lease gauges `pgrust_instance_aux_ha_lease_{valid,remaining_ms,
+  wall_remaining_ms,term,epoch,role_info,block_info}` (emitted only when
+  `pgrust.ha_lease_file` is configured, via aux `/metrics` or bridge
+  `ext.ha_lease_*`) and rules `PgrustHALeaseInvalid` (valid=0 for 1m) and
+  `PgrustHALeaseExpiring` (remaining_ms<2000 for 30s); see
+  `docs/production/ha-observability-w257.md`. Supervisor/etcd metrics and
+  alerts are still not shipped; add them in your monitoring system.
 - etcd: member health/quorum, leader changes, disk fsync latency, auth token
   errors, prefix keys `term`/`leader`/`last_leader`, endpoint reachability from
   every data node. Alert on failure to reach quorum and on fencing attempts.

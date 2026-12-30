@@ -33,7 +33,7 @@
 #      sends the firing alert to a local loopback webhook receiver that
 #      appends payloads to a JSONL evidence file. Then restart primary +
 #      exporter and assert node_exporter returns to exit_code 0 and
-#      Alertmanager sends a resolved notification. All 39 alert expressions
+#      Alertmanager sends a resolved notification. All 41 alert expressions
 #      are additionally covered by promtool unit tests
 #      (deploy/monitoring/tests/alerts_unit_tests.yml).
 #
@@ -216,7 +216,7 @@ if [[ "$MODE" = "dry-run" ]]; then
        send_resolved) + Prometheus (mTLS + exporter + node scrapes; live
        TEST COPY of alerts.yml with PgrustInstanceDown for: 0s, production
        for: 2m unchanged and promtool-checked), validate promtool
-       config/rules/test rules/metrics, query API, 39 rules and scrape
+       config/rules/test rules/metrics, query API, 41 rules and scrape
        stability for $OBSERVE_SECONDS seconds with no alerts firing
    10. best-effort physical standby via official PG18 pg_basebackup + pgrust
        hot standby; assert streaming/lag/WAL-receiver metrics, else record
@@ -1089,12 +1089,12 @@ docker run --rm --entrypoint /bin/promtool \
   > "$EVIDENCE_DIR/logs/promtool-check-rules.log" 2>&1
 promtool_rc=$?
 set -e
-if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 39 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules.log"; then
+if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 41 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules.log"; then
   cat "$EVIDENCE_DIR/logs/promtool-check-rules.log" >&2
-  die "promtool check rules failed or did not find 39 rules"
+  die "promtool check rules failed or did not find 41 rules"
 fi
 
-# The live test copy must also be valid rules (same 39 rules, for: 0s only
+# The live test copy must also be valid rules (same 41 rules, for: 0s only
 # on PgrustInstanceDown) -- production alerts.yml above stays for: 2m.
 set +e
 docker run --rm --entrypoint /bin/promtool \
@@ -1103,9 +1103,9 @@ docker run --rm --entrypoint /bin/promtool \
   > "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log" 2>&1
 promtool_rc=$?
 set -e
-if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 39 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log"; then
+if [[ "$promtool_rc" -ne 0 ]] || ! grep -q 'SUCCESS: 41 rules found' "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log"; then
   cat "$EVIDENCE_DIR/logs/promtool-check-rules-testcopy.log" >&2
-  die "promtool check rules (live test copy) failed or did not find 39 rules"
+  die "promtool check rules (live test copy) failed or did not find 41 rules"
 fi
 
 # Watcher textfile through promtool as well (node_exporter serves exactly

@@ -128,6 +128,15 @@ pub(crate) fn render(v: &View<'_>) -> String {
             ExtValue::Text(t) => j.str(Some(k), t),
         }
     }
+    if let Some(ha) = &v.ha_lease {
+        j.bool(Some("ha_lease_valid"), ha.valid);
+        j.str(Some("ha_lease_block"), ha.block);
+        j.str(Some("ha_lease_role"), ha.role);
+        j.uint(Some("ha_lease_term"), ha.term);
+        j.uint(Some("ha_lease_epoch"), ha.epoch);
+        j.int(Some("ha_lease_remaining_ms"), ha.remaining_ms);
+        j.int(Some("ha_lease_wall_remaining_ms"), ha.wall_remaining_ms);
+    }
     j.close();
     j.close();
     j.finish()

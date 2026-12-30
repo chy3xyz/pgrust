@@ -1234,3 +1234,19 @@ and evidence only (no code/config/test changes).
   then reports unavailable); no live Prometheus/Grafana render/exporter scrape
   in W237; observability only — **≤1 MB/conn target still unmet**
   (~1.08–1.26 MB/conn W123/W128), no per-connection live/stack reduction.
+
+
+## W257: HA lease instance-aux observability (static/fixture/promtool only)
+
+- Added `/v1/status` `ext.ha_lease_*`, native `/metrics`
+  `pgrust_instance_aux_ha_lease_*` (7 optional gauges, emitted only when
+  `pgrust.ha_lease_file` is configured), and the same bridge textfile gauges.
+- Added `PgrustHALeaseInvalid` (valid==0 for 1m) and `PgrustHALeaseExpiring`
+  (valid==1 and remaining_ms<2000 for 30s): 41 alert rules in 7 groups with
+  promtool 3.17.0 unit tests and dashboard row/panels 65-67 (67 panels, 112
+  targets; validator contract 36 native aux / 36 SQL / 26 watcher / 2 bridge).
+- Validation was local Rust unit tests (instaux lib 27), Python monitoring
+  tests (17), dashboard validator/self-test, `test_observability_live_drill.sh`
+  (13), promtool `check rules` (41 SUCCESS) + `test rules` (SUCCESS). No new
+  live Prometheus/Grafana scrape or alert-firing drill; details and limits in
+  `docs/production/ha-observability-w257.md`.
