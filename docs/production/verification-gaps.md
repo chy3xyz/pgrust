@@ -5332,3 +5332,34 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   loss/clock skew, cert rotation/CRL, HA load soak, hosted CI or external
   audit; pgrust HA remains `production_supported=false`; native PG18 source of
   truth.
+
+## W256 update: HA data-plane wall-deadline gate + supervisor cleanup
+
+- **Delivered:** `init_small::instaux` now stores/publishes `wall_deadline_ms`
+  alongside the monotonic deadline from `instaux/src/ha.rs`; connection
+  admission, statement/commit/prepare gates and `ha_primary_lease_block` check
+  both `pg_clock::mono_ms()` and `pg_clock::wall_us()/1000` (a clock jump or
+  frozen monotonic clock cannot leave primary writes open until the next aux
+  tick). Lease parser bounds: `lease_ttl_ms <= 3_600_000`, `updated_unix_ms >=
+  0`; stale primary lease adopts parsed term/epoch after the within-margin
+  check so fence reason shows real `term/epoch` (e.g. `HA lease expired
+  (term=3 epoch=2)`) while standby `remaining=0` still reports `term=null`.
+  New e2e test `ha_primary_starting_with_stale_lease_is_immediately_fenced`
+  (updated_unix_ms 2 min old, remaining 60 s -> immediately fenced, read/write
+  rejected with SQLSTATE 57P03). `pgrust-ha check` adds
+  `fencing_timeout_may_outlive_lease_ttl` + plan warning when fencing timeout
+  >= lease TTL; `on_acquired` pre-`record_last_leader` failure paths (11 call
+  sites) now pass `restore=false` (no redundant restore CAS before last_leader
+  is written); config/lease test asserts both warning values.
+- **Validation:** instaux lib **26 passed**; init_small lib **22 passed**;
+  pgrust_ha_supervisor **28 integration passed** (config/lease 5, etcd 4,
+  fencing/watchdog 4, leadership 11, tls/aux/cli 4); instaux e2e **14/14
+  passed** on macOS arm64 debug binary + Homebrew PG18.7 initdb/psql; clippy
+  `-D warnings` on touched crates, fmt, doc-paths, script-lint,
+  security-ratchet.
+- **Honest limits:** code/e2e-only hardening on top of W255's single manual
+  macOS/APFS power-cut cycle; no live VM suspend/clock-jump fault injection;
+  runtime etcd lease keepalive during blocking fence not implemented (only
+  check liveness warning; safety remains higher-term fail-closed retries); no
+  new hardware/BMC/cloud fence or Linux filesystem power-loss, HA soak,
+  hosted CI or external audit; pgrust HA remains `production_supported=false`.

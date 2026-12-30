@@ -455,7 +455,8 @@ fn ha_write_gate_blocks_fenced_or_primary_without_valid_lease() {
     instaux::set_ha_configured(true);
     instaux::set_ha_local_primary(true);
     let now = pg_clock::mono_ms();
-    instaux::publish_ha_lease(true, now + 60_000, true, 9, 4, HaBlock::None);
+    let wall = pg_clock::wall_us().div_euclid(1_000);
+    instaux::publish_ha_lease(true, now + 60_000, wall + 60_000, true, 9, 4, HaBlock::None);
     assert!(
         instaux::ha_write_gate_error().is_none(),
         "valid primary lease permits writes"
@@ -464,7 +465,7 @@ fn ha_write_gate_blocks_fenced_or_primary_without_valid_lease() {
     assert_eq!(instaux::ha_lease_epoch(), 4);
 
     // Deadline race: even before the monitor's next tick, the clock decides.
-    instaux::publish_ha_lease(true, now - 1, true, 9, 4, HaBlock::None);
+    instaux::publish_ha_lease(true, now - 1, wall + 60_000, true, 9, 4, HaBlock::None);
     let err = instaux::ha_write_gate_error().expect("expired lease blocks");
     assert_eq!(err.sqlstate(), types_error::ERRCODE_CANNOT_CONNECT_NOW);
     assert!(
@@ -480,7 +481,7 @@ fn ha_write_gate_blocks_fenced_or_primary_without_valid_lease() {
         instaux::ha_write_gate_error().is_none(),
         "standby read commits stay open"
     );
-    instaux::publish_ha_lease(false, 0, false, 9, 4, HaBlock::LeaseRoleStandby);
+    instaux::publish_ha_lease(false, 0, 0, false, 9, 4, HaBlock::LeaseRoleStandby);
     assert_eq!(instaux::ha_primary_lease_block(), HaBlock::LeaseRoleStandby);
     assert!(instaux::ha_write_gate_error().is_none());
 
@@ -492,8 +493,15 @@ fn ha_write_gate_blocks_fenced_or_primary_without_valid_lease() {
         err.message()
     );
 
-    instaux::publish_ha_lease(true, now + 60_000, true, 9, 4, HaBlock::None);
+    instaux::publish_ha_lease(true, now + 60_000, wall + 60_000, true, 9, 4, HaBlock::None);
     assert!(instaux::ha_write_gate_error().is_none());
+    // Wall deadline race: blocks even if the monotonic deadline is still valid
+    // (covers wall-clock jumps / frozen monotonic clock between aux ticks).
+    instaux::publish_ha_lease(true, now + 60_000, wall - 1, true, 9, 4, HaBlock::None);
+    let err = instaux::ha_write_gate_error().expect("wall-expired lease blocks");
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_CANNOT_CONNECT_NOW);
+    assert!(err.message().contains("expired"), "{}", err.message());
+    instaux::publish_ha_lease(true, now + 60_000, wall + 60_000, true, 9, 4, HaBlock::None);
     instaux::set_fenced(true);
     let err = instaux::ha_write_gate_error().expect("global fence blocks");
     assert_eq!(err.sqlstate(), types_error::ERRCODE_CANNOT_CONNECT_NOW);

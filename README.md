@@ -940,6 +940,17 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   smart plug/PDU/BMC/STONITH or hardware watchdog (operator-attested marker),
   macOS/APFS not Linux production FS, debug build + manually patched OpenSSL
   dylibs, all etcd containers on one host, no stress/soak/audit/hosted CI.
+- HA data-plane/supervisor hardening (W256): publishes monotonic + wall
+  lease deadlines into the connection/statement/commit/prepare data-plane gate
+  (clock jump/frozen monotonic clock covered before next aux tick); parser
+  bounds (`lease_ttl_ms <= 3_600_000`, `updated_unix_ms >= 0`); stale primary
+  lease reports parsed term/epoch in fence reason while standby `remaining=0`
+  keeps term null; new stale-lease startup e2e; `pgrust-ha check` flags
+  fencing timeout potentially outliving lease TTL; pre-`record_last_leader`
+  failure paths skip redundant restore CAS. Tests: instaux lib 26, init_small
+  lib 22, ha_supervisor 28 integration, instaux e2e 14/14; code/e2e only, no
+  new hardware test; long-fence runtime keepalive still open;
+  `production_supported=false`.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

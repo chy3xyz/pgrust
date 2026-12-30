@@ -516,7 +516,11 @@ fn ha_lease_parser_accepts_contract_and_rejects_bad_schema() {
         base(&|t| *t = t.replace("lease_remaining_ms=10000", "lease_remaining_ms=10001")).is_err()
     );
     assert!(base(&|t| *t = t.replace("lease_ttl_ms=10000", "lease_ttl_ms=0")).is_err());
+    assert!(base(&|t| *t = t.replace("lease_ttl_ms=10000", "lease_ttl_ms=3600001")).is_err());
     assert!(base(&|t| *t = t.replace("renew_seq=0", "renew_seq=-1")).is_err());
+    assert!(
+        base(&|t| *t = t.replace("updated_unix_ms=1700000000000", "updated_unix_ms=-1")).is_err()
+    );
     assert!(
         base(&|t| *t = t.replace("updated_unix_ms=1700000000000", "updated_unix_ms=1.5")).is_err()
     );
@@ -616,6 +620,8 @@ fn ha_tracker_wall_clock_rejects_stale_future_and_suspend_leases() {
         t.poll(1000, TEST_WALL_MS + 5000, Ok(bytes.clone())),
         crate::ha::Status::Invalid(crate::ha::Problem::Expired)
     );
+    assert_eq!(t.tracked_term(), Some(5));
+    assert_eq!(t.tracked_epoch(), 3);
 
     // Partial wall-clock age reduces the local monotonic deadline.
     let mut t2 = crate::ha::Tracker::new(100);
@@ -639,6 +645,7 @@ fn ha_tracker_wall_clock_rejects_stale_future_and_suspend_leases() {
         t3.poll(1000, TEST_WALL_MS - 2000, Ok(bytes.clone())),
         crate::ha::Status::Invalid(crate::ha::Problem::Invalid(_))
     ));
+    assert_eq!(t3.tracked_term(), Some(5));
 
     // Unchanged content cannot outlive its wall deadline even if the
     // monotonic clock is frozen/slow (VM suspend): first poll valid, second
@@ -853,7 +860,7 @@ fn ha_runtime_status_and_promote_precheck_use_fresh_lease() {
 
     write(&lease_bytes(7, 2, "standby", 2, 0));
     assert!(crate::ha::promote_check(Some(8)).is_err());
-    assert!(!crate::ha::reported_term().is_some_and(|t| t == 8));
+    assert!(crate::ha::reported_term().is_none_or(|t| t != 8));
 
     write(&lease_bytes(8, 3, "primary", 3, 60_000));
     assert_eq!(crate::ha::promote_check(Some(8)), Ok(()));

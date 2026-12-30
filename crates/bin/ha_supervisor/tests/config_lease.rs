@@ -261,6 +261,23 @@ fn config_file_permissions_symlink_and_runtime_validation() {
         fv.fencing_executable.as_deref(),
         Some(fence_ok.to_str().unwrap())
     );
+    // check reports when the fence timeout may outlive the acquisition lease.
+    let mut v_long_fence = v.clone();
+    v_long_fence["fencing_timeout_seconds"] = Value::from(30);
+    v_long_fence["lease_ttl_seconds"] = Value::from(10);
+    let cfg_long = parse_config(&v_long_fence.to_string()).unwrap();
+    let report_long = pgrust_ha_supervisor::check::check_report_from_config(
+        &cfg_long,
+        &validate_runtime_files(&cfg_long).unwrap(),
+    );
+    assert_eq!(report_long["fencing_timeout_may_outlive_lease_ttl"], true);
+    assert!(report_long["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p.as_str().unwrap_or("").contains("may-outlive")));
+    let report_short = run_check(path.to_str().unwrap()).unwrap();
+    assert_eq!(report_short["fencing_timeout_may_outlive_lease_ttl"], false);
     let mut v = value.clone();
     v["fencing_command"] = serde_json::json!(["/definitely/not/a/real/fencing-binary"]);
     let cfg = parse_config(&v.to_string()).unwrap();

@@ -57,6 +57,7 @@ static HA_LEASE_VALID: AtomicBool = AtomicBool::new(false);
 static HA_LEASE_PRIMARY_ROLE: AtomicBool = AtomicBool::new(false);
 static HA_LEASE_BLOCK: AtomicU8 = AtomicU8::new(HaBlock::None as u8);
 static HA_LEASE_DEADLINE_MS: AtomicI64 = AtomicI64::new(0);
+static HA_LEASE_WALL_DEADLINE_MS: AtomicI64 = AtomicI64::new(0);
 static HA_LEASE_TERM: AtomicU64 = AtomicU64::new(0);
 static HA_LEASE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -94,6 +95,7 @@ pub fn set_ha_configured(on: bool) {
         HA_LEASE_PRIMARY_ROLE.store(false, Ordering::Release);
         HA_LEASE_BLOCK.store(HaBlock::None as u8, Ordering::Release);
         HA_LEASE_DEADLINE_MS.store(0, Ordering::Release);
+        HA_LEASE_WALL_DEADLINE_MS.store(0, Ordering::Release);
         HA_LEASE_TERM.store(0, Ordering::Release);
         HA_LEASE_EPOCH.store(0, Ordering::Release);
     }
@@ -113,6 +115,7 @@ pub fn ha_local_primary() -> bool {
 pub fn publish_ha_lease(
     valid: bool,
     deadline_ms: i64,
+    wall_deadline_ms: i64,
     primary_role: bool,
     term: u64,
     epoch: u64,
@@ -121,6 +124,7 @@ pub fn publish_ha_lease(
     HA_LEASE_VALID.store(valid, Ordering::Release);
     HA_LEASE_PRIMARY_ROLE.store(primary_role, Ordering::Release);
     HA_LEASE_DEADLINE_MS.store(deadline_ms, Ordering::Release);
+    HA_LEASE_WALL_DEADLINE_MS.store(wall_deadline_ms, Ordering::Release);
     HA_LEASE_TERM.store(term, Ordering::Release);
     HA_LEASE_EPOCH.store(epoch, Ordering::Release);
     HA_LEASE_BLOCK.store(block as u8, Ordering::Release);
@@ -134,7 +138,7 @@ pub fn ha_lease_epoch() -> u64 {
     HA_LEASE_EPOCH.load(Ordering::Acquire)
 }
 
-fn ha_primary_block_at(now: i64) -> HaBlock {
+fn ha_primary_block_at(now: i64, now_wall_ms: i64) -> HaBlock {
     if !ha_configured() {
         return HaBlock::None;
     }
@@ -152,13 +156,23 @@ fn ha_primary_block_at(now: i64) -> HaBlock {
     if deadline <= 0 || now >= deadline {
         return HaBlock::LeaseExpired;
     }
+    let wall_deadline = HA_LEASE_WALL_DEADLINE_MS.load(Ordering::Acquire);
+    if wall_deadline > 0 && now_wall_ms >= wall_deadline {
+        return HaBlock::LeaseExpired;
+    }
     HaBlock::None
 }
 
-/// The primary lease block evaluated against the current monotonic clock. Used by
-/// connection admission in PM_RUN and by the transaction/statement write gate.
+fn current_wall_ms() -> i64 {
+    pg_clock::wall_us().div_euclid(1_000)
+}
+
+/// The primary lease block evaluated against the current monotonic and wall
+/// clocks. Used by connection admission in PM_RUN and by the
+/// transaction/statement write gate so a frozen monotonic clock / VM suspend
+/// cannot stretch a lease past its wall deadline between aux ticks.
 pub fn ha_primary_lease_block() -> HaBlock {
-    ha_primary_block_at(pg_clock::mono_ms())
+    ha_primary_block_at(pg_clock::mono_ms(), current_wall_ms())
 }
 
 fn ha_block_message(block: HaBlock, term: u64) -> String {
@@ -200,7 +214,7 @@ pub fn ha_write_gate_error() -> Option<Box<PgError>> {
     if !ha_local_primary() {
         return None;
     }
-    let block = ha_primary_block_at(pg_clock::mono_ms());
+    let block = ha_primary_block_at(pg_clock::mono_ms(), current_wall_ms());
     if block == HaBlock::None {
         None
     } else {

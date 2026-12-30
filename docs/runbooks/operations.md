@@ -957,3 +957,13 @@ auto-unfence; the supervisor must write a valid primary lease and explicitly
 and returns 409 `term_mismatch` on failure. Production still requires a real
 etcd/lease supervisor, watchdog, external fencing/STONITH design, and live
 qualification; pgrust makes no production HA claim from this mechanism alone.
+
+**W256 data-plane wall gate:** the published lease view includes both the
+monotonic deadline and the wall deadline (`updated_unix_ms + remaining_ms -
+safety_margin_ms`). Connection admission / statement / commit / prepare gates
+check both against `pg_clock::mono_ms()` and `pg_clock::wall_us()/1000`, so a
+wall-clock jump or frozen monotonic clock cannot leave a primary writable until
+the next aux tick. Parser bounds: `lease_ttl_ms <= 3_600_000` and
+`updated_unix_ms >= 0`. Stale primary leases now report their parsed term/epoch
+in the fence reason (e.g. `HA lease expired (term=3 epoch=2)`); standby
+`remaining=0` leases still report `term=null`.

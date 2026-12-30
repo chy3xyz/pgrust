@@ -961,8 +961,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
         };
@@ -974,8 +975,9 @@ impl Engine {
                 &old_last,
                 &leader_bytes,
                 false,
-                true,
+                false,
             );
+
             return;
         }
         self.update_epoch_from_aux(&status0);
@@ -991,8 +993,9 @@ impl Engine {
                 &old_last,
                 &leader_bytes,
                 true,
-                true,
+                false,
             );
+
             return;
         }
         if old_is_other {
@@ -1034,6 +1037,7 @@ impl Engine {
                     false,
                     false,
                 );
+
                 return;
             }
         } else if old_is_self {
@@ -1057,8 +1061,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
             Err(e) => {
@@ -1073,8 +1078,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
         }
@@ -1088,8 +1094,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
             Err(e) => {
@@ -1104,8 +1111,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
         }
@@ -1123,8 +1131,9 @@ impl Engine {
                     &old_last,
                     &leader_bytes,
                     false,
-                    true,
+                    false,
                 );
+
                 return;
             }
         };
@@ -1136,8 +1145,9 @@ impl Engine {
                 &old_last,
                 &leader_bytes,
                 false,
-                true,
+                false,
             );
+
             return;
         }
         self.update_epoch_from_aux(&status1);
@@ -1149,8 +1159,9 @@ impl Engine {
                 &old_last,
                 &leader_bytes,
                 true,
-                true,
+                false,
             );
+
             return;
         }
         if !self.record_last_leader(new_term, lease_id, &old_last, &leader_bytes) {
