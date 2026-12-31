@@ -61,8 +61,9 @@ Lanes:
                       offline tests (49 cases, W182), benchmark gate
                       check/dry-run + offline fixtures/stubs self-tests (W189),
                       and W204 self-tests for workspace-tests-full (43),
-                      sanitizers (60), live-drill-matrix (59), and
-                      crash/fuzz live-gap wiring (56)
+                      sanitizers (60), live-drill-matrix (59),
+                      crash/fuzz live-gap wiring (56), and W259 single-node
+                      preflight offline tests (238 cases)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -140,6 +141,9 @@ plus the local-only concurrency-models lane):
                                       test_ha_multicontainer_report.py (17 cases),
                                       scripts/ops/test_preflight_upgrade.sh
                                       (PGRUST_FORMAT/CRC/v0.3 scan/legacy-current),
+                                      scripts/ops/test_single_node_preflight.sh
+                                      (238 cases; W259 single-node artifact/
+                                      deploy/backup-env/PGDATA metadata checks),
                                       scripts/ops/test_walgen_fault_repair_drill.sh
                                       (23 cases), scripts/ops/test_walgen_fault_shim.sh
                                       (PASS on Linux with cc+/proc; explicit SKIP on
@@ -716,6 +720,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_preflight_upgrade.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_single_node_preflight.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_single_node_preflight.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_single_node_preflight.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_single_node_preflight.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_single_node_preflight.sh offline tests OK"
 
     if ! out="$(bash scripts/replication/test_replication_drills.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

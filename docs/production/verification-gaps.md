@@ -5481,3 +5481,40 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   `fencing_timeout_may_outlive_lease_ttl` warning remains; pgrust HA remains
   `production_supported=false`. Details:
   `docs/production/ha-acquisition-keepalive-w258.md`.
+
+## W259 update: single-node support matrix + read-only preflight (2026-12-31)
+
+- **Delivered:** `docs/production/single-node-support-matrix.md` freezes the
+  v0.4-beta single-node deployment shape/non-scope (PG18.6 compat,
+  `PGRUST_FORMAT` v1, UTF8-only, systemd/supervisor baseline,
+  `io_method=sync`/`max_stack_depth=60000`, bundled extensions/no C extension
+  ABI, pgrcolumnar limits, native PG18 backup/PITR path, HA/standby excluded,
+  release-tarball W260 gap). `scripts/ops/single_node_preflight.sh` is a
+  read-only static check: six pgrust binaries/share + exact `postgres
+  --version`, official PG18 tool majors/no `pgrust`, systemd and five backup
+  service/timer/env baselines (rejects `WatchdogSec`, non-false
+  `MemoryDenyWriteExecute`, inline secret `Environment=`, experimental pgrust
+  PITR flags), optional `--backup-env` line-by-line parse (no source/exec;
+  file/secret owner+mode metadata; active secret-value keys rejected; secret
+  values/contents never printed) and read-only `--data-dir` metadata
+  (`PG_VERSION=18.6`, `PGRUST_FORMAT` fields, non-empty `global/pg_control`,
+  `base/`/`pg_wal/`/`global/`, `standby.signal`/HA lease FAIL,
+  `recovery.signal`/`postmaster.pid` WARN; no table/WAL/catalog data content
+  reads). Supports `--strict`, `--json`, `--help`; exits 0/1/2.
+- **Validation:** offline `scripts/ops/test_single_node_preflight.sh`
+  **238 passed / 0 failed** (help, baseline PASS/strict/JSON/read-only
+  snapshot, omitted optional inputs WARN, artifact/tool versions/missing
+  binaries, deploy/unit/env baseline and unsupported directives, backup env
+  permissions/owner/symlink/secret-value rejections and canary non-disclosure,
+  PGDATA format/signal/HA-lease cases, usage errors); wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`; `bash -n`,
+  `shellcheck -S warning`, `doc-paths`, `script-lint`, `git diff --check`;
+  backup/PITR runbook reconciled with shipped pgrust
+  `pg_checksums`/`pg_controldata`/`pg_waldump` binaries.
+- **Not proven / still open:** preflight does not verify online server
+  encoding (UTF8-only; requires `psql`/`preflight_upgrade.sh`), installed
+  extension behavior, backup/restore/PITR success or RTO/RPO, true power-loss/
+  fsync/EIO/ENOSPC, active workload/soak, audit/signing, or HA/fencing.
+  Release tarballs still omit `scripts/ops`, `deploy`, `docs/runbooks` and
+  official PG18 backup/restore tools (W260); G0/G1/G2/G4 exit gates remain
+  open; pgrust remains `v0.4-beta` and not recommended for production.
