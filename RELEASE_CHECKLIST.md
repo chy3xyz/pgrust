@@ -95,9 +95,17 @@ release notes and checklist record.
       `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`,
       `SMOKE_OK`, byte-identical rerun; evidence outside the repo under
       `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`
-      and `docs/release/release-artifact-validation.md` §13). That local
-      macOS evidence still leaves Linux real W260-layout rebuilds, upload,
-      hosted dry-run/release, and Developer ID signing/notarization pending.
+      and `docs/release/release-artifact-validation.md` §13). W262 also
+      rebuilt and live-smoked the W260 layout locally in Docker for
+      `linux-aarch64` (tarball SHA-256
+      `24cb35ca7f46d4b63ef4684fa054bba3547f255689d256000da1ce0e0b19c131`) and
+      `linux-x86_64` (SHA-256
+      `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b`)
+      from clean `cacf4547c7` with fresh SBOM/`assemble_release_assets.sh`
+      PASS and `SMOKE_OK` (`docs/release/release-artifact-validation.md`
+      §14). Local macOS/Linux evidence still leaves upload, hosted
+      dry-run/release, native-x86_64 host smoke, and Developer ID
+      signing/notarization pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit

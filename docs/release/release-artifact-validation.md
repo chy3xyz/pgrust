@@ -49,9 +49,10 @@ payload and are not measurements of the new tarball; W260's own evidence is
 offline fixture packaging/assembly/lint tests only. **W261 update
 (2026-12-31):** W261 then performed a real full local macOS arm64 `dist`
 rebuild + W260-layout packaging + packaged live smoke on clean `32d7a0a702`
-(§13); Linux x86_64/aarch64 real W260-layout rebuild/smoke and hosted runs
-remain pending. Official PostgreSQL 18 client/server/backup tools remain
-outside the tarball.
+(§13), and W262 then performed local Linux aarch64/x86_64 real `dist`
+rebuilds + packaging + SBOM/assembly + packaged live smoke of the W260 layout
+(§14). Hosted runs remain pending. Official PostgreSQL 18 client/server/backup
+tools remain outside the tarball.
 
 W117 local validation (2026-12-23): `bash -n` + `shellcheck` on
 `scripts/release/{build_release,assemble_release_assets,test_assemble_release_assets}.sh`,
@@ -486,16 +487,18 @@ comment to document the PostgreSQL 18 layout.
    GitHub Actions execution evidence (requires pushed tag / dispatch from a
    tag ref); the release draft job, artifact upload/download, and aggregate
    `MANIFEST.txt` generation are untested on Actions.
-2. **Linux x86_64 local validation added in W160 (§10):** local Docker
-   `--platform linux/amd64` dist build/packaging/SBOM/assembly/live smoke
-   PASS (all six max `GLIBC_2.34`); hosted x86_64 run remains pending.
+2. **Linux x86_64 local validation in W160 (§10) and W262 (§14); hosted still
+   pending:** local Docker `--platform linux/amd64` dist build/packaging/SBOM/
+   assembly/live smoke PASS (all six max `GLIBC_2.34`), including W262's real
+   W260-operator-payload tarball; native x86_64 host and hosted x86_64 run
+   remain pending (W262 x86_64 ran under emulation on an arm64 host).
 3. **glibc-floor/build-runner mismatch (workflow fixed in W60):** W60 moved
    release Linux builds from `ubuntu-24.04` (glibc 2.39; build.rs notes
    `GLIBC_2.38` symbols) into the digest-pinned Debian 12 container used in
-   §1–§3 and added a fail-closed `GLIBC_<=2.34` symbol check. Local x86_64
-   validation and a hosted workflow run are still missing. `dist` was
-   built/live-smoked outside Docker; a cold Docker `dist` build (~6–8 min
-   estimate) and multi-arch buildx are not recorded here.
+   §1–§3 and added a fail-closed `GLIBC_<=2.34` symbol check. W262 validated
+   `dist` all six `GLIBC_<=2.34` inside Debian 12 builders and inside
+   `postgres` runtime smoke (glibc 2.41); hosted workflow run, cold
+   no-seed build, and multi-arch buildx are still not recorded.
 4. **macOS build/smoke done locally (W166 §11, W261 §13); Developer ID
    signing/notarization still pending:** W166 built and live-smoked the
    macOS arm64 tarball natively, and W261 repeated the real rebuild +
@@ -1321,8 +1324,9 @@ Packaged smoke and preflight:
 
 Remaining limits: local macOS arm64 only; the target cache was seeded from
 W166 rather than cold; linker ad-hoc signing only (no Developer ID signature/
-notarization/stapling); no Linux x86_64/aarch64 real W260-layout tarball
-rebuild or smoke; no upload/tag/release; no hosted Actions run; official
+notarization/stapling); Linux x86_64/aarch64 real W260-layout tarball rebuilds
+were subsequently covered by W262 (§14); no upload/tag/release; no hosted
+Actions run; official
 PostgreSQL 18 backup/restore/client tools, `docs/production/`, and repo-only
 trees (`scripts/replication`, `scripts/ci`, `crates/`) are still not packaged,
 and some packaged `scripts/ops` helpers still need a repo checkout; preflight
@@ -1330,3 +1334,141 @@ did not verify online server encoding, backup/restore/PITR, fsync/power-loss,
 soak, audit/signing, or HA; pgrust remains `v0.4-beta`,
 `production_supported=false`, not recommended for production. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`.
+
+## 14. W262 local Linux aarch64 + x86_64 real rebuild + packaged smoke of the W260 payload layout (2026-12-31)
+
+Status: **local Docker Linux aarch64 (native container on arm64 host) and
+Linux x86_64 (`linux/amd64` under emulation) `dist` rebuilds of all six
+binaries + `build_release.sh` W260-payload packaging + source SBOM +
+`assemble_release_assets.sh` + packaged live smoke + preflight with official
+PG18.7 tools all PASS.** Clean source commit
+`cacf4547c72a2b7fe1dbb030bc2f513878c7d838` (`main` after W261 merge). W262
+commits documentation only (no Rust/crate/`Cargo.lock`/release-script changes).
+No tag/release, upload, registry push, signing, provenance attestation, or
+hosted GitHub Actions run occurred.
+
+Environment and isolation:
+
+- Host macOS arm64 (Docker client/server 29.10.2, OrbStack), 18 CPUs, Docker VM
+  memory ~31.5 GiB. Builders:
+  - `linux/arm64`: `w168-arm64-builder:rust1.96` (image ID
+    `sha256:50985ea8dd727acc7e8bf48c38761656fd9fc516f716fa242b8bc2c388e29912`).
+  - `linux/amd64`: `w160-x86-builder:rust1.96` (image ID
+    `sha256:b9238145198e7778b7ca9d5e78d5219645b483b66e693bb9036713b5e12743fe`).
+  Both originate from digest-pinned Debian 12
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  with `libre2-dev`, `pkg-config`, `python3`, `procps`, and exact
+  `rustc 1.96.0 (ac68faa20 2026-05-25)` / `cargo 1.96.0 (30a34c682 2026-05-25)`
+  (`RUSTUP_TOOLCHAIN=1.96.0`).
+- All steps ran in disposable `w262-*` containers with `--rm` (0 containers
+  left afterwards; other host services untouched). Build containers ran with
+  `--network none`, read-only `/repo` checkout of the clean commit
+  (`dirty_count=0` before and after), read-only isolated `CARGO_HOME` cloned
+  per arch from W157/W160 caches, and separate `CARGO_TARGET_DIR` and `out/`
+  dirs under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`.
+  Host `~/.cargo` was never mounted writable.
+- `cargo fetch --locked --offline --target <triple>` passed for both triples
+  before building. Target dirs were seeded by `cp -cR` copy-on-write clones of
+  the W157 (aarch64) and W160 (x86_64) `target/` caches, so **these are not
+  cold builds**.
+
+Build and binary checks:
+
+- Command per arch: `cargo build --profile dist --locked --offline --target
+  <triple> -p main_main -p initdb -p psql -p pg_controldata_cli
+  -p pg_checksums_cli -p pg_waldump_cli --features main_main/full` with
+  `PGRUST_BUILD_ID=cacf454`, `CARGO_INCREMENTAL=0`, `LC_ALL=C`, `TZ=UTC`.
+- The two builds ran in parallel; total wall **862 s**. Per-arch `time -p`
+  real: aarch64 **552.84 s** (`BUILD_RC=0`), x86_64 **803.84 s** (`BUILD_RC=0`).
+- All six binaries per arch are stripped ELF64 PIE (`Machine: AArch64` for all
+  six aarch64, `Machine: Advanced Micro Devices X86-64` for all six x86_64)
+  with max symbol version **`GLIBC_2.34`** (fail-closed Python check on
+  `objdump -T` symbols passed for all 12 binaries). Binary sizes, SHA-256, and
+  `ldd` output are in `logs/dist-build-aarch64.log` and
+  `logs/dist-build-x86_64.log`; `bin/share` staged 876 files per arch.
+- `postgres` size/SHA-256: aarch64 67,750,088 B
+  `8ecf83b82bda7ba8a4cc084fdcfb86a4c5b3d89702a2a02cd6eed3a2d20a9a19`;
+  x86_64 78,073,696 B
+  `95c0dedac701bdf67beb7c98bf8d22d0c2631498b71336f1fae838411204697f`.
+
+Packaging, SBOM, and `assemble_release_assets.sh`:
+
+- `scripts/release/build_release.sh` (no `--allow-dirty`, `dirty: false`,
+  `profile: dist`, `features: main_main/full`, `source_date_epoch: 1798694776`
+  / `2026-12-31T05:26:16Z`, `PGRUST_BUILD_ID=cacf454`) run twice per arch into
+  separate `out` and `out-rerun` dirs; both pairs `cmp` byte-identical and
+  `.sha256` sidecars verified. `BUILD_INFO.json` carries all six `binaries`,
+  `payload_dirs: ["deploy", "docs/runbooks", "scripts/ops"]`, and the W260
+  layout:
+
+  | Platform | Tarball bytes | Tarball SHA-256 | `BUILD_INFO` bytes / SHA-256 |
+  | --- | ---: | --- | --- |
+  | linux-aarch64 | 36,739,563 | `24cb35ca7f46d4b63ef4684fa054bba3547f255689d256000da1ce0e0b19c131` | 755 / `d368e1e437861eeeaa6d0e85df4756d45f0013428a0c436c868fe7ef8ee9c770` |
+  | linux-x86_64 | 39,590,690 | `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b` | 753 / `6c65bfa3cd2e5f62c57edbec41e3083c015f4012030be9a65dadc88fff65057e` |
+
+- Fresh source SBOM with pinned `cargo-cyclonedx 0.5.10` (arm64 builder,
+  `--local` mode, `--network none`, `SOURCE_DATE_EPOCH` 1798694776):
+  `sbom/pgrust-0.4-beta-source.cdx.json`, **1,942,179 B**, SHA-256
+  `0359c053d0b6ab6e740fa052431fb81de7b3f78e6b960d96606158f0e0249b1f`,
+  CycloneDX 1.5, root `main_main 0.1.0`, **1,046 components** (916 path + 130
+  registry, 148 licensed), all present in `Cargo.lock` (**1,162** packages,
+  SHA-256 `34427d437fd92f2ffa01d54748118b32085bae21eef6ecc5233156db03fa109c`).
+- `scripts/release/assemble_release_assets.sh --version 0.4-beta --commit
+  cacf4547c72a2b7fe1dbb030bc2f513878c7d838 --sbom ... --dist-dir <dist>
+  --lockfile ... --platform linux-aarch64 --platform linux-x86_64` passed
+  (validating the W260 `payload_dirs`/layout contract on real Linux
+  tarballs), rerun + `--verify-only` matched byte-for-byte, and
+  `shasum -a 256 -c SHA256SUMS` reported all three files OK. Aggregate
+  `SHA256SUMS` SHA-256
+  `19c1d95e209674a8306e156f5e25367c3176fc3a0e6eb821cc47255ca3b433ac`;
+  `MANIFEST.txt` 1,148 B SHA-256
+  `7aafbe5f52344d04dddc7b340c45a5b958438407a02b717c1dcc6b4dfb12833c`
+  (`MANIFEST.txt` lists the two Linux platforms only and notes official
+  PostgreSQL 18 tools are not included; the macOS W261 tarball was not copied
+  into or uploaded with this local bundle).
+
+Inspection, smoke, and preflight:
+
+- Per-tar extraction checks were **identical on both platforms**: 1,056 tar
+  members, single top-level root, 1,013 extracted files + 43 directories,
+  1,012 `SHA256SUMS` entries all verified OK, payload 124 files
+  (`scripts/ops` 74, `deploy` 43, `docs/runbooks` 7), `bin/share` 876 files,
+  79 executable files, 0 symlinks, 0 non-0755 dirs, 0 non-0644 non-executable
+  files, and 0 official PG18 tools under `bin/`.
+- Packaged `smoke_release_tarball.sh --version 0.4-beta --platform
+  linux-<arch> --build-id cacf454` **passed (`SMOKE_OK`)** twice per arch:
+  1. In disposable `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+     containers with matching `--platform`, `--network none --user postgres`
+     (sidecar, 1,012 in-tarball checksums, W260 payload/preflight/official-tool
+     absence checks, six binaries `--version`/`--help`, fresh `initdb`,
+     `pg_controldata` 1800, `pg_checksums` 0 bad/version 1, live SQL/columnar
+     with `PostgreSQL 18.6 (pgrust 0.4-beta, build cacf454) on
+     {aarch64,x86_64}-unknown-linux-gnu, 64-bit`, clean SIGINT, bounded
+     `pg_waldump`).
+  2. As root inside each Debian 12 builder container with `--network none`,
+     exercising the script's root→`runuser -u pgrust` re-exec path (`SMOKE_OK`).
+- Extracted `scripts/ops/single_node_preflight.sh --json --pgrust-dir
+  <extracted> --pg-bin /usr/lib/postgresql/18/bin` run inside the `postgres`
+  image (official `pg_dump (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)` and
+  sibling official tools, no `--deploy-dir`, no `--backup-env`/`--data-dir`):
+  exit **0** on both platforms, `tool: single_node_preflight.sh`, **22 PASS /
+  2 WARN / 0 FAIL** (`result: WARN`, only `backup_env` and `data_dir` WARN for
+  omitted optional inputs). All nine official tool checks (`tools.pg.pg_dump`,
+  `pg_restore`, `psql`, `pg_basebackup`, `pg_verifybackup`, `pg_waldump`,
+  `initdb`, `postgres`, `pg_dumpall`) PASS and all eight unit/env baseline
+  checks PASS; `metadata.deploy_dir` resolved `<extracted>/deploy` and
+  `metadata.pg_bin` `/usr/lib/postgresql/18/bin` (JSON in
+  `logs/preflight-linux-{aarch64,x86_64}.json`).
+
+Remaining limits: local Docker evidence on an arm64 host — x86_64 build and
+smoke ran under `linux/amd64` emulation rather than a native x86_64 host;
+target caches were seeded from W157/W160 (not cold); no upload, tag, GitHub
+Release draft, registry push, signing, provenance attestation, or hosted
+Actions run; the local `dist/` bundle covers only the two Linux platforms
+(macOS W261 tarball not copied or merged into it); official PostgreSQL 18
+tools, `docs/production/`, and repo-only trees remain unpackaged and some
+`scripts/ops` helpers still need a repo checkout; preflight/smoke do not prove
+online encoding via preflight alone, backup/restore/PITR RTO/RPO, power-loss/
+fsync, active/72h soak, external audit, or HA; pgrust remains `v0.4-beta`,
+`production_supported=false`, not recommended for production. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`.

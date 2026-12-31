@@ -5632,3 +5632,63 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   backup/restore/PITR RTO/RPO, power-loss/fsync/EIO/ENOSPC, active/72h soak,
   external audit, or HA; pgrust remains `v0.4-beta`, `production_supported=false`,
   not recommended for production, with G0/G1/G2/G4 gates open.
+
+
+## W262 update: real Linux aarch64 + x86_64 rebuild + live smoke of the W260 tarball layout (2026-12-31)
+
+- **Delivered / run:** from clean `cacf4547c72a2b7fe1dbb030bc2f513878c7d838`
+  (`main` after W261; W262 commits only docs) in digest-pinned Debian 12
+  builder images (`rustc/cargo 1.96.0`) with `--network none`, read-only clean
+  `/repo` checkout, and isolated per-arch `CARGO_HOME`/`CARGO_TARGET_DIR` dirs
+  under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`
+  (host `~/.cargo` never mounted writable), built all six binaries with
+  `cargo build --profile dist --locked --offline --target <triple> ... --features
+  main_main/full` (`PGRUST_BUILD_ID=cacf454`). Target dirs were CoW clones of
+  W157/W160 target caches, so **not** cold builds; x86_64 ran under `linux/amd64`
+  emulation on the arm64 host. Build `time -p` real: aarch64 **552.84 s**,
+  x86_64 **803.84 s** (parallel total wall 862 s); both rc 0; all 12 binaries
+  ELF64 of the correct machine with max `GLIBC_2.34`.
+- **Packaging / SBOM / assembly:** `scripts/release/build_release.sh` without
+  `--allow-dirty` (`dirty: false`, `source_date_epoch` 1798694776) produced
+  byte-identical reruns (`cmp` OK): `pgrust-0.4-beta-linux-aarch64.tar.gz`
+  **36,739,563 B** SHA-256
+  `24cb35ca7f46d4b63ef4684fa054bba3547f255689d256000da1ce0e0b19c131` and
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` **39,590,690 B** SHA-256
+  `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b`.
+  Fresh `cargo-cyclonedx 0.5.10` source SBOM (1,942,179 B, SHA-256
+  `0359c053d0b6ab6e740fa052431fb81de7b3f78e6b960d96606158f0e0249b1f`,
+  1,046 components all in 1,162-package `Cargo.lock`) and
+  `assemble_release_assets.sh --platform linux-aarch64 --platform linux-x86_64`
+  + `--verify-only` + `SHA256SUMS` check all PASS. Both tarballs: 1,056 members,
+  1,013 files, 1,012 `SHA256SUMS` entries OK, 124 payload files, 79 executables,
+  0 symlinks, all modes 0755/0644, 0 official PG18 tools.
+- **Live smoke + preflight against official PG18.7:** packaged
+  `smoke_release_tarball.sh` passed (`SMOKE_OK`) for both platforms both in
+  digest-pinned `postgres` containers with `--network none --user
+  postgres` and in root→`runuser` mode inside builders (live SQL/columnar,
+  fresh `initdb`, `pg_controldata`, `pg_checksums` 0 bad/version 1, bounded
+  `pg_waldump`, clean SIGINT). Extracted `scripts/ops/single_node_preflight.sh
+  --json --pgrust-dir <root> --pg-bin /usr/lib/postgresql/18/bin` inside the
+  `postgres` image (official PG **18.7** Debian tools, default `deploy`
+  resolution, no `--deploy-dir`) exited 0 on both platforms: **22 PASS / 2 WARN /
+  0 FAIL** (`WARN` only omitted `backup_env`/`data_dir`); all nine `tools.pg.*`
+  checks and all eight unit/env baseline checks PASS.
+- **Evidence / details:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`
+  (`README.md`, `logs/`, `out-aarch64`/`out-x86_64` and rerun dirs, `sbom/`,
+  `dist/`, `inspect/`), and
+  [`../release/release-artifact-validation.md`](../release/release-artifact-validation.md)
+  §14 and [`../release/process.md`](../release/process.md). Disposable
+  `w262-*` containers all used `--rm` and left 0 containers behind.
+- **Not proven / still open:** local Docker evidence on an arm64 host only
+  (x86_64 emulated, not native x86_64 host); target caches seeded; no upload,
+  tag, draft release, registry push, provenance attestation, or hosted GitHub
+  Actions run (`HTTP 422`/disabled); local `dist/` bundle contains only the two
+  Linux platforms (W261 macOS tarball not merged into it); Linux binaries are
+  unsigned (macOS W261 binaries linker ad-hoc, not Developer ID signed or
+  notarized); macOS notarization/signing and provenance remain open. Official
+  PostgreSQL 18 tools, `docs/production/`, and repo-only trees are still not
+  packaged, and some `scripts/ops` helpers still need repo paths. Preflight and
+  tarball smoke do not prove online encoding via preflight alone, backup/PITR
+  RTO/RPO, power-loss/fsync/EIO/ENOSPC, active/72h soak, external audit, or HA;
+  pgrust remains `v0.4-beta`, `production_supported=false`, not recommended for
+  production, with G0/G1/G2/G4 gates open.
