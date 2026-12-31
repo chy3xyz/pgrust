@@ -45,9 +45,13 @@ byte-identical rerun, missing/symlink payload negatives). **No real full dist
 tarball was rebuilt under the W260 layout, no new tarball was uploaded or
 smoke-tested, and no hosted workflow ran.** All W57/W157/W160/W166 tarball
 measurements below are pre-W260 six-binary artifacts without the operator
-payload and are not measurements of the new tarball; W260's evidence is
-offline fixture packaging/assembly/lint tests only. Official PostgreSQL 18
-client/server/backup tools remain outside the tarball.
+payload and are not measurements of the new tarball; W260's own evidence is
+offline fixture packaging/assembly/lint tests only. **W261 update
+(2026-12-31):** W261 then performed a real full local macOS arm64 `dist`
+rebuild + W260-layout packaging + packaged live smoke on clean `32d7a0a702`
+(§13); Linux x86_64/aarch64 real W260-layout rebuild/smoke and hosted runs
+remain pending. Official PostgreSQL 18 client/server/backup tools remain
+outside the tarball.
 
 W117 local validation (2026-12-23): `bash -n` + `shellcheck` on
 `scripts/release/{build_release,assemble_release_assets,test_assemble_release_assets}.sh`,
@@ -492,13 +496,15 @@ comment to document the PostgreSQL 18 layout.
    validation and a hosted workflow run are still missing. `dist` was
    built/live-smoked outside Docker; a cold Docker `dist` build (~6–8 min
    estimate) and multi-arch buildx are not recorded here.
-4. **macOS build/smoke done locally (W166 §11); Developer ID
+4. **macOS build/smoke done locally (W166 §11, W261 §13); Developer ID
    signing/notarization still pending:** W166 built and live-smoked the
-   macOS arm64 tarball natively (all six Mach-O arm64, system dylibs only,
-   linker ad-hoc signed, not notarized) and added locally tested
-   `sign_macos.sh`/`notarize_macos.sh` automation wired into `release.yml`.
-   Real Developer ID credentials/secrets, notarytool acceptance, stapling
-   decision, and hosted `macos-15` execution remain open GA blockers.
+   macOS arm64 tarball natively, and W261 repeated the real rebuild +
+   packaged live smoke for the W260 operator-payload layout (both all six
+   Mach-O arm64, system dylibs only, linker ad-hoc signed, not notarized).
+   `sign_macos.sh`/`notarize_macos.sh` automation is locally tested and wired
+   into `release.yml`. Real Developer ID credentials/secrets, notarytool
+   acceptance, stapling decision, and hosted `macos-15` execution remain open
+   GA blockers.
 5. **SBOM and signed provenance (workflow wired W93; hosted unvalidated):**
    W93 made source-SBOM generation/attachment required and added pinned
    `actions/attest-build-provenance` attestation + `gh attestation verify`
@@ -1221,3 +1227,106 @@ existing macOS Developer ID/notarization, Action SHA pinning, and
 tuned/PGO/universal blockers. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`
 (`README.md`, `logs/`, `out/`, `image/`, `sbom/`).
+
+## 13. W261 local macOS arm64 real rebuild + packaged smoke of the W260 payload layout (2026-12-31)
+
+Status: **local native macOS arm64 `dist` rebuild of all six binaries +
+`build_release.sh` packaging of the W260 operator-payload layout + packaged
+live smoke PASS.** Performed on branch `swarm/w261-w260-tarball-live` whose
+base is clean `32d7a0a702ba4290cd8087e6a1041d3947812057`; W261 commits only
+documentation (no Rust/crate/`Cargo.lock`/release-script changes). Host: macOS
+arm64 (Darwin 27.2.0, macOS 27.2.1), pinned `rustc 1.96.0 (ac68faa20
+2026-05-25)` / `cargo 1.96.0 (30a34c682 2026-05-25)`. No upload, tag/release,
+signing/notarization credential, or hosted GitHub Actions run occurred
+(Actions remains disabled).
+
+Build and environment:
+
+- Isolated evidence tree outside the repo at
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`
+  (`out/`, `out-rerun/`, `smoke/`, `logs/`, `re2-prefix/`, `bin/pkg-config`,
+  `target/`, `validate.sh`); the main worktree was verified clean (`git
+  status --porcelain` empty, `HEAD=32d7a0a702...`) before build/packaging.
+- Isolated static RE2 2021-11-01 prefix and a local `pkg-config` shim (copied
+  from the W166 evidence pattern, paths rewritten to the W261 prefix; host has
+  no `pkg-config`/brew re2); `PKG_CONFIG` pointed at the shim.
+- Target dir seeded by copy-on-write clone of the W166 `target/` cache, so
+  this is **not** a cold build; local crates rebuilt. Env:
+  `CARGO_TARGET_DIR` isolated, `CARGO_INCREMENTAL=0`, `TMPDIR` isolated,
+  `LC_ALL=C`, `TZ=UTC`, `PGRUST_BUILD_ID=32d7a0a`.
+- Command: `cargo build --profile dist --locked --offline --target
+  aarch64-apple-darwin -p main_main -p initdb -p psql -p pg_controldata_cli
+  -p pg_checksums_cli -p pg_waldump_cli --features main_main/full`; rc 0,
+  `Finished dist profile [optimized] target(s) in 6m 46s` (`real 406.52 s`,
+  `user 886.85 s`, `sys 66.92 s`, start `2026-12-31T04:53:05Z`, end
+  `2026-12-31T04:59:51Z`).
+- All six binaries are Mach-O 64-bit arm64 and link only
+  `/usr/lib/libc++.1.dylib`, `/usr/lib/libiconv.2.dylib`, and
+  `/usr/lib/libSystem.B.dylib`; all six are linker ad-hoc signed
+  (`flags=0x20002(adhoc,linker-signed)`), **not Developer ID signed or
+  notarized**. Binary sizes/SHA-256 and `otool -L`/`codesign -dvv` output are
+  in `logs/binary-checks.log`; `bin/share/` contains 876 files.
+
+Packaging (W260 layout, no `--allow-dirty`):
+
+- `scripts/release/build_release.sh --version 0.4-beta --commit
+  32d7a0a702ba4290cd8087e6a1041d3947812057 --target aarch64-apple-darwin
+  --platform macos-arm64 --bin-dir <dist> --share-dir <dist/share> --out-dir
+  <out> --profile dist --features main_main/full --source-date-epoch
+  1798692037`, called twice into `out/` and `out-rerun/`; both rc 0 and
+  `cmp` byte-identical.
+- `pgrust-0.4-beta-macos-arm64.tar.gz`: **35,358,482 B**, SHA-256
+  `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`;
+  sidecar `.sha256` file SHA-256
+  `2695eb75dd46783abc59a6be2a1e8812723e27e4bb2886cce69787d0a3ac14cb`
+  and aggregate `SHA256SUMS` identical to it; `BUILD_INFO.json` 748 B
+  SHA-256 `b54db98a6b82e9f09b46856e26abef38fdc7e9a7ebd7707e5e52a1a44674a936`
+  with `dirty: false`, `profile: dist`, `features: main_main/full`,
+  `source_date_epoch: 1798692037` / `source_date_utc:
+  2026-12-31T04:40:37Z`, all six `binaries`,
+  `payload_dirs: ["deploy", "docs/runbooks", "scripts/ops"]`, and layout
+  `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/`.
+- Tar inspection: 1,056 members total; extracted tree = 1,013 files + 43
+  directories under a single `pgrust-0.4-beta-macos-arm64/` root, 1,012
+  in-tarball `SHA256SUMS` entries (verified by `shasum -a 256 -c`), payload =
+  124 files (`scripts/ops` 74, `deploy` 43, `docs/runbooks` 7), payload dirs
+  present in the tar, 79 executable files, no symlinks, all dirs 0755, all
+  non-executable files 0644, and zero official PostgreSQL 18 tools
+  (`pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/
+  `pg_rewind`/`pg_ctl` etc.) under `bin/`.
+
+Packaged smoke and preflight:
+
+- `scripts/release/smoke_release_tarball.sh --tarball
+  <out>/pgrust-0.4-beta-macos-arm64.tar.gz --version 0.4-beta --platform
+  macos-arm64 --build-id 32d7a0a` exited 0: sidecar/internal/aggregate
+  checksums, W260 payload dirs/key files/`BUILD_INFO` checks, packaged
+  `scripts/ops/single_node_preflight.sh --help` and missing-tree `--json`
+  default `<root>/deploy` resolution, official PG18 tool absence, six binary
+  version/help, fresh `initdb`, `pg_controldata` 1800, `pg_checksums` 0 bad /
+  data checksum version 1, live server/psql SQL + columnar assertions
+  (`PostgreSQL 18.6 (pgrust 0.4-beta, build 32d7a0a) on
+  aarch64-apple-darwin, 64-bit`), bounded `pg_waldump`, and clean SIGINT
+  shutdown; final line `SMOKE_OK` / notice
+  `pgrust-0.4-beta-macos-arm64.tar.gz passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke`.
+- Independently ran the extracted packaged preflight
+  `scripts/ops/single_node_preflight.sh --json --pgrust-dir <extracted> --pg-bin
+  /Users/nx3/hb/bin` (host official PostgreSQL 18.7 tools) with no
+  `--backup-env`/`--data-dir`: exit 0, `tool: single_node_preflight.sh`,
+  22 PASS / 2 WARN / 0 FAIL, WARN only `backup_env` and `data_dir` (optional
+  inputs omitted), and `metadata.deploy_dir` resolved the unpacked
+  `<root>/deploy` by default (no `--deploy-dir` passed); `metadata.pg_bin`
+  `/Users/nx3/hb/bin`, `postgres_version: pgrust 0.4-beta (PostgreSQL 18.6
+  compatible)`. JSON output in `logs/preflight-packed.json`.
+
+Remaining limits: local macOS arm64 only; the target cache was seeded from
+W166 rather than cold; linker ad-hoc signing only (no Developer ID signature/
+notarization/stapling); no Linux x86_64/aarch64 real W260-layout tarball
+rebuild or smoke; no upload/tag/release; no hosted Actions run; official
+PostgreSQL 18 backup/restore/client tools, `docs/production/`, and repo-only
+trees (`scripts/replication`, `scripts/ci`, `crates/`) are still not packaged,
+and some packaged `scripts/ops` helpers still need a repo checkout; preflight
+did not verify online server encoding, backup/restore/PITR, fsync/power-loss,
+soak, audit/signing, or HA; pgrust remains `v0.4-beta`,
+`production_supported=false`, not recommended for production. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`.

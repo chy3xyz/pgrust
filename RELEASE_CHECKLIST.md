@@ -89,8 +89,15 @@ release notes and checklist record.
       pending. **W260 note:** the W157/W160/W166 tarballs are pre-W260
       six-binary artifacts without `scripts/ops/`, `deploy/`, or
       `docs/runbooks/`; they do not validate the W260 layout/payload. W260
-      adds offline fixture packaging/assembly tests only (no real full
-      tarball rebuild, upload, or hosted dry-run yet).
+      itself added offline fixture packaging/assembly tests; W261 then
+      rebuilt and live-smoked the W260 layout locally on macOS arm64 from
+      clean `32d7a0a702` (tarball SHA-256
+      `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`,
+      `SMOKE_OK`, byte-identical rerun; evidence outside the repo under
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`
+      and `docs/release/release-artifact-validation.md` §13). That local
+      macOS evidence still leaves Linux real W260-layout rebuilds, upload,
+      hosted dry-run/release, and Developer ID signing/notarization pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit

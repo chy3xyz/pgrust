@@ -1009,8 +1009,9 @@ Release tarballs still do **not** ship official PostgreSQL 18 backup/restore/
 client tools; install official PG18 separately and pass `--pg-bin`. Some
 packaged `scripts/ops` helpers/tests reference repo-only paths
 (`scripts/replication`, `scripts/ci`, `crates/`, `docs/production`) and are not
-all standalone from the tarball. W260 has offline fixture packaging/assembly
-tests only (no real full tarball rebuild/upload/smoke yet), and prebuilt
-W157/W160/W166 tarballs predate the payload. Passing preflight is a
+all standalone from the tarball. W261 rebuilt and live-smoked a real W260-layout tarball locally on macOS
+arm64 (`docs/release/release-artifact-validation.md` §13); prebuilt
+W157/W160/W166 tarballs still predate the payload, Linux real W260-layout
+rebuilds are pending, and no upload/hosted run occurred. Passing preflight is a
 prerequisite check, not production certification; pgrust remains `v0.4-beta`
 and not recommended for production.

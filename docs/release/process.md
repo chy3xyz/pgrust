@@ -198,9 +198,11 @@ What exists in this checkout:
   new `scripts/release/test_build_release.sh` covers fixture packaging,
   modes, checksums, default tarball `deploy/` resolution, absence of official
   PG18 tools, byte-identical rerun, and fail-closed missing-payload/symlink
-  negatives. **W260 evidence is offline fixture-only:** no real full dist
-  tarball was rebuilt, uploaded, or smoke-tested under the new layout, and the
-  historical W57/W157/W160/W166 tarballs predate W260 and do not cover it.
+  negatives. **W260 evidence itself was offline fixture-only;** W261
+  subsequently rebuilt and live-smoke-tested the new layout locally on macOS
+  arm64 (below), while Linux x86_64/aarch64 real rebuild/smoke and hosted runs
+  remain pending. The historical W57/W157/W160/W166 tarballs predate W260 and
+  do not cover the payload layout.
 - `.github/workflows/release.yml` (new in W12; supply-chain updates in W54;
   build/smoke hardening in W60; SBOM attachment + provenance wired in W93) is
   a draft workflow scaffold: it validates the tag and clean tree, runs pinned
@@ -569,10 +571,45 @@ Evidence is outside the repo at
 **W260 note:** the W157/W160/W166 tarballs above are pre-W260 six-binary
 artifacts and do not contain `scripts/ops/`, `deploy/`, or `docs/runbooks/`;
 their checksum/layout measurements are not measurements of the W260 tarball.
-W260's evidence is offline fixture packaging/assembly/lint testing only (see
-§3 script notes and [`release-artifact-validation.md`](release-artifact-validation.md));
-no real full dist tarball rebuild, upload, or live tarball smoke has been run
-under the W260 layout.
+W260's own evidence was offline fixture packaging/assembly/lint testing only
+(see §3 script notes and [`release-artifact-validation.md`](release-artifact-validation.md)).
+**W261 then ran a real full rebuild + packaged live smoke of the W260 layout
+locally on macOS arm64** (below); Linux real-tarball rebuild/smoke and hosted
+runs are still pending.
+
+W261 local macOS W260-payload rebuild (2026-12-31, no hosted dispatch): on a
+macOS arm64 host (Darwin 27.2.0, pinned Rust 1.96.0) the **current W260
+layout** ran end-to-end from clean `32d7a0a702` (W261 committed docs only; no
+Rust/Cargo.lock/release-script changes): dist `main_main/full` build of all
+six binaries (406.52 s / 6m46s, `--locked --offline`, target dir under the
+external W261 evidence dir seeded by CoW clone of the W166 `target/` cache
+so not cold; reused static RE2 2021-11-01 archive + local pkg-config shim),
+`build_release.sh` packaging without
+`--allow-dirty` (`dirty: false`) producing
+`pgrust-0.4-beta-macos-arm64.tar.gz` **35,358,482 B**, SHA-256
+`b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`
+(byte-identical rerun; `BUILD_INFO.json` 748 B SHA-256
+`b54db98a6b82e9f09b46856e26abef38fdc7e9a7ebd7707e5e52a1a44674a936` with
+`payload_dirs`/new layout and `source_date_epoch` 1798692037 /
+`2026-12-31T04:40:37Z`), and packaged `smoke_release_tarball.sh --build-id
+32d7a0a` **PASS** (`SMOKE_OK`: sidecar + 1,012 in-tarball checksums, payload
+dirs/key files/`BUILD_INFO`, packaged preflight `--help` + missing-tree
+`--json` default `<root>/deploy` resolution, official PG18 tools absent, six
+binary version/help, fresh `initdb`, `pg_controldata` 1800, `pg_checksums`
+0 bad/version 1, live SQL/columnar `PostgreSQL 18.6 (pgrust 0.4-beta, build
+32d7a0a) on aarch64-apple-darwin, 64-bit`, clean SIGINT, bounded
+`pg_waldump`). Extraction found 1,056 tar members (1,013 files + 43 dirs,
+single top-level dir), 124 payload files (scripts/ops 74, deploy 43,
+docs/runbooks 7), 79 executable files, no symlinks, all dirs 0755 and
+non-executable files 0644, no official PG18 tools. Packaged preflight
+against the extracted tree with official PG18.7 tools on host (default
+`deploy`, optional inputs omitted) exited 0: 22 PASS / 2 WARN / 0 FAIL.
+Binaries are Mach-O arm64 linking only system dylibs; **linker ad-hoc
+signed, not Developer ID signed/notarized**. Evidence outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`.
+W261 is local macOS arm64 evidence only: no Linux x86_64/aarch64 real
+W260-layout tarball rebuild/smoke, no upload, no tag/release, no hosted
+Actions run.
 
 ## 5. Artifact matrix
 
@@ -582,7 +619,7 @@ Baseline workflow matrix (`.github/workflows/release.yml`):
 | --- | --- | --- | --- | --- |
 | Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` runner + digest-pinned Debian 12 `rust@sha256:a339861...` container | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; workflow verifies max GLIBC symbol `<= 2.34` in the container. W160 local x86_64 dry-run PASS (max `GLIBC_2.34`, live smoke); hosted validation pending. |
 | Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` runner + same digest-pinned Debian 12 container | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc `<= 2.34` check; requires arm64 runner (public-repo hosted label or self-hosted). Local aarch64 validation in W57/W60. |
-| macOS arm64 | `aarch64-apple-darwin` | `macos-15` (hosted Apple Silicon) | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; W166 local native build/smoke PASS (six Mach-O arm64, system dylibs only), currently linker/ad-hoc signed, not notarized. Developer ID + notarization automation added (W166) but secrets/hosted run pending. |
+| macOS arm64 | `aarch64-apple-darwin` | `macos-15` (hosted Apple Silicon) | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; W166 local native build/smoke PASS and W261 local real rebuild/smoke of the W260 operator-payload layout PASS (six Mach-O arm64, system dylibs only), currently linker/ad-hoc signed, not notarized. Developer ID + notarization automation added (W166) but secrets/hosted run pending. |
 
 Each tarball contains:
 
@@ -1120,6 +1157,7 @@ hosted run is recorded):
 | Security policy, threat model, hardening baseline, `deny.toml` | W4 | On `main`; merge prerequisite for release workflow supply-chain job |
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | W166 added `scripts/release/sign_macos.sh` + `notarize_macos.sh` + `test_sign_macos.sh` (offline shims + real ad-hoc codesign test PASS) and wired them into `release.yml` (secrets-gated; absent secrets keep prerelease ad-hoc with warning and fail closed for non-prerelease/partial secrets). **Still blocking GA**: real Apple Developer ID cert/notary API key secrets, notarytool submission/acceptance, stapling decision (zip vs pkg/dmg), hosted run validation, and removing README Gatekeeper caveat |
 | macOS arm64 local build/smoke | W166 | Local native dist build + packaged tarball smoke PASS on `46e2a10abc` (`pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256 `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`, six Mach-O arm64, system dylibs only; linker ad-hoc, not notarized); evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`. Hosted `macos-15` run pending |
+| macOS arm64 W260-payload tarball live rebuild | W261 | Real full local rebuild from clean `32d7a0a702` on 2026-12-31 (406.52 s) + `build_release.sh` packaging of the W260 operator-payload layout + packaged `smoke_release_tarball.sh` PASS (`SMOKE_OK`, 1,012 checksums, payload/preflight defaults, live SQL/columnar, bounded `pg_waldump`); tarball 35,358,482 B SHA-256 `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`, byte-identical rerun, `dirty: false`, 124 payload files, no official PG18 tools; packed preflight 22 PASS/2 WARN/0 FAIL. Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`. **Limits:** local macOS arm64 only, linker ad-hoc/not notarized, no Linux real rebuild/smoke, no hosted run |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending). W168 added local container-image SBOM generation/validation (`scripts/release/generate_container_sbom.sh`, syft 1.58.0; 153 components/148 OS packages per arch) from locally built OCI archives, with per-run syft timestamp caveat and pgrust binary non-identification documented. Hosted SBOM upload/attachment, all-features SBOM, and registry-image SBOM remain TODO, blocking GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending). W209 pinned all workflow actions to full SHAs; W213 wired owner-gated container cosign sign/attest/verify + SBOM report in `release.yml` (scripts W207; offline tests only). Still blocking GA: actual owner registry/credentials and hosted container push/sign/verify run evidence, combined multi-arch index/attachment to draft release |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |

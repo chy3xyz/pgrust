@@ -5575,3 +5575,60 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   not prove online encoding, backup/RTO/PITR, fsync/power-loss, soak,
   audit/signing, or HA; pgrust remains `v0.4-beta`, `production_supported=false`,
   not recommended for production, with G0/G1/G2/G4 gates open.
+
+
+## W261 update: real macOS arm64 rebuild + live smoke of the W260 tarball layout (2026-12-31)
+
+- **Delivered / run:** on clean `32d7a0a702ba4290cd8087e6a1041d3947812057`
+  (W261 changes only docs on branch `swarm/w261-w260-tarball-live`), ran a
+  native macOS arm64 `dist` `main_main/full` build of all six binaries
+  (`cargo build --profile dist --locked --offline --target
+  aarch64-apple-darwin -p main_main -p initdb -p psql -p pg_controldata_cli
+  -p pg_checksums_cli -p pg_waldump_cli --features main_main/full`,
+  `PGRUST_BUILD_ID=32d7a0a`, isolated `CARGO_TARGET_DIR`/`TMPDIR`, static RE2
+  2021-11-01 prefix + local `pkg-config` shim, `CARGO_INCREMENTAL=0`), finished
+  in 6m 46s (`real 406.52 s`), rc 0. Target dir was seeded from a copy-on-write
+  clone of the W166 `target/` cache, so this was not a cold build.
+- **Packaging / layout:** `scripts/release/build_release.sh` (no
+  `--allow-dirty`, `dirty: false`, `source_date_epoch` 1798692037) produced
+  `pgrust-0.4-beta-macos-arm64.tar.gz` of **35,358,482 B**, SHA-256
+  `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`, with a
+  byte-identical second run (`cmp` OK). `BUILD_INFO.json` is 748 B (SHA-256
+  `b54db98a6b82e9f09b46856e26abef38fdc7e9a7ebd7707e5e52a1a44674a936`)
+  with `payload_dirs` and the W260 layout. Tar has 1,056 members, single
+  top-level root, 1,013 extracted files (1,012 `SHA256SUMS` entries verified
+  OK), 43 dirs, 876 `bin/share/` files, payload 124 files (`scripts/ops` 74,
+  `deploy` 43, `docs/runbooks` 7), 79 executable files, all dirs 0755 / other
+  files 0644, no symlinks, and no official PG18 tools. All six binaries are
+  Mach-O arm64 linking only system dylibs (`libc++`, `libiconv`, `libSystem`).
+- **Live smoke + standalone preflight:** packaged
+  `scripts/release/smoke_release_tarball.sh --version 0.4-beta --platform
+  macos-arm64 --build-id 32d7a0a` exited 0 (`SMOKE_OK`): layout/payload/
+  checksums/packaged preflight default-deploy/official-tool-absence checks,
+  six binaries `--version`/`--help`, fresh `initdb`, `pg_controldata`,
+  `pg_checksums` 0 bad/version 1, server `SELECT version()` =
+  `PostgreSQL 18.6 (pgrust 0.4-beta, build 32d7a0a) on aarch64-apple-darwin, 64-bit`,
+  SQL + columnar assertions, bounded `pg_waldump`, and clean SIGINT shutdown.
+  Running the extracted `scripts/ops/single_node_preflight.sh --json
+  --pgrust-dir <extracted> --pg-bin /Users/nx3/hb/bin` (official PG 18.7 tools
+  on host) without `--deploy-dir` exited 0 with `tool:
+  single_node_preflight.sh`, 22 PASS / 2 WARN / 0 FAIL (WARN = omitted optional
+  `backup_env`/`data_dir`) and `metadata.deploy_dir` = `<root>/deploy`.
+- **Evidence:** outside repo at
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`
+  (`logs/{environment,dist-build,binary-checks,package,package-summary,tarball-inspect,smoke,final-status}.log`,
+  `logs/preflight-packed.json`, `out/`, `out-rerun/`, `smoke/extracted/`,
+  `validate.sh`). Details also in
+  [`../release/release-artifact-validation.md`](../release/release-artifact-validation.md)
+  §13 and [`../release/process.md`](../release/process.md).
+- **Not proven / still open:** local macOS arm64 only (not Linux x86_64 or
+  aarch64 real W260-layout rebuild/smoke, not hosted CI); linker ad-hoc signed
+  only — no Developer ID signing/notarization/stapling; no upload/tag/release;
+  prebuilt W157/W160/W166 and W168 container artifacts remain pre-W260.
+  Official PostgreSQL 18 backup/restore/client tools (host PG 18.7 was passed
+  via `--pg-bin`), `docs/production/`, and repo-only trees are still not
+  packaged; some `scripts/ops` helpers still need repo-only paths. Preflight
+  and tarball smoke do not prove online encoding via preflight alone,
+  backup/restore/PITR RTO/RPO, power-loss/fsync/EIO/ENOSPC, active/72h soak,
+  external audit, or HA; pgrust remains `v0.4-beta`, `production_supported=false`,
+  not recommended for production, with G0/G1/G2/G4 gates open.

@@ -1013,11 +1013,28 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   `deploy/`; `assemble_release_assets.sh`, container fixtures, workflow
   preflight, and tests were updated; new `scripts/release/test_build_release.sh`
   **87 passed / 0 failed** offline fixture cases wired into
-  `verify-all.sh --lane script-dry-runs`. **Limits:** offline fixture packaging
-  only — no real full dist tarball rebuild/upload/live tarball smoke or hosted
-  run; prior W57/W157/W160/W166 tarballs predate W260; official PostgreSQL 18
-  tools, `docs/production/`, and repo-only trees still are not packaged;
-  pgrust remains `v0.4-beta` and not production recommended.
+  `verify-all.sh --lane script-dry-runs`. W260's own verification was offline
+  fixture packaging.
+- Real W260-layout tarball rebuild + packaged smoke (W261, macOS arm64 only):
+  on clean `32d7a0a702` built all six binaries natively with `dist`
+  `main_main/full` (`cargo build --profile dist --locked --offline --target
+  aarch64-apple-darwin ... --features main_main/full`, `PGRUST_BUILD_ID=32d7a0a`,
+  6m 46s / `real 406.52 s`, static RE2 prefix + local `pkg-config` shim,
+  target dir seeded from W166 cache so not cold), packaged twice with
+  `scripts/release/build_release.sh` (`dirty: false`) into a byte-identical
+  `pgrust-0.4-beta-macos-arm64.tar.gz` (**35,358,482 B**, SHA-256
+  `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`) with
+  1,012 verified `SHA256SUMS` entries, 124 operator payload files, and no
+  official PG18 tools; packaged `smoke_release_tarball.sh` passed (`SMOKE_OK`,
+  fresh `initdb` + live SQL/columnar + `pg_controldata`/`pg_checksums`/
+  `pg_waldump`); extracted `scripts/ops/single_node_preflight.sh` against
+  host PG 18.7 tools passed default `deploy` resolution (22 PASS / 2 WARN /
+  0 FAIL). Details: `docs/release/release-artifact-validation.md` §13.
+  **Limits:** local macOS arm64 only, linker ad-hoc signed (not Developer ID /
+  notarized), no upload/tag/release or hosted run, Linux real W260-layout
+  rebuilds pending; prior W57/W157/W160/W166 tarballs predate W260; official
+  PostgreSQL 18 tools, `docs/production/`, and repo-only trees still are not
+  packaged; pgrust remains `v0.4-beta` and not production recommended.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
