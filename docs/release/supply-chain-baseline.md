@@ -53,9 +53,12 @@ and the extended layout
 `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/`.
 No dependency/lockfile/SBOM/provenance policy change; official PostgreSQL 18
 tools remain outside the tarball; W260's own evidence was offline fixture
-validation, and W261 then performed a local macOS arm64 real rebuild and
-packaged smoke of the W260 layout (no upload, tag, SBOM refresh, signing, or
-hosted run; `release-artifact-validation.md` §13).
+validation; W261 then performed a local macOS arm64 real rebuild and
+packaged smoke of the W260 layout (`release-artifact-validation.md` §13), and
+W262 performed local Linux aarch64/x86_64 real rebuilds, a fresh local source
+SBOM, local `assemble_release_assets.sh` validation, and packaged live smoke
+(§14). None of W261/W262 uploaded assets, created tags/releases, signed, or
+ran hosted workflows.
 
 **W162 local Docker rerun (2026-12-23):** pinned `cargo-deny 0.22.3` and
 `cargo-audit 0.23.0` were rerun online in digest-pinned `rust@sha256:a339861...`

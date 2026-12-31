@@ -1030,11 +1030,30 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   `pg_waldump`); extracted `scripts/ops/single_node_preflight.sh` against
   host PG 18.7 tools passed default `deploy` resolution (22 PASS / 2 WARN /
   0 FAIL). Details: `docs/release/release-artifact-validation.md` §13.
-  **Limits:** local macOS arm64 only, linker ad-hoc signed (not Developer ID /
-  notarized), no upload/tag/release or hosted run, Linux real W260-layout
-  rebuilds pending; prior W57/W157/W160/W166 tarballs predate W260; official
-  PostgreSQL 18 tools, `docs/production/`, and repo-only trees still are not
-  packaged; pgrust remains `v0.4-beta` and not production recommended.
+- Real W260-layout tarball rebuild + packaged smoke (W262, Linux):
+  from clean `cacf4547c7` in digest-pinned Debian 12 builders with
+  `--network none` and isolated caches (target seeded from W157/W160, so not
+  cold), rebuilt `linux-aarch64` (native container, `real 552.84 s`) and
+  `linux-x86_64` (`linux/amd64` emulation, `real 803.84 s`) all six ELF64
+  binaries with max `GLIBC_2.34`, packaged byte-identical `dirty: false`
+  tarballs: `pgrust-0.4-beta-linux-aarch64.tar.gz` **36,739,563 B** (SHA-256
+  `24cb35ca7f46d4b63ef4684fa054bba3547f255689d256000da1ce0e0b19c131`) and
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` **39,590,690 B** (SHA-256
+  `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b`).
+  Fresh source SBOM (`cargo-cyclonedx 0.5.10`, 1,046 components) and
+  `assemble_release_assets.sh` + `--verify-only` passed. Packaged
+  `smoke_release_tarball.sh` passed (`SMOKE_OK`) in official `postgres`
+  containers (`--user postgres`, `--network none`) and root→`runuser`
+  mode; extracted preflight against real official PG18.7 tools at
+  `/usr/lib/postgresql/18/bin` exited 0 with 22 PASS / 2 WARN / 0 FAIL (all 9
+  official tool checks PASS). Details:
+  `docs/release/release-artifact-validation.md` §14.
+  **Limits (W261/W262):** local runs on an arm64 host (W262 x86_64 emulated),
+  target caches seeded; macOS binaries linker ad-hoc signed (not Developer ID
+  / notarized); no upload/tag/release/hosted run; prior W57/W157/W160/W166
+  tarballs predate W260; official PostgreSQL 18 tools, `docs/production/`,
+  and repo-only trees still are not packaged; pgrust remains `v0.4-beta` and
+  not production recommended.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
