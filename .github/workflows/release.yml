@@ -31,12 +31,15 @@ name: Release
 #       postgres + initdb + psql + pg_controldata + pg_checksums +
 #       pg_waldump and the staged share tree.
 #   - packages each target with scripts/release/build_release.sh
-#     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS)
-#   - smoke-tests the unpacked tarball: layout, SHA256SUMS, --version/--help
-#     checks (including pg_controldata, pg_checksums and pg_waldump on the
-#     fresh cluster), then a disposable initdb + server start + psql SELECT version() and
-#     SQL/columnar checks with cleanup (Linux runs as unprivileged pgrust
-#     inside the container because the server refuses root)
+#     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS), including the W260
+#     operator payload (scripts/ops/, deploy/, docs/runbooks/); official
+#     PostgreSQL 18 tools remain a separate install
+#   - smoke-tests the unpacked tarball: layout, operator payload/preflight,
+#     SHA256SUMS, --version/--help checks (including pg_controldata,
+#     pg_checksums and pg_waldump on the fresh cluster), then a disposable
+#     initdb + server start + psql SELECT version() and SQL/columnar checks
+#     with cleanup (Linux runs as unprivileged pgrust inside the container
+#     because the server refuses root)
 #   - attest: downloads platform artifacts + `source-sbom`, runs
 #     scripts/release/assemble_release_assets.sh to fail-closed validate
 #     tarballs/sidecars/BUILD_INFO.json/SBOM and write aggregate SHA256SUMS +
@@ -211,10 +214,11 @@ jobs:
             echo "source_date_epoch=$SOURCE_DATE_EPOCH"
           } >> "$GITHUB_OUTPUT"
           echo "Release $TAG (version $VERSION, commit $HEAD_SHA, prerelease=$PRERELEASE, draft=$DRAFT)"
-      - name: Validate release packaging script syntax
+      - name: Validate release packaging script syntax and offline tests
         run: |
-          bash -n scripts/release/build_release.sh
+          bash -n scripts/release/build_release.sh scripts/release/test_build_release.sh
           scripts/release/build_release.sh --help >/dev/null
+          scripts/release/test_build_release.sh
       - name: Proofs manifest lint (offline, fast W1 gate)
         run: scripts/ci/verify-all.sh --lane proofs-manifest
       - name: Release gate reminder (BLOCKING TODO for GA)
@@ -531,7 +535,7 @@ jobs:
           }
           trap cleanup EXIT
           tar -xzf "$TARBALL" -C "$SMOKE_DIR"
-          ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
+          ROOT="$(cd "$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}" && pwd -P)"
           test -f "$ROOT/README.md"
           test -f "$ROOT/LICENSE"
           test -f "$ROOT/NOTICE"
@@ -539,6 +543,24 @@ jobs:
           test -f "$ROOT/SHA256SUMS"
           test -f "$ROOT/bin/share/postgres.bki"
           test -d "$ROOT/bin/share/timezone"
+          grep -Fq '"binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"' "$ROOT/BUILD_INFO.json"
+          test -d "$ROOT/scripts/ops"
+          test -x "$ROOT/scripts/ops/single_node_preflight.sh"
+          test -x "$ROOT/scripts/ops/test_single_node_preflight.sh"
+          test -f "$ROOT/deploy/systemd/pgrust.service"
+          test -f "$ROOT/deploy/systemd/pgrust.env.example"
+          test -f "$ROOT/deploy/backup/pgrust-backup.service"
+          test -f "$ROOT/deploy/backup/pgrust-backup.timer"
+          test -f "$ROOT/deploy/backup/pgrust-backup.env.example"
+          test -f "$ROOT/docs/runbooks/operations.md"
+          test -f "$ROOT/docs/runbooks/backup-restore-pitr.md"
+          test ! -e "$ROOT/bin/pg_dump"
+          test ! -e "$ROOT/bin/pg_dumpall"
+          test ! -e "$ROOT/bin/pg_restore"
+          test ! -e "$ROOT/bin/pg_basebackup"
+          test ! -e "$ROOT/bin/pg_verifybackup"
           (
             cd "$ROOT"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -547,6 +569,25 @@ jobs:
               shasum -a 256 -c SHA256SUMS
             fi
           )
+          grep -q '  scripts/ops/single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  scripts/ops/test_single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/systemd/pgrust.service$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/backup/pgrust-backup.service$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/operations.md$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/backup-restore-pitr.md$' "$ROOT/SHA256SUMS"
+          "$ROOT/scripts/ops/single_node_preflight.sh" --help >/dev/null
+          PREFLIGHT_JSON="$SMOKE_DIR/preflight.json"
+          preflight_rc=0
+          "$ROOT/scripts/ops/single_node_preflight.sh" --json \
+            --pgrust-dir "$SMOKE_DIR/missing-pgrust-tree" \
+            >"$PREFLIGHT_JSON" 2>"$SMOKE_DIR/preflight.err" || preflight_rc=$?
+          if [ "$preflight_rc" -ne 1 ]; then
+            cat "$SMOKE_DIR/preflight.err" >&2
+            echo "single_node_preflight.sh --json expected exit 1 for missing pgrust tree, got $preflight_rc" >&2
+            exit 1
+          fi
+          grep -Fq '"tool": "single_node_preflight.sh"' "$PREFLIGHT_JSON"
+          grep -Fq "\"deploy_dir\": \"$ROOT/deploy\"" "$PREFLIGHT_JSON"
           unset PGRUST_PGSHAREDIR PGRUST_TZDIR
           "$ROOT/bin/postgres" --version
           "$ROOT/bin/initdb" --version
@@ -690,7 +731,7 @@ jobs:
               PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
               bash "$SMOKE_SCRIPT"
           fi
-          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -891,7 +932,7 @@ jobs:
           }
           trap cleanup EXIT
           tar -xzf "$TARBALL" -C "$SMOKE_DIR"
-          ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
+          ROOT="$(cd "$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}" && pwd -P)"
           test -f "$ROOT/README.md"
           test -f "$ROOT/LICENSE"
           test -f "$ROOT/NOTICE"
@@ -899,6 +940,24 @@ jobs:
           test -f "$ROOT/SHA256SUMS"
           test -f "$ROOT/bin/share/postgres.bki"
           test -d "$ROOT/bin/share/timezone"
+          grep -Fq '"binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"' "$ROOT/BUILD_INFO.json"
+          test -d "$ROOT/scripts/ops"
+          test -x "$ROOT/scripts/ops/single_node_preflight.sh"
+          test -x "$ROOT/scripts/ops/test_single_node_preflight.sh"
+          test -f "$ROOT/deploy/systemd/pgrust.service"
+          test -f "$ROOT/deploy/systemd/pgrust.env.example"
+          test -f "$ROOT/deploy/backup/pgrust-backup.service"
+          test -f "$ROOT/deploy/backup/pgrust-backup.timer"
+          test -f "$ROOT/deploy/backup/pgrust-backup.env.example"
+          test -f "$ROOT/docs/runbooks/operations.md"
+          test -f "$ROOT/docs/runbooks/backup-restore-pitr.md"
+          test ! -e "$ROOT/bin/pg_dump"
+          test ! -e "$ROOT/bin/pg_dumpall"
+          test ! -e "$ROOT/bin/pg_restore"
+          test ! -e "$ROOT/bin/pg_basebackup"
+          test ! -e "$ROOT/bin/pg_verifybackup"
           (
             cd "$ROOT"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -907,6 +966,25 @@ jobs:
               shasum -a 256 -c SHA256SUMS
             fi
           )
+          grep -q '  scripts/ops/single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  scripts/ops/test_single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/systemd/pgrust.service$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/backup/pgrust-backup.service$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/operations.md$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/backup-restore-pitr.md$' "$ROOT/SHA256SUMS"
+          "$ROOT/scripts/ops/single_node_preflight.sh" --help >/dev/null
+          PREFLIGHT_JSON="$SMOKE_DIR/preflight.json"
+          preflight_rc=0
+          "$ROOT/scripts/ops/single_node_preflight.sh" --json \
+            --pgrust-dir "$SMOKE_DIR/missing-pgrust-tree" \
+            >"$PREFLIGHT_JSON" 2>"$SMOKE_DIR/preflight.err" || preflight_rc=$?
+          if [ "$preflight_rc" -ne 1 ]; then
+            cat "$SMOKE_DIR/preflight.err" >&2
+            echo "single_node_preflight.sh --json expected exit 1 for missing pgrust tree, got $preflight_rc" >&2
+            exit 1
+          fi
+          grep -Fq '"tool": "single_node_preflight.sh"' "$PREFLIGHT_JSON"
+          grep -Fq "\"deploy_dir\": \"$ROOT/deploy\"" "$PREFLIGHT_JSON"
           unset PGRUST_PGSHAREDIR PGRUST_TZDIR
           "$ROOT/bin/postgres" --version
           "$ROOT/bin/initdb" --version
@@ -1036,7 +1114,7 @@ jobs:
             PLATFORM="$PLATFORM" \
             PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
             bash "$SMOKE_SCRIPT"
-          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
       - name: Notarize signed macOS binaries (gated on Apple secrets)
         env:
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}

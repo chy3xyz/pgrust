@@ -45,7 +45,15 @@ now stage `bin/pg_controldata` (W108), `bin/pg_checksums` (W117), and
 `bin/pg_waldump` (W120) alongside `postgres`, `initdb`, and `psql`, and
 `assemble_release_assets.sh` validates the six-binary `BUILD_INFO.json`
 contract. This changes no dependency, lockfile, SBOM generation, or provenance
-policy. Hosted workflow execution is still pending.
+policy. Hosted workflow execution is still pending. **W260 update:** tarballs
+also stage the operator payload `scripts/ops/`, `deploy/`, and
+`docs/runbooks/`, and `assemble_release_assets.sh` now additionally requires
+`BUILD_INFO.json` `payload_dirs` `["deploy", "docs/runbooks", "scripts/ops"]`
+and the extended layout
+`bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/`.
+No dependency/lockfile/SBOM/provenance policy change; official PostgreSQL 18
+tools remain outside the tarball; W260 has offline fixture validation only
+(no real tarball rebuild/upload or hosted run).
 
 **W162 local Docker rerun (2026-12-23):** pinned `cargo-deny 0.22.3` and
 `cargo-audit 0.23.0` were rerun online in digest-pinned `rust@sha256:a339861...`
@@ -1219,8 +1227,10 @@ minimal deterministic context (normalized modes/mtimes), and runs buildx
 against `scripts/release/container/Dockerfile` with pinned runtime base
 `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
 (PostgreSQL `18.7-1.pgdg13+5`, Debian 13.8 trixie, glibc 2.41). The image
-ships all six pgrust binaries + share tree + docs/BUILD_INFO/SHA256SUMS,
-removes conflicting stock binaries, sets OCI/`dev.pgrust.build.*` labels,
+ships all six pgrust binaries + share tree + docs/BUILD_INFO/SHA256SUMS
+(W260 operator payload dirs stay in the release tarball and are not copied
+into the runtime image), removes conflicting stock binaries, sets
+OCI/`dev.pgrust.build.*` labels,
 `USER postgres` (uid 999), `pg_isready` healthcheck, PG18
 `PGDATA=/var/lib/postgresql/18/docker` / `VOLUME /var/lib/postgresql`, and
 uses `entrypoint-wrapper.sh` (sources unmodified `docker/entrypoint.sh`,

@@ -12,11 +12,14 @@ not claim a signed/published container image exists.
 
 - `scripts/release/build_container_image.sh` — W168 local packager for an
   already-built Linux release tarball. Validates tarball sidecar/internal
-  checksums, `BUILD_INFO.json`, six-binary ELF architecture and share tree,
-  then builds a non-root (`USER postgres`) image from digest-pinned
+  checksums (including W260 operator-payload files when present),
+  `BUILD_INFO.json`, six-binary ELF architecture and share tree, then builds a
+  non-root (`USER postgres`) image from digest-pinned
   `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
   and writes a reproducible OCI archive (`rewrite-timestamp=true`) + metadata
-  JSON. It never pushes, signs, or attests.
+  JSON. It never pushes, signs, or attests. W260 operator payload dirs
+  (`scripts/ops/`, `deploy/`, `docs/runbooks/`) stay in the release tarball
+  and are not copied into the runtime image.
 - `scripts/release/generate_container_sbom.sh` — scans an OCI/docker-save
   archive with digest-pinned `anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03`
   (syft 1.58.0), validates the CycloneDX SBOM (root `pgrust <version>`, OS

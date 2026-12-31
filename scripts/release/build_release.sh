@@ -2,10 +2,11 @@
 # build_release.sh — deterministic-ish pgrust release tarball builder.
 #
 # Packages already-built binaries (postgres, initdb, psql, pg_controldata,
-# pg_checksums, pg_waldump), the staged share tree, and repository docs into
+# pg_checksums, pg_waldump), the staged share tree, repository docs, and the
+# repository operator payload (scripts/ops/, deploy/, docs/runbooks/) into
 # pgrust-<version>-<platform>.tar.gz
 # with SHA-256 checksums and BUILD_INFO.json. It never builds binaries and never
-# touches the network.
+# touches the network. Official PostgreSQL 18 tools are not staged.
 #
 # Build prerequisites (run separately; heavy fat-LTO workspace build):
 #   rustup toolchain install 1.96.0     # pinned by rust-toolchain.toml
@@ -90,6 +91,14 @@ Output layout (inside pgrust-<version>-<platform>.tar.gz):
     bin/postgres bin/initdb bin/psql bin/pg_controldata bin/pg_checksums
     bin/pg_waldump
     bin/share/...                 # postgres.bki, timezone/, extension/, ...
+    deploy/...                    # systemd/backup/security/supervisor/monitoring
+    docs/runbooks/...             # operation/backup/PITR/upgrade/HA runbooks
+    scripts/ops/...               # preflight + backup/PITR/upgrade tooling
+
+The operator payload (deploy/, docs/runbooks/, scripts/ops/) is copied from
+the matching repository checkout with symlinks rejected, directories 0755,
+executable scripts 0755, and other files 0644. Official PostgreSQL 18
+client/backup/restore tools are NOT included in the tarball.
 
 Files written to --out-dir:
   pgrust-<version>-<platform>.tar.gz
@@ -481,6 +490,52 @@ cp -R "$SHARE_DIR/." "$STAGE/bin/share/"
 find "$STAGE/bin/share" -type d -exec chmod 0755 {} +
 find "$STAGE/bin/share" -type f -exec chmod 0644 {} +
 
+# Repository operator payload: scripts/ops/, deploy/, docs/runbooks/. These
+# make single_node_preflight.sh, deploy templates, and runbooks usable from
+# the unpacked tarball root (preflight derives REPO_ROOT from its own path),
+# while official PostgreSQL 18 tools remain a separate install.
+PAYLOAD_DIRS=(deploy docs/runbooks scripts/ops)
+PAYLOAD_REQUIRED_FILES=(
+    scripts/ops/single_node_preflight.sh
+    scripts/ops/test_single_node_preflight.sh
+    deploy/systemd/pgrust.service
+    deploy/systemd/pgrust.env.example
+    deploy/backup/pgrust-backup.service
+    deploy/backup/pgrust-backup.timer
+    deploy/backup/pgrust-backup.env.example
+    deploy/backup/pgrust-restore-verify.service
+    deploy/backup/pgrust-restore-verify.timer
+    deploy/backup/pgrust-pitr-verify.service
+    deploy/backup/pgrust-pitr-verify.timer
+    deploy/backup/pgrust-pitr-encrypted-verify.service
+    deploy/backup/pgrust-pitr-encrypted-verify.timer
+    deploy/backup/pgrust-backup-prune.service
+    deploy/backup/pgrust-backup-prune.timer
+    docs/runbooks/operations.md
+    docs/runbooks/backup-restore-pitr.md
+    docs/runbooks/upgrade.md
+    docs/runbooks/replication-failover.md
+    docs/runbooks/observability.md
+    docs/runbooks/ha-production-deployment.md
+    docs/runbooks/soak-host-wake-guard.md
+)
+for rel in "${PAYLOAD_DIRS[@]}"; do
+    src="$ROOT/$rel"
+    [ -d "$src" ] || die "required repository payload directory missing: $src"
+    if [ -n "$(find "$src" -type l -print -quit 2>/dev/null)" ]; then
+        die "refusing to package symlink in repository payload directory: $src"
+    fi
+    mkdir -p "$STAGE/$rel"
+    cp -R "$src/." "$STAGE/$rel/"
+    find "$STAGE/$rel" -type d -exec chmod 0755 {} +
+    find "$STAGE/$rel" -type f ! -perm -u+x -exec chmod 0644 {} +
+    find "$STAGE/$rel" -type f -perm -u+x -exec chmod 0755 {} +
+done
+for rel in "${PAYLOAD_REQUIRED_FILES[@]}"; do
+    [ -f "$STAGE/$rel" ] || die "required repository payload file missing: $rel"
+done
+find "$STAGE" -type d -exec chmod 0755 {} +
+
 cat > "$STAGE/BUILD_INFO.json" <<EOF
 {
   "schema_version": 1,
@@ -498,7 +553,8 @@ cat > "$STAGE/BUILD_INFO.json" <<EOF
   "rustc": "$(json_escape "$RUSTC_VERSION")",
   "cargo": "$(json_escape "$CARGO_VERSION")",
   "binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"],
-  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}"
+  "payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"],
+  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"
 }
 EOF
 chmod 0644 "$STAGE/BUILD_INFO.json"

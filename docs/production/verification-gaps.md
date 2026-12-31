@@ -5518,3 +5518,60 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   Release tarballs still omit `scripts/ops`, `deploy`, `docs/runbooks` and
   official PG18 backup/restore tools (W260); G0/G1/G2/G4 exit gates remain
   open; pgrust remains `v0.4-beta` and not recommended for production.
+
+## W260 update: release tarball operator payload (2026-12-31)
+
+- **Delivered:** `scripts/release/build_release.sh` stages `scripts/ops/`
+  (74 files), `deploy/` (43 files), and `docs/runbooks/` (7 files) alongside
+  six binaries, `bin/share/`, and top-level docs; rejects payload symlinks and
+  missing required preflight/systemd/backup/runbook files; normalizes
+  directories 0755, executable files 0755, other files 0644; records
+  `payload_dirs: ["deploy", "docs/runbooks", "scripts/ops"]` and layout
+  `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/`
+  in `BUILD_INFO.json`; in-tarball `SHA256SUMS` covers every packaged file.
+  `scripts/release/smoke_release_tarball.sh` and both inline
+  `.github/workflows/release.yml` smoke steps verify payload directories/key
+  files, `BUILD_INFO` layout/payload_dirs, payload checksum entries, absence
+  of official PostgreSQL 18 tools (`bin/pg_dump`, `pg_restore`,
+  `pg_basebackup`, `pg_verifybackup`), packaged
+  `scripts/ops/single_node_preflight.sh --help`, and
+  `--json --pgrust-dir <missing>` exit 1 with `tool: single_node_preflight.sh`
+  and `metadata.deploy_dir` resolving the unpacked `<root>/deploy`.
+  `scripts/release/assemble_release_assets.sh` validates `payload_dirs`/new
+  layout and `MANIFEST.txt` notes operator payload plus non-bundled official
+  PG18 tools; `test_assemble_release_assets.sh` and
+  `test_build_container_image.sh` fixtures updated; container runtime images
+  still do not copy payload dirs. New `scripts/release/test_build_release.sh`
+  covers offline fixture packaging from a temporary git repo copied from the
+  real payload dirs with synthetic binaries/share (layout/modes/file
+  counts/bytes, SHA256SUMS verification, BUILD_INFO metadata, packaged
+  preflight default tarball `deploy/` resolution, byte-identical rerun, and
+  missing-file/symlink/missing-directory negative cases) and is wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`, `release.yml`, and
+  `release-dry-run.yml`. Docs updated (`README.md`, `RELEASE_CHECKLIST.md`,
+  `docs/release/{process,release-artifact-validation,supply-chain-baseline,container-signing}.md`,
+  `docs/runbooks/operations.md`, `docs/production/{single-node-support-matrix,README,GOALS,verification-gaps}.md`).
+- **Validation:** `scripts/release/test_build_release.sh` **87 passed /
+  0 failed**; `scripts/release/test_assemble_release_assets.sh` OK;
+  `scripts/release/test_build_container_image.sh` 40 checks OK;
+  `scripts/release/test_release_container_workflow.py` 54 passed;
+  `scripts/release/test_container_signing.sh` 29 passed;
+  `scripts/ops/test_single_node_preflight.sh` 238 passed;
+  `verify-all.sh --lane script-dry-runs` PASS (new release tests included;
+  WALGEN fault shim SKIP on macOS without `/proc/self/fd`); `--lane
+  script-lint` PASS (213 scripts `bash -n`, 123 shellcheck, 13 workflow YAML
+  + actionlint, 8 workflow-matrix tests, 164/164 action pins, 135 Python
+  `py_compile`); `--lane doc-paths` PASS (99 files / 6,457 citations / 6,300
+  exist / 157 allowlisted / 0 missing); `--lane security-ratchet` PASS
+  (4,476 files / 946 crates, no increase); `git diff --check` clean.
+- **Not proven / still open:** offline fixture-only evidence — no real full
+  `dist` tarball was rebuilt, uploaded, or live-smoke-tested under the W260
+  layout, and no hosted workflow ran. Historical W57/W157/W160/W166 tarball
+  measurements are pre-W260 six-binary artifacts without payload and are not
+  reused as validation of the new layout. Official PostgreSQL 18
+  backup/restore/client tools, `docs/production/`, and repo-only trees
+  (`scripts/replication`, `scripts/ci`, `crates/`) are not packaged; some
+  packaged `scripts/ops` helpers still expect repo-only paths. Preflight does
+  not prove online encoding, backup/RTO/PITR, fsync/power-loss, soak,
+  audit/signing, or HA; pgrust remains `v0.4-beta`, `production_supported=false`,
+  not recommended for production, with G0/G1/G2/G4 gates open.

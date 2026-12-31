@@ -58,8 +58,11 @@ WebAssembly, no install.
 carries pgrust's own `bin/postgres`, `bin/initdb`, `bin/psql`, the read-only
 `bin/pg_controldata`, offline `bin/pg_checksums`, and offline read-only
 `bin/pg_waldump` tools, plus the share files they read, so you do not need a
-PostgreSQL install. The tarballs do not include `pg_dump`, `pg_restore`,
-`pg_ctl`, `pg_basebackup`, or other native PostgreSQL server/backup tools. The Linux
+PostgreSQL install. Tarballs packaged after W260 also carry the operator
+payload (`scripts/ops/`, `deploy/`, `docs/runbooks/`) used by the single-node
+preflight, systemd/backup templates, and runbooks. The tarballs do not include
+`pg_dump`, `pg_restore`, `pg_ctl`, `pg_basebackup`, or other official
+PostgreSQL 18 server/backup tools. The Linux
 binaries need glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL/Rocky 9 and
 later); the macOS binaries need macOS 11 or newer.
 
@@ -998,6 +1001,23 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   details `docs/production/soak-linux-results.md`; temporary VPS4 data/key
   cleaned. **Limits:** single 24h idle/loopback run, not 72h G3/5k/active/
   OLTP/multi-run/native-PG18/hosted CI/signed release.
+- Release tarball operator payload (W260): `scripts/release/build_release.sh`
+  now stages `scripts/ops/`, `deploy/`, and `docs/runbooks/` with deterministic
+  modes (0755 dirs/executables, 0644 other files), fails closed on payload
+  symlinks or missing required preflight/systemd/backup/runbook files, and
+  records `payload_dirs` plus the extended layout in `BUILD_INFO.json`.
+  `smoke_release_tarball.sh` and both inline `release.yml` smoke steps check
+  the payload/key files, checksum entries, official PG18 tool absence, and
+  run the packaged `single_node_preflight.sh --help` plus a missing-tree
+  `--json` check whose default `deploy_dir` resolves the unpacked tarball's
+  `deploy/`; `assemble_release_assets.sh`, container fixtures, workflow
+  preflight, and tests were updated; new `scripts/release/test_build_release.sh`
+  **87 passed / 0 failed** offline fixture cases wired into
+  `verify-all.sh --lane script-dry-runs`. **Limits:** offline fixture packaging
+  only — no real full dist tarball rebuild/upload/live tarball smoke or hosted
+  run; prior W57/W157/W160/W166 tarballs predate W260; official PostgreSQL 18
+  tools, `docs/production/`, and repo-only trees still are not packaged;
+  pgrust remains `v0.4-beta` and not production recommended.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

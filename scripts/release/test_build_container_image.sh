@@ -156,6 +156,18 @@ with open(os.path.join(root, "bin", "share", "timezone", "UTC"), "w", encoding="
     handle.write("UTC fixture\n")
 with open(os.path.join(root, "bin", "share", "extension", "fixture.control"), "w", encoding="utf-8") as handle:
     handle.write("comment = 'fixture'\n")
+payload_files = {
+    "scripts/ops/single_node_preflight.sh": "#!/usr/bin/env bash\nexit 0\n",
+    "deploy/systemd/pgrust.service": "[Unit]\nDescription=fixture\n",
+    "docs/runbooks/operations.md": "# fixture runbook\n",
+}
+for rel, content in payload_files.items():
+    path = os.path.join(root, *rel.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    if rel.endswith(".sh"):
+        os.chmod(path, 0o755)
 
 info = {
     "schema_version": 1,
@@ -173,7 +185,8 @@ info = {
     "rustc": "rustc 1.96.0 (fixture)",
     "cargo": "cargo 1.96.0 (fixture)",
     "binaries": binaries,
-    "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}",
+    "payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"],
+    "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/",
 }
 if not missing_build_info:
     with open(os.path.join(root, "BUILD_INFO.json"), "w", encoding="utf-8") as handle:

@@ -1000,9 +1000,17 @@ WARN under `--strict`), `1` FAIL or strict WARN, `2` usage error.
 The preflight does **not** prove online server encoding (UTF8-only; verify
 with `psql` and `scripts/ops/preflight_upgrade.sh`), backup/restore/PITR
 success or RTO/RPO, fsync/power-loss behavior, soak/OLTP results, audit/
-signing, or HA/fencing readiness. Release tarballs currently do not include
-`scripts/ops`, `deploy`, or `docs/runbooks` and do not ship official
-PostgreSQL 18 backup/restore tools; install official PG18 separately and
-supply the matching repo `deploy` tree explicitly (tracked as W260). Passing
-preflight is a prerequisite check, not production certification; pgrust
-remains `v0.4-beta` and not recommended for production.
+signing, or HA/fencing readiness. W260 updates `scripts/release/build_release.sh`
+to stage `scripts/ops/`, `deploy/`, and `docs/runbooks/` in release tarballs
+(recorded in `BUILD_INFO.json` `payload_dirs`/layout), so
+`scripts/ops/single_node_preflight.sh` invoked from an unpacked tarball
+resolves that tarball's `deploy/` by default (`--deploy-dir` still overrides).
+Release tarballs still do **not** ship official PostgreSQL 18 backup/restore/
+client tools; install official PG18 separately and pass `--pg-bin`. Some
+packaged `scripts/ops` helpers/tests reference repo-only paths
+(`scripts/replication`, `scripts/ci`, `crates/`, `docs/production`) and are not
+all standalone from the tarball. W260 has offline fixture packaging/assembly
+tests only (no real full tarball rebuild/upload/smoke yet), and prebuilt
+W157/W160/W166 tarballs predate the payload. Passing preflight is a
+prerequisite check, not production certification; pgrust remains `v0.4-beta`
+and not recommended for production.

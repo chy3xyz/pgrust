@@ -25,6 +25,9 @@ release notes and checklist record.
       `cargo-deny` job).
 - [ ] `LICENSE`, `NOTICE`, `ACKNOWLEDGEMENTS.md`, `README.md`, `CHANGELOG.md`
       current and staged into the tarball by `scripts/release/build_release.sh`.
+- [ ] Operator payload current and staged by `scripts/release/build_release.sh`:
+      `scripts/ops/`, `deploy/`, and `docs/runbooks/` (no symlinks; required
+      preflight/unit/runbook files fail the build if missing).
 - [ ] Release notes draft prepared from `CHANGELOG.md`; security advisories
       coordinated per `SECURITY.md` (no premature disclosure).
 
@@ -83,7 +86,11 @@ release notes and checklist record.
       `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`). This is
       local-only evidence; hosted dry-run + tag release, real macOS
       Developer ID signing/notarization, and provenance attestations remain
-      pending.
+      pending. **W260 note:** the W157/W160/W166 tarballs are pre-W260
+      six-binary artifacts without `scripts/ops/`, `deploy/`, or
+      `docs/runbooks/`; they do not validate the W260 layout/payload. W260
+      adds offline fixture packaging/assembly tests only (no real full
+      tarball rebuild, upload, or hosted dry-run yet).
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
@@ -158,8 +165,12 @@ release notes and checklist record.
       (`rust@sha256:a339861...`, exact `rustc 1.96.0`) and the workflow's
       `GLIBC_<=2.34` symbol check passed; macOS job ran on `macos-15`.
 - [ ] Each build job's unpacked tarball smoke passed (sidecar/internal
-      checksums, `--version`/`--help` including `pg_controldata`,
-      `pg_checksums`, and `pg_waldump`, disposable `initdb`/server/`psql`
+      checksums, W260 operator payload dirs/key files and `BUILD_INFO.json`
+      `payload_dirs`/layout, absence of official PG18 tools, packaged
+      `scripts/ops/single_node_preflight.sh --help` and missing-tree `--json`
+      default tarball `deploy_dir`, `--version`/`--help` including
+      `pg_controldata`, `pg_checksums`, and `pg_waldump`, disposable
+      `initdb`/server/`psql`
       `SELECT version()` + SQL/columnar, fresh-cluster `pg_controldata -D
       <data>` with no stderr warnings, fresh-cluster `pg_checksums --check -D
       <data>` reporting zero bad checksums and data checksum version 1 with no
@@ -198,14 +209,26 @@ build job; still independently verify the downloaded draft assets below.
       `ACKNOWLEDGEMENTS.md`, `CHANGELOG.md`, `BUILD_INFO.json`,
       `SHA256SUMS`,
       `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}`,
-      and `bin/share/` (`postgres.bki`, `timezone/`, `extension/`). Confirm
-      `BUILD_INFO.json` lists all six binaries/layout.
+      `bin/share/` (`postgres.bki`, `timezone/`, `extension/`), and the W260
+      operator payload `scripts/ops/`, `deploy/`, `docs/runbooks/` (required
+      files and modes 0755 dirs/executables, 0644 other files). Confirm
+      `BUILD_INFO.json` lists all six binaries, `payload_dirs`
+      `["deploy", "docs/runbooks", "scripts/ops"]`, and layout
+      `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/`.
+      Confirm official PostgreSQL 18 tools (`bin/pg_dump`, `bin/pg_restore`,
+      `bin/pg_basebackup`, `bin/pg_verifybackup`, etc.) are **not** bundled.
 - [ ] Smoke test each unpacked target:
   - [ ] `bin/postgres --version`, `bin/initdb --version`,
         `bin/psql --version`, `bin/pg_controldata --version`,
         `bin/pg_controldata --help`, `bin/pg_checksums --version`,
         `bin/pg_checksums --help`, `bin/pg_waldump --version`,
         `bin/pg_waldump --help`.
+  - [ ] `scripts/ops/single_node_preflight.sh --help` succeeds, and
+        `scripts/ops/single_node_preflight.sh --json --pgrust-dir <missing>`
+        exits 1 with `"tool": "single_node_preflight.sh"` and
+        `metadata.deploy_dir` pointing at the unpacked `<root>/deploy` (default
+        payload resolution). Run packaged `scripts/ops/test_single_node_preflight.sh`
+        where the host allows temp fixtures.
   - [ ] `bin/initdb -D <tmp>/data --no-locale --encoding UTF8 -U postgres`;
         then `bin/pg_controldata -D <tmp>/data` succeeds with no stderr
         warnings (valid control-file CRC/WAL segment, marker if present), and

@@ -4,6 +4,8 @@
 # Mirrors the release workflow's inline smoke step (W60/W108/W117/W120):
 #   * sidecar and in-tarball SHA256SUMS verification
 #   * layout/docs/BUILD_INFO.json/README/LICENSE/NOTICE/release notes
+#   * repository operator payload presence: scripts/ops/, deploy/,
+#     docs/runbooks/, plus preflight --help/default-deploy-dir resolution
 #   * --version/--help for all six packaged binaries
 #   * disposable initdb -> pg_controldata -D <data> -> pg_checksums --check -D <data>
 #   * server start -> psql SELECT version() + SQL/columnar smoke -> clean shutdown
@@ -25,6 +27,8 @@ usage: scripts/release/smoke_release_tarball.sh --tarball FILE --version VERSION
 Unpack and smoke-test a packaged pgrust release tarball:
   - verify <tarball>.sha256 sidecar and in-tarball SHA256SUMS
   - verify layout (README.md, LICENSE, NOTICE, BUILD_INFO.json, bin/share/)
+  - verify operator payload (scripts/ops/, deploy/, docs/runbooks/), including
+    single_node_preflight.sh --help and default --deploy-dir tarball resolution
   - run --version/--help for postgres, initdb, psql, pg_controldata,
     pg_checksums, and pg_waldump
   - initdb -> pg_controldata/pg_checksums fresh-cluster checks
@@ -141,7 +145,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 tar -xzf "$TARBALL" -C "$SMOKE_DIR"
-ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
+ROOT="$(cd "$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}" && pwd -P)"
 test -f "$ROOT/README.md"
 test -f "$ROOT/LICENSE"
 test -f "$ROOT/NOTICE"
@@ -149,6 +153,24 @@ test -f "$ROOT/BUILD_INFO.json"
 test -f "$ROOT/SHA256SUMS"
 test -f "$ROOT/bin/share/postgres.bki"
 test -d "$ROOT/bin/share/timezone"
+grep -Fq '"binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"]' "$ROOT/BUILD_INFO.json"
+grep -Fq '"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]' "$ROOT/BUILD_INFO.json"
+grep -Fq '"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"' "$ROOT/BUILD_INFO.json"
+test -d "$ROOT/scripts/ops"
+test -x "$ROOT/scripts/ops/single_node_preflight.sh"
+test -x "$ROOT/scripts/ops/test_single_node_preflight.sh"
+test -f "$ROOT/deploy/systemd/pgrust.service"
+test -f "$ROOT/deploy/systemd/pgrust.env.example"
+test -f "$ROOT/deploy/backup/pgrust-backup.service"
+test -f "$ROOT/deploy/backup/pgrust-backup.timer"
+test -f "$ROOT/deploy/backup/pgrust-backup.env.example"
+test -f "$ROOT/docs/runbooks/operations.md"
+test -f "$ROOT/docs/runbooks/backup-restore-pitr.md"
+test ! -e "$ROOT/bin/pg_dump"
+test ! -e "$ROOT/bin/pg_dumpall"
+test ! -e "$ROOT/bin/pg_restore"
+test ! -e "$ROOT/bin/pg_basebackup"
+test ! -e "$ROOT/bin/pg_verifybackup"
 (
   cd "$ROOT"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -157,6 +179,25 @@ test -d "$ROOT/bin/share/timezone"
     shasum -a 256 -c SHA256SUMS
   fi
 )
+grep -q '  scripts/ops/single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+grep -q '  scripts/ops/test_single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+grep -q '  deploy/systemd/pgrust.service$' "$ROOT/SHA256SUMS"
+grep -q '  deploy/backup/pgrust-backup.service$' "$ROOT/SHA256SUMS"
+grep -q '  docs/runbooks/operations.md$' "$ROOT/SHA256SUMS"
+grep -q '  docs/runbooks/backup-restore-pitr.md$' "$ROOT/SHA256SUMS"
+"$ROOT/scripts/ops/single_node_preflight.sh" --help >/dev/null
+PREFLIGHT_JSON="$SMOKE_DIR/preflight.json"
+preflight_rc=0
+"$ROOT/scripts/ops/single_node_preflight.sh" --json \
+  --pgrust-dir "$SMOKE_DIR/missing-pgrust-tree" \
+  >"$PREFLIGHT_JSON" 2>"$SMOKE_DIR/preflight.err" || preflight_rc=$?
+if [ "$preflight_rc" -ne 1 ]; then
+  cat "$SMOKE_DIR/preflight.err" >&2
+  echo "single_node_preflight.sh --json expected exit 1 for missing pgrust tree, got $preflight_rc" >&2
+  exit 1
+fi
+grep -Fq '"tool": "single_node_preflight.sh"' "$PREFLIGHT_JSON"
+grep -Fq "\"deploy_dir\": \"$ROOT/deploy\"" "$PREFLIGHT_JSON"
 unset PGRUST_PGSHAREDIR PGRUST_TZDIR
 "$ROOT/bin/postgres" --version
 "$ROOT/bin/initdb" --version
@@ -279,4 +320,4 @@ if [ -s "$SMOKE_DIR/pg_waldump_first.err" ] || [ -s "$SMOKE_DIR/pg_waldump_stats
   exit 1
 fi
 echo "SMOKE_OK"
-echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
