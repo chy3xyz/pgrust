@@ -27,12 +27,13 @@ These rules apply to every procedure in this runbook:
 - **A backup is not evidence until it has been restored and verified.** Run
   restore drills at least weekly and record the result and measured RTO.
 - **Use official PostgreSQL 18 tools for backup, restore, and PITR.** pgrust
-  release tarballs do not ship `pg_dump`, `pg_restore`, `pg_basebackup`,
-  `pg_verifybackup`, `pg_upgrade`, `pg_ctl`, or `pg_checksums`. Point
-  `PG_BIN` / `--pg-bin` at an official PostgreSQL 18 installation (or use a
-  container image that actually contains the official client tools). The
-  scripts fail clearly when a required binary is missing and enforce major
-  version 18.
+  release tarballs ship pgrust server/companion binaries (`postgres`, `initdb`,
+  `psql`, `pg_controldata`, `pg_checksums`, `pg_waldump`), not the official
+  PostgreSQL 18 `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup`,
+  `pg_upgrade`, or `pg_ctl`. Point `PG_BIN` / `--pg-bin` at an official
+  PostgreSQL 18 installation (or use a container image that actually contains
+  the official client tools). The scripts fail clearly when a required binary
+  is missing and enforce major version 18.
 - **Keep WAL archives separate from the primary's data disk.** A WAL archive on
   the same failed volume is not a recovery archive. Replicate the archive
   offsite and monitor archive failures.
@@ -53,7 +54,8 @@ just because it exists in another shape.
 | `pg_dump`, `pg_restore` | Not documented/shipped | Official PG18 client tools retained | Included |
 | `pg_basebackup`, `pg_verifybackup` | Not documented/shipped | Official PG18 client tools retained | Included |
 | `pg_isready` and other PG18 client tools | Not documented/shipped | Official PG18 client tools retained | Included |
-| `pg_upgrade`, `pg_ctl`, `pg_checksums`, `pg_rewind`, `pg_resetwal`, `pg_controldata`, `pg_archivecleanup`, `pg_waldump`, `pg_walsummary`, `pg_createsubscriber`, `pg_test_fsync`, `pg_test_timing` | Not documented/shipped | Stock server-side binaries removed; pgrust server binaries used instead | Included |
+| pgrust companion tools `pg_controldata`, `pg_checksums`, `pg_waldump` | Shipped as `bin/pg_controldata`, `bin/pg_checksums`, `bin/pg_waldump` (pgrust builds) | pgrust companion binaries retained as server-side binaries | Included (official PG18 versions) |
+| Other official PG18 tools (`pg_upgrade`, `pg_ctl`, `pg_rewind`, `pg_resetwal`, `pg_archivecleanup`, `pg_walsummary`, `pg_createsubscriber`, `pg_test_fsync`, `pg_test_timing`, `pg_dumpall`) | Not shipped | Stock server-side binaries removed; pgrust server binaries used instead | Included |
 | Share files | `share/` tree beside `bin/` | pgrust share tree staged under `/usr/local/bin/share` (`PGRUST_PGSHAREDIR`) | Included |
 
 Details and caveats:
@@ -78,7 +80,9 @@ Details and caveats:
   `docker run --rm --entrypoint sh IMAGE -c 'command -v psql pg_dump pg_restore pg_basebackup pg_verifybackup'`.
 - The published pgrust `initdb` enables data page checksums by default
   (`-k`/`--data-checksums` is the default; `--no-data-checksums` disables).
-  pgrust does not ship `pg_checksums`.
+  The tarball ships the pgrust companion `bin/pg_checksums` (and
+  `bin/pg_controldata`/`bin/pg_waldump`) for pgrust data directories; it does
+  not replace official PG18 backup/restore tools.
 
 ### Tools required by each script
 
@@ -3091,8 +3095,9 @@ Example entry (illustrative values only):
 
 Before upgrading pgrust (or changing on-disk/columnar formats), take a fresh
 recoverable snapshot and prove it can be restored. pgrust has no native
-`pg_upgrade`, `pg_basebackup`, `pg_ctl`, or `pg_checksums`; plan for logical
-export/import and/or a stopped data-directory copy, plus offsite retention.
+`pg_upgrade`, `pg_basebackup`, or `pg_ctl`; plan for logical export/import
+and/or a stopped data-directory copy, plus offsite retention. The pgrust
+`pg_checksums --check` companion can verify a stopped copy.
 
 Checklist:
 
@@ -3215,12 +3220,14 @@ Rules for every branch:
 
 ## 9. Known limitations and caveats
 
-- **No native pgrust backup/restore/PITR tools.** pgrust release tarballs do
-  not ship native `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup`,
-  `pg_upgrade`, `pg_ctl`, `pg_rewind`, or `pg_checksums`. Use official
-  PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or a container image that
-  actually retains them. The scripts fail with a clear error when a required
-  tool is missing; they never install tools or pull images.
+- **No native pgrust backup/restore/PITR tools.** pgrust release tarballs ship
+  pgrust server/companion binaries (`postgres`, `initdb`, `psql`,
+  `pg_controldata`, `pg_checksums`, `pg_waldump`) but not native `pg_dump`,
+  `pg_restore`, `pg_basebackup`, `pg_verifybackup`, `pg_upgrade`, `pg_ctl`, or
+  `pg_rewind`. Use official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or a
+  container image that actually retains them. The scripts fail with a clear
+  error when a required tool is missing; they never install tools or pull
+  images.
 - **Docker image contents differ by build.** The repository `Dockerfile` fork
   image retains official PG18 client tools, but the README's description of the
   prebuilt Docker Hub image says only `psql` remains as a C PostgreSQL
@@ -3276,10 +3283,11 @@ Rules for every branch:
 - **Data checksums are on by default in pgrust `initdb`.** pgrust's `initdb`
   enables data page checksums by default (`-k`/`--data-checksums` is the
   default; `--no-data-checksums` disables). `restore_drill.sh` explicitly passes
-  `--data-checksums` to official PG18 `initdb`. pgrust does not ship
-  `pg_checksums`, so you cannot toggle or verify checksums with that native
-  tool; checksums are not a substitute for backups, WAL archiving, or restore
-  drills.
+  `--data-checksums` to official PG18 `initdb`. The pgrust release tarball
+  includes `bin/pg_checksums` (`--check`/`--enable`/`--disable` plus
+  pgrust-specific offline checks) for pgrust data directories; official PG18
+  tools remain required for backup, restore, and PITR. Checksums are not a
+  substitute for backups, WAL archiving, or restore drills.
 - **Logical backups are per-database and do not include globals/WAL.**
   `backup_logical.sh` dumps one database; use `pg_dumpall --globals-only`
   separately and configure WAL archiving + base backups for PITR. Logical

@@ -967,3 +967,42 @@ the next aux tick. Parser bounds: `lease_ttl_ms <= 3_600_000` and
 `updated_unix_ms >= 0`. Stale primary leases now report their parsed term/epoch
 in the fence reason (e.g. `HA lease expired (term=3 epoch=2)`); standby
 `remaining=0` leases still report `term=null`.
+
+## 16. W259 single-node support matrix and read-only preflight
+
+Frozen single-node scope, baseline settings, unsupported features, and next
+gates are in `docs/production/single-node-support-matrix.md`. Before starting
+or cutting over a single-node service, run the read-only preflight:
+
+```bash
+scripts/ops/single_node_preflight.sh \
+  --pgrust-dir /opt/pgrust \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --deploy-dir /path/to/repo/deploy \
+  --backup-env /etc/pgrust/backup.env \
+  --data-dir /var/lib/pgrust \
+  --expected-owner postgres \
+  --strict
+```
+
+The preflight never starts/stops or modifies the server or PGDATA, never
+writes files, never sources or executes an env file, and never reads
+table/WAL/catalog file contents. `--backup-env` is parsed line-by-line and
+only file/secret ownership+mode metadata is checked (secret values and file
+contents are never printed); active secret-value keys such as `PGPASSWORD`
+fail. `--data-dir` checks metadata only (`PG_VERSION`, `PGRUST_FORMAT`
+markers, `global/pg_control` presence, signal files, active
+`pgrust.ha_lease_file`); omit either optional input to receive a WARN, which
+`--strict` turns into exit 1. `--json` emits a single machine-readable
+document; `--help` requires no host environment. Exit codes: `0` no FAIL (no
+WARN under `--strict`), `1` FAIL or strict WARN, `2` usage error.
+
+The preflight does **not** prove online server encoding (UTF8-only; verify
+with `psql` and `scripts/ops/preflight_upgrade.sh`), backup/restore/PITR
+success or RTO/RPO, fsync/power-loss behavior, soak/OLTP results, audit/
+signing, or HA/fencing readiness. Release tarballs currently do not include
+`scripts/ops`, `deploy`, or `docs/runbooks` and do not ship official
+PostgreSQL 18 backup/restore tools; install official PG18 separately and
+supply the matching repo `deploy` tree explicitly (tracked as W260). Passing
+preflight is a prerequisite check, not production certification; pgrust
+remains `v0.4-beta` and not recommended for production.
