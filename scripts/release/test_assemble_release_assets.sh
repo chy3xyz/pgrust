@@ -106,7 +106,8 @@ for platform in linux-x86_64 linux-aarch64 macos-arm64; do
   "rustc": "rustc 1.96.0 (fixture)",
   "cargo": "cargo 1.96.0 (fixture)",
   "binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"],
-  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}"
+  "payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"],
+  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"
 }
 EOF
 done
@@ -179,7 +180,8 @@ grep -q "$sbom_hash  pgrust-${VERSION}-source.cdx.json" "$DIST/SHA256SUMS"
 grep -q "source sbom: pgrust-${VERSION}-source.cdx.json  sha256=$sbom_hash" "$DIST/MANIFEST.txt"
 grep -q "cargo.lock: Cargo.lock  sha256=$lock_hash" "$DIST/MANIFEST.txt"
 grep -q "pgrust-${VERSION}-linux-x86_64.tar.gz  platform=linux-x86_64" "$DIST/MANIFEST.txt"
-grep -q "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}" "$DIST/MANIFEST.txt"
+grep -q "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}," "$DIST/MANIFEST.txt"
+grep -q "deploy/, docs/runbooks/ and scripts/ops/ (operator payload; official" "$DIST/MANIFEST.txt"
 cp "$DIST/SHA256SUMS" "$TMP/SHA256SUMS.first"
 cp "$DIST/MANIFEST.txt" "$TMP/MANIFEST.first"
 
@@ -224,6 +226,12 @@ expect_fail "build info missing pg_waldump" run_assemble
 sed 's/,pg_waldump//' "$TMP/buildinfo.bak" \
     > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
 expect_fail "build info layout missing pg_waldump" run_assemble
+sed 's/, scripts\/ops//' "$TMP/buildinfo.bak" \
+    > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+expect_fail "build info payload_dirs missing scripts/ops" run_assemble
+sed 's/, scripts\/ops\///' "$TMP/buildinfo.bak" \
+    > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+expect_fail "build info layout missing scripts/ops" run_assemble
 cp "$TMP/buildinfo.bak" "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
 
 cp "$SBOM_DIR/pgrust-${VERSION}-source.cdx.json" "$TMP/sbom.bak"

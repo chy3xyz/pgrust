@@ -5,7 +5,8 @@
 #
 # This script does not build or sign anything. It fails closed if a platform
 # artifact, checksum sidecar, BUILD_INFO.json, or SBOM is missing, malformed,
-# or inconsistent. It never contacts the network.
+# or inconsistent (including the W260 operator payload directories recorded in
+# BUILD_INFO.json). It never contacts the network.
 #
 # See --help for usage. Compatible with macOS bash 3.2 and Linux bash.
 
@@ -365,8 +366,15 @@ for platform in platforms:
             f"{build_info_path.name}: binaries is {info.get('binaries')!r}, "
             f"expected {expected_binaries!r}"
         )
+    expected_payload_dirs = ["deploy", "docs/runbooks", "scripts/ops"]
+    if info.get("payload_dirs") != expected_payload_dirs:
+        fail(
+            f"{build_info_path.name}: payload_dirs is {info.get('payload_dirs')!r}, "
+            f"expected {expected_payload_dirs!r}"
+        )
     expected_layout = (
-        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}"
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, "
+        "deploy/, docs/runbooks/, scripts/ops/"
     )
     if info.get("layout") != expected_layout:
         fail(
@@ -498,8 +506,10 @@ manifest_lines.extend(
         "Checksums: see SHA256SUMS and each <tarball>.sha256.",
         "Source SBOM is attached as pgrust-<version>-source.cdx.json and listed in SHA256SUMS.",
         "Tarballs contain README.md, LICENSE, NOTICE, ACKNOWLEDGEMENTS.md,",
-        "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS and",
-        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}.",
+        "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS,",
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/},",
+        "deploy/, docs/runbooks/ and scripts/ops/ (operator payload; official",
+        "PostgreSQL 18 tools are not included).",
     ]
 )
 manifest_text = "\n".join(manifest_lines) + "\n"

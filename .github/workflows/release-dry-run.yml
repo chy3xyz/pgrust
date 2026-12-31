@@ -20,7 +20,8 @@ name: Release dry-run
 #     (postgres/initdb/psql/pg_controldata/pg_checksums/pg_waldump) in the same
 #     digest-pinned Debian 12 rust container as release.yml, enforces the
 #     <= GLIBC_2.34 symbol floor on all six binaries, packages with
-#     scripts/release/build_release.sh, and smoke-tests the unpacked tarball via
+#     scripts/release/build_release.sh, and smoke-tests the unpacked tarball
+#     (including the W260 operator payload/preflight checks) via
 #     scripts/release/smoke_release_tarball.sh
 #   - build-macos (arm64, optional via inputs.include_macos): same dist build,
 #     package, and unpacked smoke; explicitly ad-hoc signed only (no Apple
@@ -155,11 +156,13 @@ jobs:
             scripts/release/generate_sbom.sh \
             scripts/release/assemble_release_assets.sh \
             scripts/release/smoke_release_tarball.sh \
+            scripts/release/test_build_release.sh \
             scripts/release/test_assemble_release_assets.sh
           scripts/release/build_release.sh --help >/dev/null
           scripts/release/generate_sbom.sh --help >/dev/null
           scripts/release/assemble_release_assets.sh --help >/dev/null
           scripts/release/smoke_release_tarball.sh --help >/dev/null
+          scripts/release/test_build_release.sh
           scripts/release/test_assemble_release_assets.sh
       - name: Proofs manifest lint (offline, fast W1 gate)
         run: scripts/ci/verify-all.sh --lane proofs-manifest
@@ -444,7 +447,8 @@ jobs:
           # Same dist build as release.yml. psql, pg_controldata, pg_checksums,
           # and pg_waldump are separate crates in crates/bin; tarball contract is
           # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
-          # + bin/share/.
+          # + bin/share/ plus the W260 operator payload staged by build_release.sh
+          # (scripts/ops/, deploy/, docs/runbooks/).
           CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
             --profile dist \
             --locked \
@@ -665,7 +669,7 @@ jobs:
 
           - dist-profile \`main_main/full\` build of postgres, initdb, psql, pg_controldata, pg_checksums, pg_waldump
           - Linux x86_64 glibc symbol floor check (\`<= GLIBC_2.34\`) inside digest-pinned Debian 12 container
-          - packaged tarball layout, sidecar/in-tarball checksums, \`--version\`/\`--help\`, fresh-cluster \`pg_controldata\`/\`pg_checksums\`, live \`initdb\` -> server -> \`psql\` SQL/columnar smoke, bounded \`pg_waldump\` checks
+          - packaged tarball layout/operator payload, sidecar/in-tarball checksums, preflight \`--help\`/default deploy-dir resolution, six-binary \`--version\`/\`--help\`, fresh-cluster \`pg_controldata\`/\`pg_checksums\`, live \`initdb\` -> server -> \`psql\` SQL/columnar smoke, bounded \`pg_waldump\` checks; official PostgreSQL 18 tools are not bundled
           - pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 audits and cargo-cyclonedx 0.5.10 source SBOM validation
           - deterministic \`assemble_release_assets.sh\` assembly + \`--verify-only\` + aggregate \`SHA256SUMS\` verification
 

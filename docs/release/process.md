@@ -139,7 +139,7 @@ What exists in this checkout:
   `scripts/build-image.sh` is the local image builder.
 - W168 adds a separate **prebuilt-tarball** container packaging path:
   `scripts/release/build_container_image.sh` + `scripts/release/container/`
-  validates a six-binary release tarball, packages it onto digest-pinned
+  validates a six-binary + W260 operator-payload release tarball, packages it onto digest-pinned
   `postgres@sha256:5bf055c7...` (PostgreSQL 18.7-1.pgdg13+5, Debian 13.8),
   sets non-root `USER postgres` (uid 999), labels OCI/`dev.pgrust.build.*`
   metadata, exports reproducible `type=oci,rewrite-timestamp=true` archives
@@ -158,11 +158,12 @@ What exists in this checkout:
   image digest pin.
 - `scripts/release/build_release.sh` (new in W12; `pg_controldata` added to
   the staged binary set in W108, `pg_checksums` in W117, and `pg_waldump` in
-  W120) stages
+  W120; W260 adds the repository operator payload) stages
   `bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}`
-  plus docs, writes
-  `BUILD_INFO.json` and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz`
-  with a `.sha256` sidecar. Locally validated on Linux aarch64 (2026-12-22,
+  plus docs and `scripts/ops/`, `deploy/`, `docs/runbooks/`, writes
+  `BUILD_INFO.json` (including `payload_dirs` and the updated `layout`) and
+  `SHA256SUMS`, and creates a deterministic-ish `.tar.gz` with a `.sha256`
+  sidecar. Locally validated on Linux aarch64 (2026-12-22,
   W57) against `fast-profile` and `release` `main_main/full` binaries:
   byte-identical rerun, verified sidecar/internal/aggregate checksums, clean
   layout, and unpacked `initdb` → server → `psql` live smoke; see
@@ -179,6 +180,27 @@ What exists in this checkout:
   availability/version without running them. The full `dist` build with the
   added packages and the hosted tag workflow have not been run here (local
   fixture packaging and script tests only).
+  W260 stages the operator payload `scripts/ops/`, `deploy/`, and
+  `docs/runbooks/` as well: payload symlinks and missing required
+  preflight/systemd/backup/runbook files fail the build; directories are
+  normalized to 0755 and files to 0644/0755; `BUILD_INFO.json` records
+  `"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]` and
+  `"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"`.
+  This makes the packaged `scripts/ops/single_node_preflight.sh` resolve the
+  tarball's `deploy/` by default (`SCRIPT_DIR/../..`). Official PostgreSQL 18
+  tools are still **not** bundled, and some packaged `scripts/ops` helpers
+  still expect repo-only paths (`scripts/replication`, `scripts/ci`,
+  `crates/`, `docs/production`) so they are not all standalone from the
+  tarball. `scripts/release/smoke_release_tarball.sh`, both inline smoke steps
+  in `.github/workflows/release.yml`, and
+  `scripts/release/assemble_release_assets.sh` were updated to require the new
+  layout/payload (assembly also validates `payload_dirs` in `BUILD_INFO.json`);
+  new `scripts/release/test_build_release.sh` covers fixture packaging,
+  modes, checksums, default tarball `deploy/` resolution, absence of official
+  PG18 tools, byte-identical rerun, and fail-closed missing-payload/symlink
+  negatives. **W260 evidence is offline fixture-only:** no real full dist
+  tarball was rebuilt, uploaded, or smoke-tested under the new layout, and the
+  historical W57/W157/W160/W166 tarballs predate W260 and do not cover it.
 - `.github/workflows/release.yml` (new in W12; supply-chain updates in W54;
   build/smoke hardening in W60; SBOM attachment + provenance wired in W93) is
   a draft workflow scaffold: it validates the tag and clean tree, runs pinned
@@ -544,6 +566,14 @@ real Developer ID signing/notarization could not run (host has
 Evidence is outside the repo at
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`.
 
+**W260 note:** the W157/W160/W166 tarballs above are pre-W260 six-binary
+artifacts and do not contain `scripts/ops/`, `deploy/`, or `docs/runbooks/`;
+their checksum/layout measurements are not measurements of the W260 tarball.
+W260's evidence is offline fixture packaging/assembly/lint testing only (see
+§3 script notes and [`release-artifact-validation.md`](release-artifact-validation.md));
+no real full dist tarball rebuild, upload, or live tarball smoke has been run
+under the W260 layout.
+
 ## 5. Artifact matrix
 
 Baseline workflow matrix (`.github/workflows/release.yml`):
@@ -572,7 +602,20 @@ pgrust-<version>-<platform>/
   bin/pg_checksums
   bin/pg_waldump
   bin/share/...        # postgres.bki, timezone/, extension/, tsearch_data/, ...
+  deploy/...           # W260 operator payload: systemd/backup/monitoring templates
+  docs/runbooks/...    # W260 operator payload: operations/backup/upgrade/HA runbooks
+  scripts/ops/...      # W260 operator payload: preflight, backup, soak, drill helpers
 ```
+
+W260 layout note: `BUILD_INFO.json` records
+`"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]` and `"layout":
+"bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"`.
+Payload directories are mode 0755, executable payload files 0755, and other
+payload files 0644; payload symlinks or missing required
+preflight/systemd/backup/runbook files fail packaging. `docs/production/`,
+`scripts/replication/`, `scripts/ci/`, `crates/`, and official PostgreSQL 18
+tools are **not** packaged; some `scripts/ops` helpers still reference those
+repo-only paths and are not all standalone from an unpacked tarball.
 
 Binary contract: `postgres` (crate `main_main`, bin `postgres`), `initdb`
 (crate/bin `initdb`), `psql` (crate/bin `psql`, the Rust client port),
@@ -588,8 +631,10 @@ tarball contract; the tarball does not include `pg_dump`, `pg_restore`,
 `pg_basebackup`, `pg_ctl`, or other native PostgreSQL server/backup tools
 (use official PostgreSQL 18 client tools or the Docker image where the
 runbooks say so). Root `README.md`'s tarball tool list matches this six-binary
-contract; this process doc and `scripts/release/build_release.sh` are the
-authoritative packaging contract.
+contract, now plus the W260 operator payload directories described above; this
+process doc and `scripts/release/build_release.sh` are the authoritative
+packaging contract. Official PostgreSQL 18 client/server/backup tools remain
+outside the tarball.
 
 Additional artifacts described in `README.md` for `v0.4-beta` but **not**
 produced by the scaffold workflow:

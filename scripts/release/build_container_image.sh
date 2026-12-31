@@ -4,7 +4,9 @@
 #
 # It validates the release tarball (sidecar checksum, internal SHA256SUMS,
 # BUILD_INFO.json, six-binary layout, share tree, target architecture ELF
-# headers), stages a minimal build context, and runs `docker buildx build`
+# headers, including W260 operator-payload checksums), stages a minimal
+# runtime build context (operator payload dirs are not copied into the image),
+# and runs `docker buildx build`
 # against scripts/release/container/Dockerfile with a digest-pinned runtime
 # base. It never pushes to a registry and never creates signatures or
 # provenance attestations.
@@ -72,6 +74,10 @@ Validation performed before any build:
   * single top-level pgrust-<version>-<platform>/ layout, docs, six executable
     binaries (ELF64 + matching architecture), bin/share/{postgres.bki,
     timezone,extension}
+  * BUILD_INFO.json layout must include the bin/...share/ contract and all six
+    binary names; W260 operator payload dirs (deploy/, docs/runbooks/,
+    scripts/ops/) are SHA256SUMS-verified if present but are not copied into
+    the minimal runtime image
   * base image reference ends in @sha256:<64 hex>; Dockerfile/entrypoint exist
   * tools python3 and docker are present in PATH
 
@@ -645,6 +651,9 @@ fi
 UNPACKED_ROOT="$UNPACK/$TOP_DIR"
 STAGE_DIR="$TMP/context"
 
+# Runtime image only: copy bin/, bin/share/, root docs/checksums, and
+# entrypoint files. The W260 tarball operator payload (scripts/ops/, deploy/,
+# docs/runbooks/) stays in the release tarball and is not staged into the image.
 stage_context() {
     python3 - \
         "$UNPACKED_ROOT" "$STAGE_DIR" "$ENTRYPOINT_SRC" "$ENTRYPOINT_WRAPPER" "$SOURCE_DATE_EPOCH" <<'PY'

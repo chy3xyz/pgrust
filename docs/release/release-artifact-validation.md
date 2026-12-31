@@ -28,6 +28,27 @@ measurements of the new six-binary tarball. The W57 tarballs also lack
 cannot be validated by the updated `assemble_release_assets.sh`
 `BUILD_INFO.json` binaries/layout check.
 
+**W260 update (2026-12-31):** release packaging now also stages the operator
+payload `scripts/ops/`, `deploy/`, and `docs/runbooks/`, normalizes payload
+modes (0755 dirs/executables, 0644 other files), rejects payload symlinks and
+missing required preflight/systemd/backup/runbook files, and records
+`payload_dirs` plus the new `layout` in `BUILD_INFO.json`. `assemble_release_assets.sh`,
+`build_container_image.sh` fixtures, `smoke_release_tarball.sh` (including both
+inline `.github/workflows/release.yml` smoke copies), `release-dry-run.yml`,
+and the release fixture tests were updated. New
+`scripts/release/test_build_release.sh` exercises an offline temporary fixture
+git repo copied from the real payload dirs with synthetic binaries/share
+(tar layout, payload file counts/bytes/modes, in-tarball SHA256SUMS
+verification, BUILD_INFO payload_dirs/layout, packaged preflight `--help` and
+default tarball `deploy/` resolution, absence of official PG18 tools,
+byte-identical rerun, missing/symlink payload negatives). **No real full dist
+tarball was rebuilt under the W260 layout, no new tarball was uploaded or
+smoke-tested, and no hosted workflow ran.** All W57/W157/W160/W166 tarball
+measurements below are pre-W260 six-binary artifacts without the operator
+payload and are not measurements of the new tarball; W260's evidence is
+offline fixture packaging/assembly/lint tests only. Official PostgreSQL 18
+client/server/backup tools remain outside the tarball.
+
 W117 local validation (2026-12-23): `bash -n` + `shellcheck` on
 `scripts/release/{build_release,assemble_release_assets,test_assemble_release_assets}.sh`,
 `actionlint` on `.github/workflows/release.yml`,
@@ -1063,11 +1084,13 @@ changes).
 
 - `scripts/release/build_container_image.sh` consumes an already-built
   `pgrust-<version>-linux-<platform>.tar.gz` + `.sha256` sidecar; validates
-  sidecar hash, internal `SHA256SUMS`, `BUILD_INFO.json` (`schema_version: 1`,
+  sidecar hash, internal `SHA256SUMS` (including W260 operator-payload files if
+  present), `BUILD_INFO.json` (`schema_version: 1`,
   dist profile, `main_main/full`, `dirty: false` unless `--allow-dirty`,
   version/commit/platform/target), single top-level layout, docs, six
   executable ELF64 binaries with matching e_machine, `bin/share/{postgres.bki,
-  timezone,extension}`; supports `--check`, `--dry-run`,
+  timezone,extension}`; W260 operator payload dirs stay in the release tarball
+  and are **not** copied into the minimal runtime image; supports `--check`, `--dry-run`,
   `--base-image` (digest-pinned required), `--tag`, `--load`, `--output-oci`,
   `--docker-archive`, `--metadata-out`, `--source-date-epoch`, `--version`,
   `--commit`, `--allow-dirty`; rejects `--push` (no push path). Stages a

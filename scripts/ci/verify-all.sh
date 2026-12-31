@@ -62,8 +62,9 @@ Lanes:
                       check/dry-run + offline fixtures/stubs self-tests (W189),
                       and W204 self-tests for workspace-tests-full (43),
                       sanitizers (60), live-drill-matrix (59),
-                      crash/fuzz live-gap wiring (56), and W259 single-node
-                      preflight offline tests (238 cases)
+                      crash/fuzz live-gap wiring (56), W259 single-node
+                      preflight offline tests (238 cases), and W260 release
+                      payload packaging/assembly layout offline tests
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -189,6 +190,12 @@ plus the local-only concurrency-models lane):
                                       container smoke/SBOM scripts;
                                       scripts/release/test_build_container_image.sh
                                       offline container packaging tests;
+                                      scripts/release/test_build_release.sh
+                                      (W260 operator payload layout/permissions/
+                                      checksums/preflight + fail-closed negatives);
+                                      scripts/release/test_assemble_release_assets.sh
+                                      (deterministic assembly + W260 payload_dirs/
+                                      layout negatives);
                                       scripts/regress/
                                       test_analyze_sql_divergences.py synthetic
                                       SQL divergence classifier/register fixtures
@@ -1086,6 +1093,30 @@ lane_script_dry_runs() {
 
     bash scripts/release/build_release.sh --help >/dev/null
     echo "script-dry-runs: scripts/release/build_release.sh --help OK"
+
+    if ! out="$(bash scripts/release/test_build_release.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_build_release.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_build_release\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_build_release.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/release/test_build_release.sh offline tests OK"
+
+    if ! out="$(bash scripts/release/test_assemble_release_assets.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_assemble_release_assets.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_assemble_release_assets(\.sh)?: OK$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_assemble_release_assets.sh did not print OK" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/release/test_assemble_release_assets.sh offline tests OK"
 
     bash scripts/release/smoke_container_image.sh --help >/dev/null
     bash scripts/release/generate_container_sbom.sh --help >/dev/null
