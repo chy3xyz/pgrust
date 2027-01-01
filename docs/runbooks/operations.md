@@ -1026,7 +1026,14 @@ SKIP/exit 77 (or `unittest` skip) when run from an unpacked tarball where
 `docs/production/`, `scripts/replication/`, `scripts/ci/`, and `crates/` are
 absent; they remain full checks in a repository checkout. Helpers/tests that
 still consume those repo-only paths are not all standalone from the tarball.
-W263 changed no package payload counts; the W261/W262 tarballs retain their
-pre-W263 payload files until rebuilt. Passing preflight is a prerequisite
-check, not production certification; pgrust remains `v0.4-beta` and not
-recommended for production.
+W263 changed no package payload counts. The W261/W262 tarballs remain
+historical records with pre-W263 payload files; W264 added the repo-only
+standalone audit helper, fixed repo-only markdown links in packaged
+runbooks, and rebuilt all three tarballs from clean `755441d3c7` so the
+current macOS arm64 / Linux aarch64 / Linux x86_64 artifacts include the
+W263/W264 payload fixes (`docs/release/release-artifact-validation.md`
+§16: packaged smoke `SMOKE_OK`, preflight 22 PASS/2 WARN/0 FAIL, and
+audit helper full 41/0 Linux aarch64, 41/0 Linux x86_64 emulated, static
+12/0 macOS). Passing preflight is a prerequisite check, not production
+certification; pgrust remains `v0.4-beta` and not recommended for
+production.

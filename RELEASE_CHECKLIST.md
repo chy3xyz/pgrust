@@ -109,9 +109,24 @@ release notes and checklist record.
       source-dependent Python tests, explicit live-drill artifact dir; 29/29
       packaged shell suites PASS, `test_build_release.sh` 93/0; no tarball
       rebuild, so W261/W262 artifacts retain pre-W263 payloads;
-      `docs/release/release-artifact-validation.md` §15). Local macOS/Linux
-      evidence still leaves upload, hosted dry-run/release, native-x86_64 host
-      smoke, and Developer ID signing/notarization pending.
+      `docs/release/release-artifact-validation.md` §15). W264 then added
+      repo-only `scripts/release/check_packaged_payload.sh` (with negative
+      tests and `test_build_release.sh` 94/0), fixed repo-only markdown links
+      in packaged runbooks, and rebuilt all three tarballs from clean
+      `755441d3c7` locally (`dirty: false`, byte-identical reruns): macOS
+      arm64 SHA-256
+      `9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d`,
+      Linux aarch64 SHA-256
+      `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`,
+      Linux x86_64 SHA-256
+      `272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788`;
+      fresh SBOM, Linux assembly/`--verify-only`, packaged smoke `SMOKE_OK`,
+      extracted preflight 22 PASS/2 WARN/0 FAIL all three, and full Linux
+      audit helper 41/0 (aarch64) / 41 passed / 0 failed (x86_64 emulated) +
+      macOS static 12/0 (`docs/release/release-artifact-validation.md` §16).
+      Local macOS/Linux evidence still leaves upload, hosted dry-run/release,
+      native-x86_64 host smoke, and Developer ID signing/notarization
+      pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit

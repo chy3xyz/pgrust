@@ -198,7 +198,10 @@ What exists in this checkout:
   explicit artifact-dir requirement for `live_observability_drill.sh`; all 29
   packaged `scripts/ops/test_*.sh` suites pass in Debian 12 with `--network
   none` (see [`release-artifact-validation.md`](release-artifact-validation.md)
-  §15). `scripts/release/smoke_release_tarball.sh`, both inline smoke steps
+  §15). W264 then added the repo-only `scripts/release/check_packaged_payload.sh`
+  standalone audit helper (+ negative tests), neutralized repo-only markdown
+  links in packaged runbooks, and rebuilt all three W260-layout tarballs from
+  clean `755441d3c7` (see §16). `scripts/release/smoke_release_tarball.sh`, both inline smoke steps
   in `.github/workflows/release.yml`, and
   `scripts/release/assemble_release_assets.sh` were updated to require the new
   layout/payload (assembly also validates `payload_dirs` in `BUILD_INFO.json`);
@@ -681,6 +684,44 @@ Limits: no tarball rebuild, so W261/W262 artifacts retain pre-W263 payloads;
 full detail in [`release-artifact-validation.md`](release-artifact-validation.md)
 §15.
 
+W264 rebuilt W260/W263/W264 payload tarballs + standalone audit helper
+(2027-01-01, no hosted dispatch): from clean
+`755441d3c78d09b5de9d281e3933e45911cb5582` (W264 adds
+`scripts/release/check_packaged_payload.sh` and
+`scripts/release/test_check_packaged_payload.sh`, wires them into
+`test_build_release.sh` **94 passed / 0 failed** and
+`verify-all.sh --lane script-dry-runs`, and neutralizes repo-only markdown
+links in packaged runbooks; no Rust/`Cargo.lock` change) rebuilt all three
+tarballs with `PGRUST_BUILD_ID=755441d`, `source_date_epoch` 1798777314,
+`dirty: false`, and byte-identical reruns from CoW-seeded target caches (not
+cold): macOS arm64 native **35,361,001 B** SHA-256
+`9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d`
+(`real 710.22 s`); Linux aarch64 **36,740,222 B** SHA-256
+`46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`
+(`real 758.20 s`); Linux x86_64 **39,596,524 B** SHA-256
+`272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788`
+(`real 1171.72 s` emulated, parallel wall 1238 s); all 12 Linux binaries max
+`GLIBC_2.34`. Fresh source SBOM (`cargo-cyclonedx 0.5.10`, 1,942,179 B,
+SHA-256 `fc9c00e80da8a1a9de689de2742014305e8ab9dd4b78fc05bda8a7d1d469d95e`,
+1,046 components); `assemble_release_assets.sh` (two Linux platforms) +
+`--verify-only` + `SHA256SUMS` check passed (`SHA256SUMS` SHA-256
+`506953e55cbb99e8686f46946cc020accc914f5f3bbace4a7a4abc80a3bf141c`,
+`MANIFEST.txt` SHA-256
+`cffba7006f20a87cc65dbaf19cc26978b7d7881f798bfd94bf833bc2b75fcef9`).
+All three: 1,056 members, 1,013 files, 1,012 checksums, 124 payload files
+(74/43/7), 79 executables, 0 symlinks, no official PG18 tools; packaged
+smoke `SMOKE_OK` (macOS host, Linux `postgres` non-root `--network none`, and
+root→`runuser` builders); extracted preflight 22 PASS / 2 WARN / 0 FAIL on
+all three (all nine official `tools.pg.*` checks PASS on Linux against
+PostgreSQL 18.7). New repo-only audit helper passed on fresh extracted trees:
+aarch64 full **41 passed / 0 failed**, x86_64 full **41 passed / 0 failed**, macOS
+static (`--skip-shell-suites`) **12 passed / 0 failed**. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w264-rebuild-payload/`; full
+detail in [`release-artifact-validation.md`](release-artifact-validation.md)
+§16. Limits: local emulated/seeded/host-only evidence; no upload, tag,
+release, signing/notarization, provenance, or hosted Actions run; official
+PG18 tools, `docs/production/`, and repo-only trees remain unpackaged.
+
 ## 5. Artifact matrix
 
 Baseline workflow matrix (`.github/workflows/release.yml`):
@@ -724,7 +765,10 @@ preflight/systemd/backup/runbook files fail packaging. `docs/production/`,
 tools are **not** packaged; some helpers still reference those repo-only
 paths and are not all standalone from an unpacked tarball (W263 fixed the
 payload audit blockers for the packaged shell test subset and added explicit
-repo-only SKIP semantics for Python contract tests; see §15 of
+repo-only SKIP semantics for Python contract tests; W264 added the repo-only
+`check_packaged_payload.sh` audit helper, fixed repo-only markdown links in
+packaged runbooks, and rebuilt all three W260-layout tarballs from clean
+`755441d3c7`; see §15/§16 of
 [`release-artifact-validation.md`](release-artifact-validation.md)).
 
 Binary contract: `postgres` (crate `main_main`, bin `postgres`), `initdb`
@@ -1232,6 +1276,7 @@ hosted run is recorded):
 | macOS arm64 local build/smoke | W166 | Local native dist build + packaged tarball smoke PASS on `46e2a10abc` (`pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256 `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`, six Mach-O arm64, system dylibs only; linker ad-hoc, not notarized); evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`. Hosted `macos-15` run pending |
 | macOS arm64 W260-payload tarball live rebuild | W261 | Real full local rebuild from clean `32d7a0a702` on 2026-12-31 (406.52 s) + `build_release.sh` packaging of the W260 operator-payload layout + packaged `smoke_release_tarball.sh` PASS (`SMOKE_OK`, 1,012 checksums, payload/preflight defaults, live SQL/columnar, bounded `pg_waldump`); tarball 35,358,482 B SHA-256 `b21b44effc6c5dcead761f4ea8672defc6ae4dc374ffd8086edd36f33f8c8e94`, byte-identical rerun, `dirty: false`, 124 payload files, no official PG18 tools; packed preflight 22 PASS/2 WARN/0 FAIL. Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w261-macos-w260-tarball/`. **Limits:** local macOS arm64 only, linker ad-hoc/not notarized (Linux real rebuild/smoke covered by W262 below), no hosted run |
 | Linux aarch64/x86_64 W260-payload tarball live rebuild | W262 | Real local Docker rebuild from clean `cacf4547c7` on 2026-12-31 in Debian 12 builders with `--network none` (`real` 552.84 s aarch64 native / 803.84 s x86_64 emulated, max `GLIBC_2.34`) + `build_release.sh` packaging + fresh source SBOM (`cargo-cyclonedx 0.5.10`) + `assemble_release_assets.sh`/`--verify-only` PASS + packaged `smoke_release_tarball.sh` PASS (`SMOKE_OK` in both `postgres` non-root `--network none` and root→`runuser` modes). Tarballs byte-identical on rerun (`dirty: false`): aarch64 36,739,563 B SHA-256 `24cb35ca7f46d4b63ef4684fa054bba3547f255689d256000da1ce0e0b19c131`; x86_64 39,590,690 B SHA-256 `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b`; 1,012 checksums each, 124 payload files each, 0 official PG18 tools; extracted preflight vs official PG18.7 `/usr/lib/postgresql/18/bin` PASS 22/2 WARN/0 FAIL (all 9 `tools.pg.*` PASS). Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`. **Limits:** local Docker on arm64 host (x86_64 emulated), seeded target caches not cold, no upload/tag/release/hosted run |
+| W260/W263/W264 payload tarball rebuild + standalone audit helper | W264 | Local rebuild from clean `755441d3c7` on 2027-01-01 with CoW-seeded W262/W261 target caches (not cold): macOS arm64 **35,361,001 B** SHA-256 `9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d` (`real 710.22 s`); Linux aarch64 **36,740,222 B** SHA-256 `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0` (`real 758.20 s`); Linux x86_64 **39,596,524 B** SHA-256 `272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788` (`real 1171.72 s` emulated); all byte-identical reruns `dirty: false`, 1,056 members, 1,012 checksums, 124 payload files, max `GLIBC_2.34`, no official PG18 tools; fresh source SBOM (1,942,179 B SHA-256 `fc9c00e80da8a1a9de689de2742014305e8ab9dd4b78fc05bda8a7d1d469d95e`), `assemble_release_assets.sh`/`--verify-only`/`SHA256SUMS` PASS, packaged smoke `SMOKE_OK` all three, preflight 22 PASS/2 WARN/0 FAIL all three; new `scripts/release/check_packaged_payload.sh` audit helper (+ `test_check_packaged_payload.sh` 6/0, `test_build_release.sh` 94/0): Linux full audit aarch64 41/0, x86_64 41/0, macOS static 12/0. Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w264-rebuild-payload/`. **Limits:** local host/Docker (x86_64 emulated), seeded caches, ad-hoc macOS signature, no upload/tag/release/hosted/signing/provenance; official PG18 tools, `docs/production/`, repo-only trees unpackaged |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending). W168 added local container-image SBOM generation/validation (`scripts/release/generate_container_sbom.sh`, syft 1.58.0; 153 components/148 OS packages per arch) from locally built OCI archives, with per-run syft timestamp caveat and pgrust binary non-identification documented. Hosted SBOM upload/attachment, all-features SBOM, and registry-image SBOM remain TODO, blocking GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending). W209 pinned all workflow actions to full SHAs; W213 wired owner-gated container cosign sign/attest/verify + SBOM report in `release.yml` (scripts W207; offline tests only). Still blocking GA: actual owner registry/credentials and hosted container push/sign/verify run evidence, combined multi-arch index/attachment to draft release |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |

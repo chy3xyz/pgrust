@@ -1572,3 +1572,104 @@ helpers or tests still depend on repo-only paths and are not advertised as
 standalone; no signing/notarization, upload, hosted CI, production
 certification, or new HA/data-safety claims; pgrust remains `v0.4-beta`,
 `production_supported=false`.
+
+## 16. W264 rebuilt W260/W263/W264 tarballs and packaged payload audit helper (2027-01-01)
+
+Status: **new local macOS arm64 and Linux aarch64/x86_64 tarballs built from
+clean source commit `755441d3c78d09b5de9d281e3933e45911cb5582` with the W263
+payload fixes and W264 repo-only runbook link fixes, plus a repo-only
+standalone payload audit helper and offline tests.** W264 changes before the
+build were limited to `scripts/release/check_packaged_payload.sh`,
+`scripts/release/test_check_packaged_payload.sh`,
+`scripts/release/test_build_release.sh`, `scripts/ci/verify-all.sh`, and
+repo-only link text in `docs/runbooks/backup-restore-pitr.md` and
+`docs/runbooks/ha-production-deployment.md`; no Rust/Cargo.lock change. The
+build used a clean detached checkout at that commit with `dirty: false`,
+`PGRUST_BUILD_ID=755441d`, `CARGO_INCREMENTAL=0`, and
+`source_date_epoch=1798777314` (`2027-01-01T04:21:54Z`); the subsequent W264
+docs/evidence commit only updates repository status/evidence docs. Target
+caches were CoW clones of the W262 Linux and W261 macOS target dirs (not cold
+builds), and host `~/.cargo` was not used.
+
+Builds/tarballs (all six binaries each, byte-identical rerun `cmp` OK):
+
+| Platform | Build | Tarball bytes | Tarball SHA-256 | `BUILD_INFO.json` |
+| --- | --- | ---: | --- | --- |
+| macOS arm64 | native host `dist` `main_main/full`, `real 710.22 s` (concurrent with Linux) | 35,361,001 | `9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d` | 748 B, SHA-256 `66427a39c8ab1eac5841103420419f90de6fae64e3684e1956842b921fcf097c` |
+| Linux aarch64 | Debian 12 `w168-arm64-builder:rust1.96`, `--network none`, `real 758.20 s` | 36,740,222 | `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0` | 755 B, SHA-256 `4414de534db21c069f424ebf26e5baea6e445824c799d16acf698e19d326b0a1` |
+| Linux x86_64 | Debian 12 `w160-x86-builder:rust1.96`, `linux/amd64` emulation, `--network none`, `real 1171.72 s` | 39,596,524 | `272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788` | 753 B, SHA-256 `a4fd0d88861902e61758dc602d5012b0db2dfab54ddf5a0ee12acf6ea2a5ae9a` |
+
+Linux builds ran in parallel (total wall 1238 s); all 12 ELF64 binaries have
+max symbol `GLIBC_2.34`, clean `--version`/`--help`; macOS six binaries are
+Mach-O arm64 linking only system dylibs, linker ad-hoc signed (not Developer
+ID signed/notarized). The macOS sidecar SHA-256 is
+`f3648a63bc41f0b6c24241fa0b3a6d532d53e229129d2fc02e132cdda92bf1d4`;
+Linux sidecars are
+`e8d058c48dbf563b2f8ec8c4867a0d03b8545eb526989091707cbf0f09eb05f1`
+(aarch64) and
+`d3a240b795148125102db423731206bfd427d5d0082eab0359985d4ec9930089`
+(x86_64). Each tarball has 1,056 members, 1,013 files + 43 dirs, 1,012
+in-tarball `SHA256SUMS` entries verified, 124 operator payload files (74
+`scripts/ops`, 43 `deploy`, 7 `docs/runbooks`), 876 `bin/share` files, 79
+executables, 0 symlinks, 0 wrong-mode entries, and 0 official PostgreSQL 18
+tools. Fresh `cargo-cyclonedx 0.5.10` source SBOM:
+`pgrust-0.4-beta-source.cdx.json` 1,942,179 B, SHA-256
+`fc9c00e80da8a1a9de689de2742014305e8ab9dd4b78fc05bda8a7d1d469d95e`,
+CycloneDX 1.5, 1,046 components all in 1,162-package `Cargo.lock` (SHA-256
+`34427d437fd92f2ffa01d54748118b32085bae21eef6ecc5233156db03fa109c`).
+`assemble_release_assets.sh` for `linux-aarch64`+`linux-x86_64`,
+`--verify-only`, and `shasum -a 256 -c SHA256SUMS` passed; `SHA256SUMS`
+SHA-256 `506953e55cbb99e8686f46946cc020accc914f5f3bbace4a7a4abc80a3bf141c`,
+`MANIFEST.txt` 1,148 B SHA-256
+`cffba7006f20a87cc65dbaf19cc26978b7d7881f798bfd94bf833bc2b75fcef9`
+(local `dist-linux/` covers the two Linux platforms; macOS artifact is
+separate under `out-macos/`).
+
+Packaged `smoke_release_tarball.sh` PASS (`SMOKE_OK`) for all three: macOS on
+host (`PostgreSQL 18.6 (pgrust 0.4-beta, build 755441d) on
+aarch64-apple-darwin, 64-bit`), Linux in digest-pinned `postgres` containers
+`--network none --user postgres` and in root→`runuser` builder mode
+(`... on aarch64-unknown-linux-gnu` / `x86_64-unknown-linux-gnu`). Extracted
+preflight passed on all three (`result: WARN`, 22 PASS / 2 WARN / 0 FAIL,
+only omitted optional `backup_env`/`data_dir`): Linux inside `postgres` with
+`--pgrust-dir /opt/pgrust-extract --pg-bin /usr/lib/postgresql/18/bin`, all
+nine `tools.pg.*` checks PASS (official PostgreSQL 18.7 Debian tools),
+default `deploy_dir=/opt/pgrust-extract/deploy`; macOS host with `--pg-bin
+/Users/nx3/hb/bin` (official PG18.7), default
+`deploy_dir=<extracted>/deploy`.
+
+New `scripts/release/check_packaged_payload.sh` (repo-only; not packaged)
+audits an extracted tarball root for layout, in-tarball `SHA256SUMS`, payload
+counts, HA unit `Documentation=`, relative markdown links under
+`docs/runbooks/` and `deploy/`, all 29 packaged `scripts/ops/test_*.sh`
+suites (the 30th `test_*.sh` file is the fixture provider helper), and
+packaged Python repo-only SKIP semantics (`--skip-shell-suites` available).
+On fresh Linux extraction inside the matching `--network none` builder as
+non-root `tester`: aarch64 **41 passed / 0 failed** and x86_64 **41 passed / 0 failed**
+(each full audit includes all 29 packaged shell suites PASS). On extracted
+macOS tree on host with `--skip-shell-suites`: **12 passed / 0 failed**
+(layout/SHA/HA/link/payload/29-suite-count + packaged Python repo-only SKIP
+checks). Offline fixture tests: `scripts/release/test_build_release.sh`
+grew **93→94 passed / 0 failed** (adds the static payload audit assertion),
+new `scripts/release/test_check_packaged_payload.sh` **6 passed / 0 failed**
+(usage + fail-closed negatives), wired into `verify-all.sh --lane
+script-dry-runs` (RC 0); `script-lint`, `doc-paths`, and `security-ratchet`
+also pass locally.
+
+Evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w264-rebuild-payload/`
+(`logs/`, `out-aarch64`/`out-x86_64`/`out-macos` + rerun dirs, `inspect/`,
+`sbom/`, `dist-linux/`, `smoke/`); all `w264-*` disposable containers used
+`--rm`.
+
+Remaining limits: local macOS arm64 host + Docker evidence only (x86_64
+emulated, not native x86_64 host); target caches seeded by CoW clone, not
+cold builds; no upload/tag/GitHub Release/registry push/signing/
+notarization/provenance attestation/hosted Actions run; official PostgreSQL
+18 tools, `docs/production/`, `scripts/replication/`, `scripts/ci/`, and
+`crates/` remain unpackaged (the packaged root README still references
+repo-only docs; the audit link check covers `docs/runbooks/` and `deploy/`);
+some helpers/tests still require a repository checkout; preflight/smoke/
+payload audit do not prove online encoding, backup/restore/PITR RTO/RPO,
+power-loss/fsync, active/72h soak, external audit, or HA; pgrust remains
+`v0.4-beta`, `production_supported=false`, not recommended for production.

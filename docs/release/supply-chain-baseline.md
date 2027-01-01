@@ -57,8 +57,18 @@ validation; W261 then performed a local macOS arm64 real rebuild and
 packaged smoke of the W260 layout (`release-artifact-validation.md` §13), and
 W262 performed local Linux aarch64/x86_64 real rebuilds, a fresh local source
 SBOM, local `assemble_release_assets.sh` validation, and packaged live smoke
-(§14). None of W261/W262 uploaded assets, created tags/releases, signed, or
-ran hosted workflows.
+(§14). W263 then audited the unpacked W262 tarball and added explicit repo-only
+SKIP semantics for source-dependent Python contract tests (no SBOM/
+lockfile change), and W264 added the repo-only standalone payload audit
+helper (`scripts/release/check_packaged_payload.sh`), fixed repo-only
+markdown links in packaged runbooks, and rebuilt all three W260-layout
+tarballs locally from clean `755441d3c7` with a fresh local source SBOM
+(`cargo-cyclonedx 0.5.10`, 1,942,179 B, SHA-256
+`fc9c00e80da8a1a9de689de2742014305e8ab9dd4b78fc05bda8a7d1d469d95e`,
+1,046 components all in 1,162-package `Cargo.lock`; Linux
+`assemble_release_assets.sh`/`--verify-only` PASS;
+`release-artifact-validation.md` §16). None of W261/W262/W263/W264
+uploaded assets, created tags/releases, signed, or ran hosted workflows.
 
 **W162 local Docker rerun (2026-12-23):** pinned `cargo-deny 0.22.3` and
 `cargo-audit 0.23.0` were rerun online in digest-pinned `rust@sha256:a339861...`

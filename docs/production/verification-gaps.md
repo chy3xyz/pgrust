@@ -5748,3 +5748,68 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   helpers/tests still require a repository checkout; no new production, HA,
   power-loss, soak, or data-safety evidence; pgrust stays `v0.4-beta`,
   `production_supported=false`, G0/G1/G2/G4 gates open.
+
+
+## W264 update: rebuilt W260/W263/W264 payload tarballs + standalone audit helper (2027-01-01)
+
+- **Delivered / run:** from clean `755441d3c78d09b5de9d281e3933e45911cb5582`
+  (W264 adds repo-only `scripts/release/check_packaged_payload.sh` and
+  `scripts/release/test_check_packaged_payload.sh`, grows
+  `scripts/release/test_build_release.sh` **93→94 passed / 0 failed**, wires
+  the negative tests into `verify-all.sh --lane script-dry-runs`, and
+  neutralizes repo-only markdown links in
+  `docs/runbooks/backup-restore-pitr.md` / `ha-production-deployment.md`; no
+  Rust/`Cargo.lock` change), rebuilt all three W260-layout tarballs locally
+  with `PGRUST_BUILD_ID=755441d`, `source_date_epoch=1798777314`
+  (`2027-01-01T04:21:54Z`), `dirty: false`, byte-identical reruns, and
+  CoW-seeded W262/W261 target caches (not cold builds): macOS arm64 native
+  `real 710.22 s`; Linux Debian 12 builders (`w168-arm64-builder:rust1.96`
+  native arm64 `real 758.20 s`; `w160-x86-builder:rust1.96` `linux/amd64`
+  emulation `real 1171.72 s`; parallel wall 1238 s) with `--network none`
+  and isolated caches; all 12 Linux binaries max `GLIBC_2.34`; macOS six
+  Mach-O arm64 linking system dylibs only (linker ad-hoc, not Developer ID/
+  notarized).
+- **Artifacts / SBOM / assembly:** `pgrust-0.4-beta-macos-arm64.tar.gz`
+  **35,361,001 B** SHA-256
+  `9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d`;
+  `pgrust-0.4-beta-linux-aarch64.tar.gz` **36,740,222 B** SHA-256
+  `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`;
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` **39,596,524 B** SHA-256
+  `272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788`.
+  Each: 1,056 members, 1,013 files + 43 dirs, 1,012 `SHA256SUMS` entries OK,
+  124 payload files (74 `scripts/ops`, 43 `deploy`, 7 `docs/runbooks`), 876
+  `bin/share` files, 79 executables, 0 symlinks, 0 wrong modes, 0 official
+  PG18 tools. Fresh `cargo-cyclonedx 0.5.10` source SBOM 1,942,179 B SHA-256
+  `fc9c00e80da8a1a9de689de2742014305e8ab9dd4b78fc05bda8a7d1d469d95e`
+  (CycloneDX 1.5, 1,046 components, all in 1,162-package `Cargo.lock`);
+  Linux `assemble_release_assets.sh`, `--verify-only`, and `SHA256SUMS`
+  check PASS (`SHA256SUMS` SHA-256
+  `506953e55cbb99e8686f46946cc020accc914f5f3bbace4a7a4abc80a3bf141c`).
+- **Smoke / preflight / standalone audit:** packaged
+  `smoke_release_tarball.sh` PASS `SMOKE_OK` (macOS host; Linux in
+  digest-pinned `postgres` `--network none --user postgres` containers and
+  root→`runuser` builders; `build 755441d` on each triple). Extracted
+  preflight 22 PASS / 2 WARN / 0 FAIL on all three (only omitted optional
+  `backup_env`/`data_dir`; Linux `--pg-bin /usr/lib/postgresql/18/bin` all
+  nine official PG18.7 `tools.pg.*` checks PASS, default
+  `/opt/pgrust-extract/deploy`; macOS host PG18.7, default
+  `<extracted>/deploy`). New repo-only audit helper on fresh extracted trees:
+  Linux aarch64 full **41 passed / 0 failed** and x86_64 full
+  **41 passed / 0 failed** in matching builders as non-root `tester` (each includes
+  all 29 packaged shell suites + Python repo-only SKIP semantics);
+  macOS static `--skip-shell-suites` **12 passed / 0 failed**.
+- **Evidence / details:**
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w264-rebuild-payload/`
+  (`logs/`, `out-*` + reruns, `inspect/`, `sbom/`, `dist-linux/`, `smoke/`),
+  `docs/release/release-artifact-validation.md` §16,
+  `docs/release/process.md`; all `w264-*` containers used `--rm`.
+- **Not proven / still open:** local host/Docker evidence only (x86_64
+  emulated, target caches seeded from W262/W261, macOS linker ad-hoc not
+  Developer ID/notarized); no upload, tag, release, registry push, signing/
+  notarization, provenance attestation, or hosted Actions run; official
+  PostgreSQL 18 tools, `docs/production/`, `scripts/replication/`,
+  `scripts/ci/`, `crates/` remain unpackaged (packaged root README still
+  references repo-only docs; link audit scope is `docs/runbooks`/`deploy`);
+  some helpers remain repo-only; no new production/HA/backup/power-loss/
+  soak/data-safety proof; pgrust stays `v0.4-beta`,
+  `production_supported=false`, G0/G1/G2/G4 gates open.

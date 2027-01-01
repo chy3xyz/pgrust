@@ -1077,6 +1077,31 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   run or signing; official PG18 tools, `docs/production/`,
   `scripts/replication/`, `scripts/ci/`, `crates/` still unpackaged and some
   helpers remain repo-only.
+- Rebuilt operator-payload tarballs + standalone audit helper (W264): added
+  repo-only `scripts/release/check_packaged_payload.sh` (layout, in-tarball
+  checksums, payload counts, HA unit docs, relative links in
+  `docs/runbooks`/`deploy`, all 29 packaged `scripts/ops/test_*.sh` suites,
+  Python repo-only SKIP semantics; `--skip-shell-suites` optional) with
+  `test_check_packaged_payload.sh` 6/0 and `test_build_release.sh` **94/0**;
+  neutralized repo-only links in packaged runbooks; and rebuilt all three
+  tarballs from clean `755441d3c7` (`dirty: false`, byte-identical reruns):
+  `pgrust-0.4-beta-macos-arm64.tar.gz` **35,361,001 B** (SHA-256
+  `9630049794d1bfc094eab7e15ee452b9bf9f04f8ccfecbdd762d79611b48668d`),
+  `pgrust-0.4-beta-linux-aarch64.tar.gz` **36,740,222 B** (SHA-256
+  `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`),
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` **39,596,524 B** (SHA-256
+  `272aae36809d89626528de43dcdb24b95c01f229ac1086dd0532084cee344788`).
+  Fresh source SBOM (`cargo-cyclonedx 0.5.10`, 1,046 components) and Linux
+  `assemble_release_assets.sh`/`--verify-only` passed; packaged smoke
+  `SMOKE_OK` and extracted preflight 22 PASS / 2 WARN / 0 FAIL on all three;
+  new audit helper passed full Linux aarch64 **41/0** and x86_64
+  **41 passed / 0 failed** (emulated), macOS static **12/0**. Details:
+  `docs/release/release-artifact-validation.md` §16. **Limits (W264):**
+  local host/Docker evidence (x86_64 emulated, seeded target caches, macOS
+  linker ad-hoc only), no upload/tag/release/signing/notarization/provenance/
+  hosted run; official PG18 tools, `docs/production/`, and repo-only trees
+  remain unpackaged; preflight/smoke/audit do not prove production readiness;
+  pgrust remains `v0.4-beta`, `production_supported=false`.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
