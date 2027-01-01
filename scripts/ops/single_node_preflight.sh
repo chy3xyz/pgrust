@@ -3,9 +3,12 @@
 #
 # Inspects the installed pgrust artifact tree, official PostgreSQL 18 tools,
 # deploy templates, optional installed backup env file/secret-file metadata,
-# optional PGDATA metadata, and unsupported/experimental configuration. It
-# never starts/stops a server, never mutates any directory or file, never
-# executes backup env values, and never prints secret file contents or values.
+# optional PGDATA metadata, and unsupported/experimental configuration. With
+# --online it also runs one read-only SELECT batch through the official
+# PostgreSQL 18 psql to verify the live single-node runtime/encoding/HA-off
+# baseline. It never starts/stops a server, never mutates any directory or
+# file, never executes backup env values, and never prints secret file contents
+# or values.
 #
 # Output: human-readable PASS/WARN/FAIL lines, or one JSON document with
 # --json. Exit codes: 0 no FAIL (WARN allowed unless --strict), 1 FAIL or
@@ -37,6 +40,11 @@ PG_BIN_DIR=${PG_BIN:-/usr/lib/postgresql/18/bin}
 DEPLOY_DIR="$REPO_ROOT/deploy"
 BACKUP_ENV=""
 DATA_DIR=""
+ONLINE=0
+ONLINE_HOST=${PGHOST:-/run/pgrust}
+ONLINE_PORT=${PGPORT:-5432}
+ONLINE_USER=${PGUSER:-postgres}
+ONLINE_DB=${PGDATABASE:-postgres}
 JSON=0
 STRICT=0
 
@@ -126,7 +134,9 @@ Usage: single_node_preflight.sh [options]
 Read-only single-node deployment preflight for pgrust v0.4-beta. Verifies the
 pgrust artifact/share tree, official PostgreSQL 18 tool set, deploy systemd
 units/env examples, optional installed backup env/secret-file metadata, and
-optional PGDATA metadata. It never starts/stops a server, writes files, reads
+optional PGDATA metadata. With --online it also connects via the official
+PostgreSQL 18 psql and executes one read-only SELECT batch to verify the live
+single-node baseline. It never starts/stops a server, writes files, reads
 data-file contents, sources env files, or prints secret values.
 
 Options:
@@ -152,6 +162,24 @@ Options:
                             mode 0700, owner, PG_VERSION, PGRUST_FORMAT marker,
                             control/layout presence, standby/HA markers and
                             postmaster.pid. No data-file contents are read.
+  --online                  Opt-in read-only live baseline check using the
+                            official PostgreSQL 18 psql from --pg-bin. Executes
+                            one read-only SELECT batch and verifies pgrust
+                            version()/build flavor, server_version 18.6 and
+                            server_version_num 180006, server_encoding UTF8
+                            with no non-UTF8 databases, data_checksums=on,
+                            pg_is_in_recovery()=false, io_method=sync,
+                            max_stack_depth=60000, and pgrust.ha_lease_file
+                            unset. Uses psql -w (never prompts for a password)
+                            and never prints credentials.
+  --online-host HOST        Connection host or unix socket directory for
+                            --online (default: $PGHOST or /run/pgrust).
+  --online-port PORT        Connection port for --online (default: $PGPORT or
+                            5432; must be numeric).
+  --online-user USER        Connection user for --online (default: $PGUSER or
+                            postgres).
+  --online-db DB            Connection database for --online (default:
+                            $PGDATABASE or postgres).
   --expected-owner USER     Expected owner for secret files and PGDATA
                             (default: postgres; name or numeric uid).
   --expected-version VER    Expected `postgres --version` pgrust version
@@ -179,8 +207,14 @@ Read-only and support boundary:
     PGRUST_FORMAT, postgresql.conf/postgresql.auto.conf, signal/pid files)
     only. They do not read table/WAL/catalog data files and do not connect to
     a server. Server encoding (pgrust accepts UTF8 only at initdb and server
-    startup) and extensions/tables require an online check such as
-    scripts/ops/preflight_upgrade.sh with official PostgreSQL 18 psql.
+    startup), live runtime settings, recovery state, and pgrust.ha_lease_file
+    are verified only with --online (one read-only SELECT batch via official
+    PostgreSQL 18 psql; run as the service account or with local auth and
+    libpq PGPASSFILE/PGPASSWORD from the environment; no password is accepted
+    on the command line or printed). It still does not install/probe
+    extensions or verify tables; see scripts/ops/preflight_upgrade.sh for
+    online upgrade checks. --online does not prove backup/restore/PITR RTO/RPO,
+    live workload behavior, fsync/power-loss, soak, or HA.
   - Official PostgreSQL 18 tools are still required for pg_dump/pg_restore/
     pg_basebackup/pg_verifybackup/PITR/migration; pgrust's bundled tools are
     not substitutes for the official backup/restore path.
@@ -1207,10 +1241,10 @@ check_data_dir() {
         line_val=${line_val%$'\r'}
         trim_var "$line_val"
         line_val=$TRIM
-        if [ "$line_val" = "$EXPECTED_PG_COMPAT" ]; then
+        if [ "$line_val" = "$EXPECTED_PG_MAJOR" ]; then
             record "data_dir.pg_version" PASS "PG_VERSION=$line_val"
         else
-            record "data_dir.pg_version" FAIL "PG_VERSION='$line_val' (expected '$EXPECTED_PG_COMPAT')"
+            record "data_dir.pg_version" FAIL "PG_VERSION='$line_val' (expected '$EXPECTED_PG_MAJOR'; PG_VERSION is the major-version marker; PGRUST_FORMAT carries pg_compat_version '$EXPECTED_PG_COMPAT')"
         fi
     fi
 
@@ -1256,6 +1290,135 @@ EOF
         record "data_dir.running" WARN "postmaster.pid present (server may be running or stale); preflight inspected metadata read-only"
     else
         record "data_dir.running" PASS "no postmaster.pid"
+    fi
+    return 0
+}
+
+online_expected_version_num() {
+    local major minor
+    case "$EXPECTED_PG_COMPAT" in
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    major=${EXPECTED_PG_COMPAT%%.*}
+    minor=${EXPECTED_PG_COMPAT#*.}
+    case "$major" in ''|*[!0-9]*) return 1 ;; esac
+    case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' $((major * 10000 + minor))
+}
+
+check_online_baseline() {
+    local psql_bin="$PG_BIN_DIR/psql"
+    local query output row srv_version srv_num srv_encoding data_checksums
+    local in_recovery io_method stack_depth stack_norm ha_lease version_banner
+    local non_utf8_dbs expected_num detail
+    if [ ! -f "$psql_bin" ] || [ ! -x "$psql_bin" ]; then
+        record "online.connection" FAIL "official PostgreSQL $EXPECTED_PG_MAJOR psql missing or not executable: $psql_bin"
+        return 0
+    fi
+    query="SELECT current_setting('server_version'), current_setting('server_version_num'), current_setting('server_encoding'), current_setting('data_checksums'), pg_is_in_recovery(), current_setting('io_method'), current_setting('max_stack_depth'), coalesce(current_setting('pgrust.ha_lease_file', true), ''), version(), (SELECT count(*) FROM pg_database WHERE encoding <> 6)"
+    if ! output=$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-5}" "$psql_bin" -X -w -A -t -F '|' \
+        -v ON_ERROR_STOP=1 -h "$ONLINE_HOST" -p "$ONLINE_PORT" -U "$ONLINE_USER" \
+        -d "$ONLINE_DB" -c "$query" 2>&1); then
+        first_line "$output"
+        record "online.connection" FAIL "official psql could not query host=$ONLINE_HOST port=$ONLINE_PORT user=$ONLINE_USER db=$ONLINE_DB: $FIRST_LINE"
+        return 0
+    fi
+    row=$(printf '%s\n' "$output" | sed -n '1p')
+    IFS='|' read -r srv_version srv_num srv_encoding data_checksums in_recovery \
+        io_method stack_depth ha_lease version_banner non_utf8_dbs <<EOF
+$row
+EOF
+    if [ -z "$srv_version" ] || [ -z "$srv_num" ] || [ -z "$srv_encoding" ] || \
+        [ -z "$data_checksums" ] || [ -z "$in_recovery" ] || [ -z "$io_method" ] || \
+        [ -z "$stack_depth" ] || [ -z "$version_banner" ] || [ -z "$non_utf8_dbs" ]; then
+        record "online.connection" FAIL "unexpected psql output for online baseline query (host=$ONLINE_HOST port=$ONLINE_PORT db=$ONLINE_DB)"
+        return 0
+    fi
+    record "online.connection" PASS "official psql connected to host=$ONLINE_HOST port=$ONLINE_PORT user=$ONLINE_USER db=$ONLINE_DB (single read-only SELECT batch)"
+
+    detail="ok"
+    case "$version_banner" in
+        *"PostgreSQL $EXPECTED_PG_COMPAT"*) ;;
+        *) detail="missing 'PostgreSQL $EXPECTED_PG_COMPAT'" ;;
+    esac
+    case "$version_banner" in
+        *"pgrust $EXPECTED_PGRUST_VERSION"*) ;;
+        *) detail="missing 'pgrust $EXPECTED_PGRUST_VERSION'" ;;
+    esac
+    if [ "$detail" = "ok" ]; then
+        record "online.version" PASS "$version_banner"
+    else
+        record "online.version" FAIL "unexpected version() banner ($detail): $version_banner"
+    fi
+
+    detail=""
+    if [ "$srv_version" != "$EXPECTED_PG_COMPAT" ]; then
+        detail="server_version='$srv_version' (expected '$EXPECTED_PG_COMPAT')"
+    fi
+    expected_num=""
+    if expected_num=$(online_expected_version_num); then
+        if [ "$srv_num" != "$expected_num" ]; then
+            if [ -n "$detail" ]; then detail="$detail; "; fi
+            detail="${detail}server_version_num='$srv_num' (expected '$expected_num')"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        record "online.server_version" PASS "server_version=$srv_version server_version_num=$srv_num"
+    else
+        record "online.server_version" FAIL "$detail"
+    fi
+
+    detail=""
+    if [ "$srv_encoding" != "UTF8" ]; then
+        detail="server_encoding='$srv_encoding' (expected UTF8)"
+    fi
+    case "$non_utf8_dbs" in
+        0) ;;
+        ''|*[!0-9]*)
+            if [ -n "$detail" ]; then detail="$detail; "; fi
+            detail="${detail}non-UTF8 database count='$non_utf8_dbs' is not numeric" ;;
+        *)
+            if [ -n "$detail" ]; then detail="$detail; "; fi
+            detail="${detail}$non_utf8_dbs non-UTF8 database(s) present (expected 0)" ;;
+    esac
+    if [ -z "$detail" ]; then
+        record "online.encoding" PASS "server_encoding=UTF8; 0 non-UTF8 databases"
+    else
+        record "online.encoding" FAIL "$detail (pgrust v0.4 accepts UTF8 only)"
+    fi
+
+    if [ "$data_checksums" = "on" ]; then
+        record "online.checksums" PASS "data_checksums=on"
+    else
+        record "online.checksums" FAIL "data_checksums='$data_checksums' (expected on; --no-data-checksums is outside the single-node baseline)"
+    fi
+
+    case "$in_recovery" in
+        f|false|off|0)
+            record "online.recovery" PASS "pg_is_in_recovery=$in_recovery (primary, not in recovery)" ;;
+        *)
+            record "online.recovery" FAIL "pg_is_in_recovery=$in_recovery (expected f/false; standby/HA is outside the single-node baseline)" ;;
+    esac
+
+    if [ "$io_method" = "sync" ]; then
+        record "online.io_method" PASS "io_method=sync"
+    else
+        record "online.io_method" FAIL "io_method='$io_method' (expected sync; worker is experimental/outside the single-node baseline)"
+    fi
+
+    stack_norm=$(printf '%s' "$stack_depth" | tr -d '[:space:]')
+    case "$stack_norm" in
+        60000|60000kB)
+            record "online.max_stack_depth" PASS "max_stack_depth=$stack_depth" ;;
+        *)
+            record "online.max_stack_depth" FAIL "max_stack_depth='$stack_depth' (expected 60000 / 60000kB)" ;;
+    esac
+
+    if [ -z "$ha_lease" ]; then
+        record "online.ha_lease" PASS "pgrust.ha_lease_file unset (HA lease gate disabled)"
+    else
+        record "online.ha_lease" FAIL "pgrust.ha_lease_file is enabled ('$ha_lease'): HA lease gate is outside the single-node baseline"
     fi
     return 0
 }
@@ -1331,6 +1494,46 @@ while [ $# -gt 0 ]; do
             DATA_DIR=${1#*=}
             shift
             ;;
+        --online)
+            ONLINE=1
+            shift
+            ;;
+        --online-host)
+            need_value "$1" "$#"
+            ONLINE_HOST=$2
+            shift 2
+            ;;
+        --online-host=*)
+            ONLINE_HOST=${1#*=}
+            shift
+            ;;
+        --online-port)
+            need_value "$1" "$#"
+            ONLINE_PORT=$2
+            shift 2
+            ;;
+        --online-port=*)
+            ONLINE_PORT=${1#*=}
+            shift
+            ;;
+        --online-user)
+            need_value "$1" "$#"
+            ONLINE_USER=$2
+            shift 2
+            ;;
+        --online-user=*)
+            ONLINE_USER=${1#*=}
+            shift
+            ;;
+        --online-db)
+            need_value "$1" "$#"
+            ONLINE_DB=$2
+            shift 2
+            ;;
+        --online-db=*)
+            ONLINE_DB=${1#*=}
+            shift
+            ;;
         --expected-owner)
             need_value "$1" "$#"
             EXPECTED_OWNER=$2
@@ -1400,6 +1603,15 @@ if [ "$SHARE_DIR_EXPLICIT" -eq 0 ]; then
 fi
 [ -n "$PG_BIN_DIR" ] || usage_error "--pg-bin must not be empty"
 [ -n "$DEPLOY_DIR" ] || usage_error "--deploy-dir must not be empty"
+if [ "$ONLINE" -eq 1 ]; then
+    [ -n "$ONLINE_HOST" ] || usage_error "--online-host must not be empty"
+    [ -n "$ONLINE_PORT" ] || usage_error "--online-port must not be empty"
+    case "$ONLINE_PORT" in
+        ''|*[!0-9]*) usage_error "--online-port must be numeric" ;;
+    esac
+    [ -n "$ONLINE_USER" ] || usage_error "--online-user must not be empty"
+    [ -n "$ONLINE_DB" ] || usage_error "--online-db must not be empty"
+fi
 
 # --- Checks -----------------------------------------------------------------
 
@@ -1432,6 +1644,10 @@ else
     record "data_dir" WARN "not provided (use --data-dir DIR for read-only PGDATA metadata checks)"
 fi
 
+if [ "$ONLINE" -eq 1 ]; then
+    check_online_baseline
+fi
+
 # --- Summary ----------------------------------------------------------------
 
 if [ "$SUMMARY_FAIL" -gt 0 ]; then
@@ -1461,6 +1677,15 @@ if [ "$JSON" -eq 1 ]; then
     printf '    "expected_pg_major": "%s",\n' "$(json_escape "$EXPECTED_PG_MAJOR")"
     printf '    "expected_pg_compat": "%s",\n' "$(json_escape "$EXPECTED_PG_COMPAT")"
     printf '    "expected_owner": "%s",\n' "$(json_escape "$EXPECTED_OWNER")"
+    if [ "$ONLINE" -eq 1 ]; then
+        printf '    "online": true,\n'
+    else
+        printf '    "online": false,\n'
+    fi
+    printf '    "online_host": "%s",\n' "$(json_escape "$ONLINE_HOST")"
+    printf '    "online_port": "%s",\n' "$(json_escape "$ONLINE_PORT")"
+    printf '    "online_user": "%s",\n' "$(json_escape "$ONLINE_USER")"
+    printf '    "online_db": "%s",\n' "$(json_escape "$ONLINE_DB")"
     printf '    "postgres_version": "%s"\n' "$(json_escape "$POSTGRES_VERSION_LINE")"
     printf '  },\n'
     printf '  "checks": [\n'

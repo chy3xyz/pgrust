@@ -1102,6 +1102,40 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   hosted run; official PG18 tools, `docs/production/`, and repo-only trees
   remain unpackaged; preflight/smoke/audit do not prove production readiness;
   pgrust remains `v0.4-beta`, `production_supported=false`.
+- Online single-node preflight + real systemd PID1 single-node live drill
+  (W265): `scripts/ops/single_node_preflight.sh` adds opt-in `--online`
+  (one read-only `SELECT` batch via official PG18 `psql`, nine `online.*`
+  checks: version banner, server_version 18.6/180006, UTF8 + zero non-UTF8
+  databases, checksums on, not in recovery, `io_method=sync`,
+  `max_stack_depth=60000`, HA lease unset; no password on argv or credential
+  output) and corrects the `data_dir.pg_version` expectation to the major
+  marker `18` (`pg_compat_version=18.6` is in `PGRUST_FORMAT`; W259 wrongly
+  expected `18.6`); `test_single_node_preflight.sh` **317 passed / 0 failed**.
+  New repo-only `scripts/ci/single_node_systemd_drill.sh` (+
+  `test_single_node_systemd_drill.sh` **74 passed / 0 failed**, wired into
+  `verify-all.sh --lane script-dry-runs`) installs a tarball under
+  `/opt/pgrust` in a root Linux systemd-PID1 container/VM, runs `initdb`,
+  installs the service/env, runs offline strict + online preflight, creates
+  heap + pgrcolumnar tables, takes official PG18 `backup_logical.sh
+  --encrypt none` + `restore_drill.sh --mode local`, and measures systemd
+  SIGHUP reload, `kill -9` crash-restart RTO, and stop/start RTO before
+  `pg_checksums --check`, writing a JSON report. Local disposable privileged
+  arm64 Debian 13 container (systemd 257.13, `--network none`, official
+  PG18.7) with the W264 Linux aarch64 tarball (`build 755441d`, pre-W265
+  payload) plus a W265 preflight overlay: **18 PASS / 0 FAIL** (offline
+  preflight strict 37/0/0, online 45 PASS/1 expected WARN/0 FAIL with 9/9
+  online checks, start 222 ms, backup 6,179 B/139 ms, native PG18 restore
+  `RESTORE_DRILL_OK` 3,871 ms, crash restart 5,709 ms `NRestarts=1`,
+  stop/start 39 ms + 224 ms, `pg_checksums` 0 bad). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w265-single-node-live/`,
+  details `docs/production/single-node-support-matrix.md` §3. **Limits
+  (W265):** one local privileged arm64 container run (not real host/VM,
+  x86_64, or hosted CI); the W264 tarball is a pre-W265 payload and W265
+  preflight was supplied via `--preflight-script` overlay (W264 tarballs do
+  not contain W265 changes); restore is native PG18 logical restore only
+  (not pgrust; no PITR/WAL archive/encryption/offsite); small fixture, no
+  power-loss/fsync, workload/soak, HA/fencing, signing, audit, or production
+  readiness; `v0.4-beta`, `production_supported=false`, G0/G1/G2/G4 open.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,

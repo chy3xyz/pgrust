@@ -2232,6 +2232,26 @@ separate MAC verification with operator key material and existing
 verify/cadence timers; single-host arm64 small fixture, no x86_64/hosted CI or
 multi-host validation; no Rust/Cargo changes.
 
+**W265 single-node systemd backup/restore + crash/restart drill (local
+disposable container):** repo-only `scripts/ci/single_node_systemd_drill.sh`
+installed the W264 Linux aarch64 tarball (`build 755441d`) with a W265
+preflight overlay in a privileged arm64 Debian 13 container with real systemd
+257.13 PID1 (`--network none`) and official PG18.7 tools, created heap (42
+rows) + pgrcolumnar (1,000 rows) tables, took an unencrypted logical backup
+with official PG18 `backup_logical.sh --encrypt none` (6,179 B, mode 0600,
+sidecars verified), ran `restore_drill.sh --mode local` into disposable native
+PG18 (`RESTORE_DRILL_OK`, tables=2, 3,871 ms), then measured systemd
+`kill -9` crash restart (5,709 ms, `NRestarts=1`; post-backup row persisted)
+and stop/start (39 ms + 224 ms to SQL-ready) before final stop and
+`pg_checksums --check` (0 bad checksums/columnar). Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w265-single-node-live/`.
+**Limits:** one local disposable container run only — the W264 tarball is a
+pre-W265 payload (preflight was overlaid), restore targets native PG18
+logical restore (not pgrust, no PITR/WAL archiving/encryption/offsite,
+no cloud WORM/KMS, no production RPO/RTO claim), small synthetic fixture,
+no power-loss/fsync, workload/soak, x86_64/hosted CI, or production-readiness
+proof; keep native PG18 as source of truth.
+
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
 `pitr_drill.sh` implements the **native PostgreSQL 18 reference drill** by

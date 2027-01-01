@@ -5497,10 +5497,11 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   PITR flags), optional `--backup-env` line-by-line parse (no source/exec;
   file/secret owner+mode metadata; active secret-value keys rejected; secret
   values/contents never printed) and read-only `--data-dir` metadata
-  (`PG_VERSION=18.6`, `PGRUST_FORMAT` fields, non-empty `global/pg_control`,
-  `base/`/`pg_wal/`/`global/`, `standby.signal`/HA lease FAIL,
-  `recovery.signal`/`postmaster.pid` WARN; no table/WAL/catalog data content
-  reads). Supports `--strict`, `--json`, `--help`; exits 0/1/2.
+  (`PG_VERSION` major `18` — W259 originally expected `18.6`, corrected in
+  W265; `PGRUST_FORMAT` fields incl. `pg_compat_version=18.6`, non-empty
+  `global/pg_control`, `base/`/`pg_wal/`/`global/`, `standby.signal`/HA lease
+  FAIL, `recovery.signal`/`postmaster.pid` WARN; no table/WAL/catalog data
+  content reads). Supports `--strict`, `--json`, `--help`; exits 0/1/2.
 - **Validation:** offline `scripts/ops/test_single_node_preflight.sh`
   **238 passed / 0 failed** (help, baseline PASS/strict/JSON/read-only
   snapshot, omitted optional inputs WARN, artifact/tool versions/missing
@@ -5813,3 +5814,108 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   some helpers remain repo-only; no new production/HA/backup/power-loss/
   soak/data-safety proof; pgrust stays `v0.4-beta`,
   `production_supported=false`, G0/G1/G2/G4 gates open.
+
+## W265 update: online single-node preflight + real systemd PID1 single-node live drill (2027-01-01)
+
+- **Delivered (preflight `--online` + PG_VERSION correction):**
+  `scripts/ops/single_node_preflight.sh` gains opt-in `--online` (default
+  behavior unchanged and still offline/read-only): one read-only `SELECT`
+  batch via official PG18 `psql -X -w -A -t -F '|' -v ON_ERROR_STOP=1`
+  (default host `/run/pgrust`, port 5432, user `postgres`, db `postgres`;
+  `$PGHOST`/`$PGPORT`/`$PGUSER`/`$PGDATABASE` or `--online-host/-port/-user/-db`
+  overrides; no password on argv, no credential printing) recording nine
+  `online.*` checks — `connection`, `version` (`version()` contains
+  `PostgreSQL 18.6` and `pgrust 0.4-beta`), `server_version` (18.6/180006),
+  `encoding` (`server_encoding=UTF8` + zero non-UTF8 databases), `checksums`
+  (`data_checksums=on`), `recovery` (`pg_is_in_recovery()=false`), `io_method`
+  (`sync`), `max_stack_depth` (`60000`/`60000kB`), `ha_lease`
+  (`pgrust.ha_lease_file` unset); JSON metadata adds
+  `online`/`online_host`/`online_port`/`online_user`/`online_db`. **W265
+  correctness fix:** pgrust `initdb` writes the major-version marker `18` to
+  `PG_VERSION` (18.6 compatibility lives in `PGRUST_FORMAT`
+  `pg_compat_version=18.6`, and `preflight_upgrade.sh` already used major
+  18); W259's `data_dir.pg_version` check/fixture/docs wrongly expected
+  `18.6` and now expect `18` with the failure message naming both markers.
+  Offline `scripts/ops/test_single_node_preflight.sh` grows to **317 passed /
+  0 failed** (new online PASS/FAIL/JSON/metadata/argument cases and corrected
+  PG_VERSION fixture/expectations) and stays wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`.
+- **Delivered (repo-only systemd live drill + offline tests):**
+  `scripts/ci/single_node_systemd_drill.sh` (not packaged in tarballs) runs
+  the single-node deployment shape root-only in a disposable Linux
+  systemd-PID1 container/VM: preconditions (root/Linux/systemd `status/--version`/`systemctl is-system-running`/Docker marker unless
+  `--allow-non-container`), tarball extract to `/opt/pgrust` (refuses existing
+  install unless `--replace-install`), `postgres` account + 0700 PGDATA /
+  0750 logs / 0755 socket dirs, pgrust `initdb`, `pgrust.service` + env
+  example install + ephemeral 0600 secret metadata files (contents never
+  logged), offline `--strict --json` preflight, systemd enable/start +
+  `systemctl show` unit properties, online preflight JSON (non-strict
+  because `data_dir.running` is the one expected WARN), heap + pgrcolumnar
+  tables, official PG18 `backup_logical.sh --encrypt none` +
+  `restore_drill.sh --mode local`, SIGHUP reload, `kill -9` MainPID crash
+  restart RTO, stop/start RTO, final stop + `pg_checksums --check`; writes
+  `report.json` and logs, optional `--preflight-script` overlay for
+  validating an updated preflight against an older tarball payload (recorded
+  in `metadata.preflight_script_overlay`/`installed_preflight`). Offline
+  `scripts/ci/test_single_node_systemd_drill.sh` **74 passed / 0 failed**
+  (usage/`--plan`/input validation/fake non-root/non-Linux refusals, no host
+  mutation) wired into `--lane script-dry-runs`; `bash -n`/`shellcheck -S
+  warning` clean. The offline suite count for single-node preflight in the
+  verify-all help text is updated to 317 plus 74 drill cases.
+- **Live validation (local disposable privileged arm64 container):** ran
+  `scripts/ci/single_node_systemd_drill.sh` with `--replace-install` inside
+  a `--network none --privileged --cgroupns=host` container (image
+  `db1798deaaef...` based on Debian 13 trixie + official PG 18.7,
+  systemd 257.13 PID1, `/.dockerenv` present, postgres uid/gid 999) using
+  the W264 Linux aarch64 tarball (36,740,222 B, SHA-256
+  `46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`,
+  `build 755441d`, pre-W265 payload) plus the W265 preflight overlay
+  (SHA-256 `7d5738e7...b71412`) via `--preflight-script`: **18 PASS / 0
+  FAIL** (`SINGLE_NODE_SYSTEMD_DRILL_RESULT=PASS`, report `generated_at_utc`
+  `2027-01-01T06:41:16Z` (run window `06:41:02Z`–`06:41:16Z`, drill script SHA-256 `562bfa4b...5fad13c8`)). Measured fixture details:
+  install/extract + `postgres` uid 999 + dirs 0700/0750/0755; pgrust `initdb`
+  UTF8/no-locale/default checksums with `PG_VERSION=18` and `PGRUST_FORMAT`
+  `pg_compat_version=18.6` (PGDATA `700 postgres:postgres`); offline
+  preflight strict **37 PASS / 0 WARN / 0 FAIL**; systemd start to SQL-ready
+  **222 ms** (`MainPID=1009`; `ActiveState=active`, `User=postgres`,
+  `Restart=on-failure`, `OOMScoreAdjust=-500`/proc `-500`,
+  `LimitSTACK=67092480`, `LimitNOFILE=131072`, `TasksMax=65536`,
+  `MemoryDenyWriteExecute=no`, `ProtectSystem=strict`); online preflight
+  **45 PASS / 1 expected WARN (`data_dir.running` postmaster.pid) / 0 FAIL**
+  with 9/9 `online.*` PASS; live `version()` = `PostgreSQL 18.6 (pgrust
+  0.4-beta, build 755441d) on aarch64-unknown-linux-gnu, 64-bit`,
+  server_version 18.6/180006, UTF8, checksums on, `io_method=sync`,
+  `max_stack_depth=60000kB`, not in recovery, HA lease unset; database
+  `appdb` heap `public.items` `42|903` (count|sum) and `pgrcolumnar`
+  `public.col_items` `1000|1001000`; official PG18 `backup_logical.sh
+  --encrypt none` OK in 139 ms (`appdb_20270101T064105Z.dump` 6,179 B,
+  SHA-256 `e4cee7bb...eefbcc`, mode 0600, sidecars verified); native PG18
+  `restore_drill.sh --mode local` `RESTORE_DRILL_OK` in 3,871 ms (tables=2,
+  verify_sql=2); SIGHUP reload kept MainPID 1009; `kill -9` MainPID
+  1009 -> 2467 in **5,709 ms** (`NRestarts=1`, backup age 4,950 ms at crash,
+  post-backup row persisted `items=43|946`, backup restore point unchanged
+  `items=42`); `systemctl stop` to inactive **39 ms** (postmaster.pid
+  removed) + start to SQL-ready **224 ms** (`MainPID=2573`, rows persisted);
+  final stop; `pg_checksums --check` `Files scanned: 1257 Blocks scanned:
+  3838 Columnar files scanned: 5 Bad checksums: 0 Bad columnar files: 0 Data
+  checksum version: 1`. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w265-single-node-live/`
+  (`artifacts/pgrust-single-node-drill/{report.json,BUILD_INFO.json,
+  environment.txt,logs/,preflight-offline*,preflight-online*,backup/}`,
+  `logs/drill-run.log`, `run-env.txt`, `container-env.txt`,
+  `container-post-state.txt`, `pgdata-markers.txt`, `inputs.txt`); the
+  disposable `w265-single-node-drill` container was removed (`docker ps -a`
+  shows none).
+- **Not proven / still open:** live drill is a single local privileged arm64
+  container run (not a real host/VM, non-privileged systemd, or x86_64), and
+  it used the W264 tarball (pre-W265 payload) with the W265 preflight
+  supplied as an overlay — W264 tarballs/reports are **not** claimed to
+  contain W265 changes; the drill is repo-only and not shipped in tarballs.
+  Restore proves only native PG18 logical restore into a disposable PG18
+  cluster (not restore into pgrust, no PITR/WAL archiving/encryption/offsite,
+  no production RPO/RTO claim); crash/stop-start timings are a small fixture
+  on a container overlay filesystem, not power-loss/fsync/ENOSPC proof, workload/OLTP/soak
+  evidence, HA/fencing, signing/notarization, external audit, hosted CI, or
+  production readiness. Existing G0/G1/G2/G4 gates stay open; pgrust
+  remains `v0.4-beta`, `production_supported=false`, not recommended for
+  production; native PostgreSQL 18 remains the source of truth.

@@ -1,9 +1,13 @@
 # Single-Node Support Matrix (pgrust v0.4-beta)
 
 Status: frozen single-node deployment/support boundary for **pgrust
-v0.4-beta** (W259, 2026-12-31). This document is a scope and prerequisite
-reference, **not** a production certification, SLA, or evidence that a
-particular host has passed data-safety/soak/upgrade drills.
+v0.4-beta** (W259, 2026-12-31; W265, 2027-01-01 adds the opt-in `--online`
+read-only live check, corrects the `PG_VERSION` expectation to the major
+marker `18`, and records one local disposable-container systemd
+deployment/acceptance/backup/restart drill; the frozen baseline is unchanged).
+This document is a scope and prerequisite reference, **not** a production
+certification, SLA, or evidence that a particular host has passed
+data-safety/soak/upgrade drills.
 
 pgrust `v0.4-beta` is not recommended as a production primary
 (`README.md`, `docs/production/README.md`). Keep native PostgreSQL 18 as the
@@ -12,19 +16,20 @@ primary for bounded, non-critical workloads) remains gated on G0–G4
 (`docs/production/README.md`, `docs/production/GOALS.md`), especially G1
 data-safety drills.
 
-Use `scripts/ops/single_node_preflight.sh` (read-only) to check the static
-single-node prerequisites described below before starting a server. Passing
-preflight means the local deployment shape matches this matrix; it does not
-replace backup/restore/PITR drills, crash/power-loss testing, online
-encoding/extension checks, or production gates.
+Use `scripts/ops/single_node_preflight.sh` (read-only; offline by default,
+`--online` for one read-only live `SELECT` batch) to check the single-node
+prerequisites described below before starting a server and after it is up.
+Passing preflight means the local deployment shape/live baseline matches this
+matrix; it does not replace backup/restore/PITR drills, crash/power-loss
+testing, workload/soak testing, or production gates.
 
 ## 1. Supported deployment shape (frozen baseline)
 
 | Area | In scope for single-node v0.4-beta | Outside the matrix / unsupported | Baseline / verification |
 |---|---|---|---|
-| Version / on-disk format | pgrust `0.4-beta`, PostgreSQL `18.6` compatibility; `PG_VERSION=18.6`; `PGRUST_FORMAT` marker v1 (`pgrust_format_version=1`, `pg_control_version=1800`, `catalog_version_no=202506291`, `xlog_page_magic=0xd118`, `pgrc_format_version=1`). Legacy PG18.6 data directories without `PGRUST_FORMAT` are accepted with a preflight warning (pre-marker baseline). | Other pgrust versions/forks, different PG compatibility/control/catalog/format versions, in-place format upgrade (no `pg_upgrade`), downgrade, mixing binary versions against a data directory. | `postgres --version` = `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`; `scripts/ops/preflight_upgrade.sh`; `docs/architecture/format-and-upgrade-policy.md`. |
+| Version / on-disk format | pgrust `0.4-beta`, PostgreSQL `18.6` compatibility; `PG_VERSION=18` (the major-version marker written by pgrust `initdb`; `PGRUST_FORMAT` carries `pg_compat_version=18.6`); `PGRUST_FORMAT` marker v1 (`pgrust_format_version=1`, `pg_compat_version=18.6`, `pg_control_version=1800`, `catalog_version_no=202506291`, `xlog_page_magic=0xd118`, `pgrc_format_version=1`). Legacy PG18.6 data directories without `PGRUST_FORMAT` are accepted with a preflight warning (pre-marker baseline). **W265 correction:** W259 initially documented/checked `PG_VERSION=18.6`, but pgrust `initdb` writes `18` (`PG_MAJORVERSION`, matching `scripts/ops/preflight_upgrade.sh` `EXPECTED_PG_VERSION_FILE_MAJOR=18`); the preflight check now expects major `18`. | Other pgrust versions/forks, different PG compatibility/control/catalog/format versions, in-place format upgrade (no `pg_upgrade`), downgrade, mixing binary versions against a data directory. | `postgres --version` = `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`; `scripts/ops/single_node_preflight.sh`; `scripts/ops/preflight_upgrade.sh`; `docs/architecture/format-and-upgrade-policy.md`. |
 | Host / service manager | Linux single host with systemd (`deploy/systemd/pgrust.service` + `/etc/pgrust/pgrust.env`) and non-systemd host using `deploy/supervisor/pgrust-supervisor.sh` (or a foreground process manager). Dedicated non-root `postgres` account; `/var/lib/pgrust` owned by it with mode `0700`. | Windows; root-run server; containers/hosts without a supervisor or process reaper; HA/multi-node topology; running the server directly as an unsupervised root process. macOS builds are development/CI only, not a supported production deployment target. Linux/arm64 and x86_64 artifact smoke/soak evidence is partial (see below). | `docs/runbooks/operations.md` §1–§4; `deploy/systemd/pgrust.service`; preflight checks unit/env baseline and PGDATA ownership/mode. |
-| Server encoding / locale | **UTF8 only** (server encoding). `initdb` accepts UTF8 only; `CREATE DATABASE`/template non-UTF8 refuses. `--no-locale` is the documented initdb example. | `SQL_ASCII`, `EUC_KR`-style server encodings, non-UTF8 template databases (test-only feature flags aside). | `docs/runbooks/operations.md` §2; `crates/bin/initdb/src/app.rs`. **Preflight is offline and does not read catalog/data files, so it cannot verify server encoding**; verify online with `psql`/`scripts/ops/preflight_upgrade.sh`. |
+| Server encoding / locale | **UTF8 only** (server encoding). `initdb` accepts UTF8 only; `CREATE DATABASE`/template non-UTF8 refuses. `--no-locale` is the documented initdb example. | `SQL_ASCII`, `EUC_KR`-style server encodings, non-UTF8 template databases (test-only feature flags aside). | `docs/runbooks/operations.md` §2; `crates/bin/initdb/src/app.rs`. Offline preflight does not read catalog/data files and cannot verify server encoding; W265 `--online` checks `server_encoding=UTF8` and zero non-UTF8 databases via one read-only `SELECT` through official PG18 `psql` (or use `scripts/ops/preflight_upgrade.sh`). |
 | Runtime settings | `io_method=sync`; `max_stack_depth=60000`; `LimitSTACK=65520K`; `RUST_MIN_STACK=33554432`; pool idle-tail default (Linux); `RUST_MIN_STACK` forced in ExecStart; `PGRUST_BIN=/opt/pgrust/bin/postgres`; `PGRUST_PGSHAREDIR=/opt/pgrust/bin/share`; `PGDATA=/var/lib/pgrust`; socket `/run/pgrust`; logs `/var/log/pgrust`. | `io_method=worker` (experimental); smaller Rust/OS stacks; running without the required stack/GUC/env baseline; enabling `WatchdogSec=` in the unit without a validated hardware watchdog; `MemoryDenyWriteExecute=true` (JIT needs W+X mappings). | `deploy/systemd/pgrust.service`; `deploy/systemd/pgrust.env.example`; `docs/runbooks/operations.md` §1–§3; preflight baseline/unsupported checks. |
 | Process model / crash handling | Single server process with a lightweight postmaster crash-supervisor parent; `restart_after_crash=on` default; systemd `Restart=on-failure`, `StartLimitIntervalSec=300`, `StartLimitBurst=10`, `OOMPolicy=continue`, `KillSignal=SIGINT`, `TimeoutStopSec=90s`; core dumps at finite size/optional systemd-coredump configuration. | Assuming a fatal signal/panic leaves only one backend dead (it terminates the whole server generation); disabling `restart_after_crash` without an external supervisor; `--no-supervisor` in production; unbounded core files. | `docs/runbooks/operations.md` §6–§8; `deploy/systemd/pgrust.service`; preflight rejects `WatchdogSec` and unsafe `MemoryDenyWriteExecute`. |
 | Storage / WAL | Data checksums on by default at `initdb` (`--no-data-checksums` is an explicit opt-out); local filesystem with durable fsync semantics; single-node WAL; pgrust `pg_checksums`/`pg_waldump`/`pg_controldata` CLIs for pgrust-specific offline inspection/repair. | True power-loss/torn-write claims beyond the documented labs; network/object-storage PGDATA; unverified exotic filesystems; relying on pgrust-side PITR as production evidence. | `scripts/ops/pitr_drill.sh`; `docs/production/soak-linux-results.md`; `docs/production/verification-gaps.md`. |
@@ -103,7 +108,9 @@ Options and behavior:
   `PG_BIN` looks like a pgrust path, which fails).
 - `--data-dir DIR` (optional, read-only metadata): directory non-symlink,
   mode `0700`, owner `--expected-owner` (never root); `PG_VERSION` equals
-  expected compat; `PGRUST_FORMAT` when present validated field-by-field
+  the expected PG major marker (`18`; W265 correction — W259 wrongly expected
+  the 18.6 compat string, while `PGRUST_FORMAT` carries
+  `pg_compat_version=18.6`); `PGRUST_FORMAT` when present validated field-by-field
   (missing is WARN for pre-marker baseline, malformed/unsupported/duplicate/
   unknown field is FAIL, symlink refused, max 16384 bytes); `global/pg_control`
   present non-empty regular (content not read); `base/`, `pg_wal/`,
@@ -111,18 +118,37 @@ Options and behavior:
   `postmaster.pid` WARN; active `pgrust.ha_lease_file` in `postgresql.conf` or
   `postgresql.auto.conf` FAIL; does **not** read `base/`, `global/`, or WAL
   data file contents.
+- `--online` (W265, opt-in): runs one read-only `SELECT` batch through the
+  official PostgreSQL 18 `psql` from `--pg-bin` using `-X -w -A -t -F '|' -v
+  ON_ERROR_STOP=1` (never prompts for or prints a password; libpq
+  `PGPASSFILE`/`PGPASSWORD`/peer auth come from the environment) and records
+  nine `online.*` checks: `connection`, `version` (`version()` contains
+  `PostgreSQL 18.6` and `pgrust 0.4-beta`), `server_version` (18.6 / 180006),
+  `encoding` (`server_encoding=UTF8` and zero non-UTF8 databases),
+  `checksums` (`data_checksums=on`), `recovery`
+  (`pg_is_in_recovery()=false`), `io_method` (`sync`), `max_stack_depth`
+  (`60000`/`60000kB`), and `ha_lease` (`pgrust.ha_lease_file` unset). Default
+  connection is `$PGHOST`/`/run/pgrust`, `$PGPORT`/5432, `$PGUSER`/postgres,
+  `$PGDATABASE`/postgres, overridable via `--online-host/-port/-user/-db`;
+  JSON metadata adds `online`, `online_host`, `online_port`, `online_user`,
+  `online_db`. With the server running and `--data-dir` supplied, the only
+  expected WARN is `data_dir.running` (`postmaster.pid` present), so use
+  normal (non-`--strict`) exit-status interpretation for an online check.
 - Omitting `--backup-env` / `--data-dir` records one WARN each; `--strict`
   makes WARN fail (exit 1). `--json` emits one JSON document
   (`tool/generated_at_utc/summary/metadata/checks`); `--help` needs no host
   environment. Exit codes: `0` no FAIL (no WARN with `--strict`), `1` FAIL or
-  strict WARN, `2` usage error.
+  strict WARN, `2` usage error. Default output without `--online` remains
+  offline/read-only.
 
-**What preflight does not prove:** server encoding/locale (offline tool must
-not read catalog/data files; verify online with `psql` and
-`scripts/ops/preflight_upgrade.sh`), installed extension usage or behavior,
-backup/restore/PITR success or RTO/RPO, live SQL/OLTP behavior, fsync/power-loss
-toughness, long-running soak, release signing/provenance, external audit, or
-HA/fencing readiness. Passing preflight is necessary-but-not-sufficient for
+**What preflight does not prove:** offline mode cannot verify server
+encoding/locale (it must not read catalog/data files); `--online` verifies
+only the listed live runtime baseline (version/encoding/checksums/recovery/
+`io_method`/`max_stack_depth`/HA-lease-off) and still does not install or probe
+extensions/tables, prove backup/restore/PITR success or RTO/RPO, live
+extension/table behavior, fsync/power-loss toughness, long-running/active
+soak, release signing/provenance, external audit, or HA/fencing readiness.
+Passing preflight (offline or online) is necessary-but-not-sufficient for
 single-node deployment.
 
 ## 3. Operational boundaries and next gates
@@ -132,9 +158,50 @@ single-node deployment.
   restore/PITR drill RTO/RPO. W182/W185/W190/W196/W241/W242 provide local
   cadence/drill evidence but G1 exit criteria (true power-loss/fsync/EIO/ENOSPC
   maturity, active write workload soak, scheduled recorded drills) remain open.
-- **Verification (G0):** W259 adds `scripts/ops/test_single_node_preflight.sh`
-  to `scripts/ci/verify-all.sh --lane script-dry-runs`; hosted Actions remain
-  disabled, so this is local/offline evidence only.
+- **Verification (G0):** W259 added `scripts/ops/test_single_node_preflight.sh`
+  to `scripts/ci/verify-all.sh --lane script-dry-runs`; W265 grows it to
+  **317 passed / 0 failed** (including 9 `online.*` checks and negatives) and
+  adds repo-only `scripts/ci/single_node_systemd_drill.sh` +
+  `scripts/ci/test_single_node_systemd_drill.sh` (**74 passed / 0 failed**)
+  to the same lane; hosted Actions remain disabled, so this is local/offline
+  evidence only.
+- **Live single-node systemd drill (W265, local disposable container only):**
+  `scripts/ci/single_node_systemd_drill.sh` (repo-only, not packaged) ran
+  inside a privileged arm64 Debian 13 container with real systemd 257.13 PID1
+  (`--network none`, Docker marker; `--replace-install` because the base
+  image carried a W238 fixture `/opt/pgrust`) using the W264 Linux aarch64
+  tarball (36,740,222 B, SHA-256 `46c968b9...dc2ac0`, `build 755441d`) plus a
+  W265 preflight overlay via `--preflight-script`, with official PostgreSQL
+  18.7 tools at `/usr/lib/postgresql/18/bin`: **18 PASS / 0 FAIL**. It
+  installed `/opt/pgrust`, created `postgres` uid 999 and
+  `/var/lib/pgrust` 0700, ran pgrust `initdb` (UTF8/no-locale/default
+  checksums; `PG_VERSION=18`, `PGRUST_FORMAT pg_compat_version=18.6`),
+  installed `pgrust.service`/`pgrust.env`/`backup.env` and ephemeral 0600
+  secret metadata files (contents never logged), offline preflight strict
+  **37 PASS / 0 FAIL**, started via systemd to SQL-ready in **222 ms**
+  (`MainPID=1009`, `LimitSTACK=67092480`, `LimitNOFILE=131072`,
+  `TasksMax=65536`, `OOMScoreAdjust=-500`, `Restart=on-failure`,
+  `ProtectSystem=strict`), and online preflight **45 PASS / 1 expected WARN
+  (`data_dir.running/postmaster.pid`) / 0 FAIL** with 9/9 `online.*` checks
+  PASS (`PostgreSQL 18.6 (pgrust 0.4-beta, build 755441d)`,
+  `server_version=18.6/180006`, UTF8, checksums on, `io_method=sync`,
+  `max_stack_depth=60000kB`, not in recovery, HA lease unset). It created
+  heap `public.items` (42 rows) and `pgrcolumnar public.col_items` (1,000
+  rows), ran official PG18 `backup_logical.sh --encrypt none` (6,179 B,
+  139 ms, mode 0600, sidecars verified) and `restore_drill.sh` into
+  disposable native PG18 (`RESTORE_DRILL_OK`, tables=2, 3,871 ms), SIGHUP
+  reload (same MainPID), `kill -9` MainPID crash restart in **5,709 ms**
+  (`NRestarts=1`; post-backup row persisted `items=43|946`; backup age at
+  crash 4,950 ms), `systemctl stop` 39 ms + start 224 ms to SQL-ready, final
+  stop, and `pg_checksums --check` (1,257 files, 3,838 blocks, 5 columnar
+  files, 0 bad checksums/columnar, checksum version 1). **Limits:** one local
+  privileged aarch64 container run (not a real host/VM, not x86_64/hosted CI);
+  the W264 tarball carries a pre-W265 payload and the drill supplied the W265
+  preflight via overlay (so this does not claim W264 tarballs include W265
+  changes); restore is native PG18 logical restore only (not into pgrust,
+  no PITR/WAL archive, no RPO/RTO guarantee beyond the measured fixture);
+  small fixture, not workload/scale/soak; no power-loss/fsync, HA/fencing,
+  signing/notarization, external audit, or production-readiness proof.
 - **Packaging (G2/W260):** install release tarballs alongside official PG18
   tools. W260 updates `scripts/release/build_release.sh` to stage `scripts/ops/`,
   `deploy/` and `docs/runbooks/` (with `BUILD_INFO.json` `payload_dirs`/layout
