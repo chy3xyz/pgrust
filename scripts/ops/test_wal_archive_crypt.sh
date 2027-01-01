@@ -411,7 +411,7 @@ assert_file_contains "manifest-entry-encryption" "$MAN1" "openssl-aes-256-cbc"
 assert_file_contains "manifest-entry-key-id" "$MAN1" "none"
 assert_file_contains "manifest-entry-status" "$MAN1" "verified"
 assert_file_contains "manifest-entry-mac-alg" "$MAN1" "hmac-sha256"
-if ! awk -F '\t' '!/^#/ && NF { if ($11 != "hmac-sha256" || $12 !~ /^[0-9a-f]{64}$/) exit 1 }' "$MAN1"; then
+if ! awk -F '\t' '!/^#/ && NF { if ($11 != "hmac-sha256" || length($12) != 64 || $12 !~ /^[0-9a-f]+$/) exit 1 }' "$MAN1"; then
     fail "manifest-entry-mac" "missing/invalid mac fields in manifest" "$(cat "$MAN1")"
 fi
 pass "manifest-entry-mac"

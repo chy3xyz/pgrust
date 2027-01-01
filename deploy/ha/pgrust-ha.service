@@ -5,8 +5,9 @@
 #
 # pgrust HA is NOT production-supported yet (`production_supported=false`).
 # This unit only supervises the `pgrust-ha` process: it does not provide an
-# etcd cluster, a fencing provider, a hardware watchdog, or STONITH. See
-# docs/runbooks/ha-production-deployment.md and docs/production/etcd-ha-supervisor.md.
+# etcd cluster, a fencing provider, a hardware watchdog, or STONITH. See the
+# packaged runbook docs/runbooks/ha-production-deployment.md (repo-only design
+# notes under docs/production/ are not included in release tarballs).
 #
 # Install from deploy/ha/ (validated by scripts/ha/check_ha_units.sh):
 #   install -m 0644 deploy/ha/pgrust-ha.service /etc/systemd/system/pgrust-ha.service
@@ -70,7 +71,6 @@
 [Unit]
 Description=pgrust etcd-backed HA supervisor
 Documentation=file:/opt/pgrust/docs/runbooks/ha-production-deployment.md
-Documentation=file:/opt/pgrust/docs/production/etcd-ha-supervisor.md
 After=network-online.target pgrust.service
 Wants=network-online.target
 # Bounded crash-loop protection: at most 10 starts in 5 minutes, matching

@@ -4,10 +4,12 @@ Status: **experimental / not production-supported** (`production_supported=false
 These files deploy the existing W247/W248/W250 HA stack: the pgrust built-in
 lease gate (`pgrust.ha_lease_file`), the `pgrust-ha` etcd supervisor, and an
 operator-provided external fencing command. They do not implement an etcd
-cluster, a fencing provider, consensus, or a hardware watchdog. See
-[`docs/runbooks/ha-production-deployment.md`](../../docs/runbooks/ha-production-deployment.md),
-[`docs/production/etcd-ha-supervisor.md`](../../docs/production/etcd-ha-supervisor.md),
-and [`docs/production/etcd-ha-live.md`](../../docs/production/etcd-ha-live.md).
+cluster, a fencing provider, consensus, or a hardware watchdog. See the
+packaged runbook
+[`docs/runbooks/ha-production-deployment.md`](../../docs/runbooks/ha-production-deployment.md).
+Repo-only design and live-lab records (`docs/production/etcd-ha-supervisor.md`,
+`docs/production/etcd-ha-live.md`, `docs/production/etcd-ha-lab.md`) are not
+included in release tarballs; consult a repository checkout for those.
 
 | File | Purpose |
 |---|---|

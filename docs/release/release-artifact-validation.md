@@ -1472,3 +1472,103 @@ online encoding via preflight alone, backup/restore/PITR RTO/RPO, power-loss/
 fsync, active/72h soak, external audit, or HA; pgrust remains `v0.4-beta`,
 `production_supported=false`, not recommended for production. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w262-linux-w260-tarball/`.
+
+
+## 15. W263 packaged operator-payload standalone audit and minimal fixes (2026-12-31)
+
+Status: **audit of an unpacked W262 `linux-aarch64` tarball plus minimal
+payload/test/doc fixes, verified by offline fixture packaging and in the
+Digest-pinned Debian 12 builder container.** No Rust/Cargo.lock change, no
+tarball rebuild/release/upload, no hosted run; the W261/W262 tarballs retain
+their pre-W263 payload until rebuilt.
+
+Audit baseline: extracted
+`pgrust-0.4-beta-linux-aarch64.tar.gz` (W262) under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w263-audit/tarball/` and ran the
+packaged `scripts/ops/test_*.sh` suites inside the arm64 Debian 12 builder
+(`--network none --platform linux/arm64`, read-only mount, non-root `tester`).
+Pre-fix results: 28/30 shell test suites passed; `test_preflight_upgrade.sh`
+failed because the default share fallback looked only for repo
+`crates/bin/initdb/share` and missed the packaged `bin/share`; and
+`test_wal_archive_crypt.sh` failed on Debian `mawk 1.3.4`, which rejects the
+ERE interval `{64}`. Python checks that need source trees failed in the
+unpacked tree (`scripts/ops/test_memory_views.py`,
+`scripts/ops/test_monitoring_dashboards.py --json`, and one
+`deploy/monitoring/tests/test_dashboards.py` case), and
+`deploy/ha/pgrust-ha.service` referenced unpackaged
+`docs/production/etcd-ha-supervisor.md` in `Documentation=` and comments;
+`deploy/monitoring/live_observability_drill.sh` carried a host-specific default
+artifact directory.
+
+Fixes (all within existing W260 payload files; directory/file counts unchanged):
+
+1. `scripts/ops/preflight_upgrade.sh`: when no explicit `--share-dir` or
+   `--pgrust-bin` hint is supplied, try `<script-root>/bin/share/postgres.bki`
+   before the repository fallback; explicit flags keep their fail-closed
+   behavior. `scripts/ops/test_preflight_upgrade.sh` prefers
+   `$ROOT_DIR/bin/share` when present, adds a `share-fallback` case
+   (unsetting `PGRUST_BIN`/`CURRENT_PGRUST_BIN`/`PGRUST_PGSHAREDIR`), and the
+   metadata `share_dir` resolves the packaged share.
+2. `scripts/ops/test_wal_archive_crypt.sh`: 64-hex WAL name validation uses
+   `length($12) != 64 || $12 !~ /^[0-9a-f]+$/` for POSIX `awk`/`mawk` instead
+   of an ERE interval.
+3. `deploy/ha/pgrust-ha.service`, `deploy/ha/README.md`,
+   `docs/runbooks/ha-production-deployment.md`: remove the unpackaged
+   `docs/production/etcd-ha-supervisor.md` `Documentation=` entry and mark the
+   repo-only design/lab docs as repository-only; `scripts/ha/check_ha_units.sh`
+   and `scripts/ha/test_ha_systemd_units.sh` require exactly the packaged
+   runbook entry and reject `docs/production/` references.
+4. Repo-only Python contract tests: `scripts/ops/test_memory_views.py`,
+   `scripts/ops/test_monitoring_dashboards.py`, and
+   `deploy/monitoring/tests/test_dashboards.py` detect a packaged layout
+   (`BUILD_INFO.json` present, `Cargo.toml` absent) with missing source inputs
+   and emit an explicit repo-only SKIP (exit 77; `--json` reports
+   `status: SKIP`; unittest uses `skipTest`) while keeping full checks in a
+   repository checkout. `test_monitoring_dashboards.py --self-test` still runs
+   offline against the packaged dashboard (`10 passed, 0 failed`).
+5. `deploy/monitoring/live_observability_drill.sh`: remove the host-specific
+   default artifact directory; `--artifact-dir` or `PGRUST_ARTIFACT_DIR` is
+   required for `--check`/`run` (empty/unset fails closed with usage), while
+   `--dry-run` is unchanged. `deploy/monitoring/README.md` example uses a
+   neutral `/path/to/...` placeholder; `scripts/ops/test_observability_live_drill.sh`
+   asserts `--help` contains no host-specific `/Users/` path.
+6. `scripts/release/test_build_release.sh` extends the offline fixture tarball
+   checks to assert packaged HA unit `Documentation=` (only the packaged
+   runbook, exactly one line), packaged `test_preflight_upgrade.sh` passing via
+   tarball `bin/share` fallback (`share-fallback` case PASS), packaged
+   `test_memory_views.py` exit 77 repo-only SKIP, packaged
+   `test_monitoring_dashboards.py --json` SKIP exit 77 and `--self-test` pass,
+   and packaged `deploy/monitoring/tests` `unittest` suite `OK (skipped=1)`.
+   Count grows **87→93 passed / 0 failed**; payload counts stay 124 files
+   (scripts/ops 74, deploy 43, docs/runbooks 7).
+
+Re-verification on a copy of the unpacked W262 tarball with the fixed files
+overlaid, inside the same `--network none` arm64 Debian 12 builder as non-root
+`tester`: **29/29 packaged `scripts/ops/test_*.sh` suites pass** (the 30th
+`test_*.sh` file, `test_offsite_worm_fixture_provider.sh`, is a fixture
+provider helper, not a suite); `test_wal_archive_crypt.sh` **182 passed / 0
+failed**; `test_preflight_upgrade.sh` passes with the new `share-fallback`
+case (`7 marker + 1 share-fallback + 7 CRC + 2 optional-tool failure + 1
+checksum-disabled + 2 legacy-current + 2 scan-v03 cases`);
+`test_single_node_preflight.sh` **238 passed / 0 failed**; packaged
+`test_memory_views.py` prints `SKIP (repo-only source inputs absent ...)` and
+exits 77; `test_monitoring_dashboards.py --json` emits `status: SKIP` and exits
+77; `--self-test` **10 passed / 0 failed**; packaged
+`deploy/monitoring/tests` `unittest discover` **17 tests OK (skipped=1)**.
+Local repository runs keep full checks (`memory-views contract: OK`, monitoring
+contract PASS, self-test 10/0), `test_build_release.sh` **93 passed / 0
+failed**, `test_observability_live_drill.sh` **13 passed / 0 failed**,
+`test_preflight_upgrade.sh` and `test_single_node_preflight.sh` pass, and
+`verify-all.sh --lane script-lint` / `doc-paths` / `security-ratchet` pass.
+Audit log and overlaid unpack tree are under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w263-verify/` (log
+`container-standalone.log`).
+
+Remaining limits: W263 is an offline/fixture + local-container audit of the
+packed payload only — no new tarball was built, so W261/W262 artifacts keep
+pre-W263 payload files; official PostgreSQL 18 tools, `docs/production/`,
+`scripts/replication/`, `scripts/ci/`, and `crates/` remain unpackaged; some
+helpers or tests still depend on repo-only paths and are not advertised as
+standalone; no signing/notarization, upload, hosted CI, production
+certification, or new HA/data-safety claims; pgrust remains `v0.4-beta`,
+`production_supported=false`.

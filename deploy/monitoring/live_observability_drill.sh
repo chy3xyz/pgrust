@@ -61,7 +61,7 @@ IMAGE_ALERTMANAGER="prom/alertmanager@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b8
 # standby attempt (the pgrust tarball ships no pg_basebackup).
 IMAGE_PGTOOLS="postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
 
-DEFAULT_ARTIFACT_DIR="${PGRUST_ARTIFACT_DIR:-/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64}"
+DEFAULT_ARTIFACT_DIR="${PGRUST_ARTIFACT_DIR:-}"
 ARTIFACT_DIR="$DEFAULT_ARTIFACT_DIR"
 EVIDENCE_DIR="${PGRUST_OBSERVABILITY_EVIDENCE_DIR:-}"
 OBSERVE_SECONDS="${PGRUST_OBSERVE_SECONDS:-10}"
@@ -114,7 +114,7 @@ Options:
   --artifact-dir DIR    Directory containing the pgrust release tarball
                         (pgrust-*.tar.gz plus optional .sha256/SHA256SUMS) or
                         an extracted tree with bin/postgres.
-                        Default: $PGRUST_ARTIFACT_DIR or the W168 arm64 artifact.
+                        Default: $PGRUST_ARTIFACT_DIR (required for --check/run).
   --evidence-dir DIR    Evidence root (env.txt, logs/, evidence/, config/,
                         summary.txt). Default: $PGRUST_OBSERVABILITY_EVIDENCE_DIR
                         or ./observability-live-evidence.
@@ -253,6 +253,9 @@ sha256_file() {
 
 resolve_artifact() {
   local f expected=""
+  if [[ -z "$ARTIFACT_DIR" ]]; then
+    die "artifact directory not specified (use --artifact-dir or PGRUST_ARTIFACT_DIR)"
+  fi
   if [[ ! -d "$ARTIFACT_DIR" ]]; then
     die "artifact directory not found: $ARTIFACT_DIR (use --artifact-dir)"
   fi

@@ -77,7 +77,7 @@ else
     fi
 fi
 
-for f in "$HELPER" "$UNIT" "$CONFIG_EX" "$GUC_EX" "$HA_README" "$RUNBOOK" "$REPO_ROOT/docs/production/etcd-ha-supervisor.md"; do
+for f in "$HELPER" "$UNIT" "$CONFIG_EX" "$GUC_EX" "$HA_README" "$RUNBOOK"; do
     if [ ! -f "$f" ]; then
         printf '%s: error: missing required file: %s\n' "$SCRIPT_NAME" "$f" >&2
         exit 1
@@ -360,8 +360,8 @@ assert_contains "unit-after-pgrust" "$(unit_key "$UNIT" Unit After)" "pgrust.ser
 assert_contains "unit-wants-network" "$(unit_key "$UNIT" Unit Wants)" "network-online.target"
 assert_contains "unit-doc-runbook" "$(active_lines "$UNIT")" \
     "Documentation=file:/opt/pgrust/docs/runbooks/ha-production-deployment.md"
-assert_contains "unit-doc-supervisor" "$(active_lines "$UNIT")" \
-    "Documentation=file:/opt/pgrust/docs/production/etcd-ha-supervisor.md"
+assert_eq "unit-doc-count" "$(grep -c '^Documentation=' "$UNIT" || true)" "1"
+assert_not_contains "unit-doc-no-repo-only" "$(active_lines "$UNIT")" "docs/production/"
 
 assert_eq "unit-protect-system" "$(unit_key "$UNIT" Service ProtectSystem)" "strict"
 assert_eq "unit-protect-home" "$(unit_key "$UNIT" Service ProtectHome)" "true"

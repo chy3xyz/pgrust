@@ -38,10 +38,11 @@ if out="$(bash "$DRILL" --help 2>&1)" &&
    grep -q -- '--evidence-dir' <<<"$out" &&
    grep -q -- '--check' <<<"$out" &&
    grep -q -- '--dry-run' <<<"$out" &&
-   grep -q -- '--keep' <<<"$out"; then
-  pass "drill --help documents options"
+   grep -q -- '--keep' <<<"$out" &&
+   ! grep -q '/Users/' <<<"$out"; then
+  pass "drill --help documents options without host-specific paths"
 else
-  fail "drill --help documents options"
+  fail "drill --help documents options without host-specific paths"
 fi
 
 if out="$(bash "$HELPER" --help 2>&1)" &&

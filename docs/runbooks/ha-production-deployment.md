@@ -12,13 +12,19 @@ qualification documented below.
 
 Related documents:
 
-- [`docs/production/etcd-ha-supervisor.md`](../production/etcd-ha-supervisor.md)
-  — `pgrust-ha` config schema, lease-state contract, fencing/promotion state
-  machine, systemd notify behavior.
-- [`docs/production/etcd-ha-live.md`](../production/etcd-ha-live.md) — W250
-  live 3-node etcd lab sequence and limits (including lab SSH pkill fencing).
-- [`docs/production/etcd-ha-lab.md`](../production/etcd-ha-lab.md) — W249
-  lab etcd reference (TLS/auth/RBAC/gateway quirks; lab only).
+Repo-only design and lab records (not shipped in release tarballs; consult a
+repository checkout):
+
+- `docs/production/etcd-ha-supervisor.md` — `pgrust-ha` config schema,
+  lease-state contract, fencing/promotion state machine, systemd notify
+  behavior.
+- `docs/production/etcd-ha-live.md` — W250 live 3-node etcd lab sequence and
+  limits (including lab SSH pkill fencing).
+- `docs/production/etcd-ha-lab.md` — W249 lab etcd reference
+  (TLS/auth/RBAC/gateway quirks; lab only).
+
+Packaged runbooks and artifacts:
+
 - [`docs/runbooks/operations.md`](operations.md) — pgrust service unit,
   baseline GUCs, logs/health checks.
 - [`docs/runbooks/replication-failover.md`](replication-failover.md) —

@@ -7,6 +7,11 @@ row constants in membroker/{pool,settings}.rs drift apart, and checks the
 pgrust_memory_pool / memctx / queries.sql wiring added in W223.
 
 Run: python3 scripts/ops/test_memory_views.py
+
+When run from an unpacked release tarball (BUILD_INFO.json at the root, no
+Cargo.toml) the Rust/SQL source inputs are absent by design: the script prints
+an explicit repo-only SKIP message and exits 77. In a source checkout, missing
+inputs remain a hard failure (exit 1).
 """
 
 from __future__ import annotations
@@ -23,8 +28,41 @@ SETTINGS_RS = ROOT / "crates" / "gravity" / "hosts" / "src" / "membroker" / "set
 SIMPLE_QUERY_RS = ROOT / "crates" / "backend" / "tcop" / "postgres" / "src" / "simple_query.rs"
 QUERIES_SQL = ROOT / "deploy" / "monitoring" / "queries.sql"
 
+MOD_RS = ROOT / "crates" / "gravity" / "hosts" / "src" / "membroker" / "mod.rs"
+STACK_MEM_RS = ROOT / "crates" / "backend" / "tcop" / "postgres" / "src" / "stack_mem.rs"
+REPO_ONLY_INPUTS = (
+    SQL,
+    VIEW_RS,
+    POOL_RS,
+    SETTINGS_RS,
+    SIMPLE_QUERY_RS,
+    QUERIES_SQL,
+    MOD_RS,
+    STACK_MEM_RS,
+)
+
 POOL_COLS = ["kind", "name", "value", "source", "note"]
 SETTINGS_COLS = ["kind", "name", "value", "default_value", "source", "set_by", "doc"]
+
+
+def is_packaged_tarball() -> bool:
+    return (ROOT / "BUILD_INFO.json").is_file() and not (ROOT / "Cargo.toml").is_file()
+
+
+def check_repo_only_inputs() -> bool:
+    """Return False after announcing a packaged-tarball skip; fail elsewhere."""
+    missing = [str(path.relative_to(ROOT)) for path in REPO_ONLY_INPUTS if not path.is_file()]
+    if not missing:
+        return True
+    if is_packaged_tarball():
+        print(
+            "memory-views contract: SKIP (repo-only source inputs absent from "
+            "packaged tarball: %s)" % ", ".join(missing)
+        )
+        return False
+    raise SystemExit(
+        "memory-views check: missing required repository input(s): %s" % ", ".join(missing)
+    )
 
 
 def read(path: Path) -> str:
@@ -85,6 +123,8 @@ def parse_switches() -> list[tuple[str, str]]:
 
 
 def main() -> int:
+    if not check_repo_only_inputs():
+        return 77
     sql = read(SQL)
     view_rs = read(VIEW_RS)
     pool_rs = read(POOL_RS)
@@ -178,7 +218,7 @@ def main() -> int:
     assert "FROM pgrust_memory_pool" in queries_sql
     assert "9070-9082" in queries_sql
     assert "idle_tail" in pool_rs and "allocator_env_unknown" in pool_rs
-    assert "pub mod pool;" in read(ROOT / "crates" / "gravity" / "hosts" / "src" / "membroker" / "mod.rs")
+    assert "pub mod pool;" in read(MOD_RS)
     # W237: stack accounting and allocator-retained definition wired in Rust, memctx, SQL comment and contract.
     for needle in (
         '"stack"',
@@ -208,9 +248,9 @@ def main() -> int:
         "write_memctx_allocator_retained",
         "pin_excluded_kb",
     ):
-        assert needle in simple_query_rs or needle in read(
-            ROOT / "crates" / "backend" / "tcop" / "postgres" / "src" / "stack_mem.rs"
-        ), "memctx/stack_mem missing W237 %s" % needle
+        assert needle in simple_query_rs or needle in read(STACK_MEM_RS), (
+            "memctx/stack_mem missing W237 %s" % needle
+        )
     assert "kind 'stack'" in sql
     assert "allocator-retained decomposition" in sql
     assert "resident_source" in sql

@@ -15,10 +15,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 VALIDATOR = ROOT / "scripts" / "ops" / "test_monitoring_dashboards.py"
 DASHBOARD = ROOT / "deploy" / "monitoring" / "dashboards" / "pgrust-overview.json"
+NATIVE_METRICS_RS = ROOT / "crates" / "backend" / "postmaster" / "instaux" / "src" / "metrics.rs"
+PACKAGED_LAYOUT = (ROOT / "BUILD_INFO.json").is_file() and not (ROOT / "Cargo.toml").is_file()
 
 
 class DashboardValidatorTests(unittest.TestCase):
     def test_dashboard_validates_and_covers_contract_metrics(self):
+        if PACKAGED_LAYOUT and not NATIVE_METRICS_RS.is_file():
+            self.skipTest(
+                "repo-only native metric source absent from packaged tarball: "
+                "crates/backend/postmaster/instaux/src/metrics.rs"
+            )
         proc = subprocess.run(
             [sys.executable, str(VALIDATOR), "--json"],
             cwd=str(ROOT),
