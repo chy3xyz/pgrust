@@ -63,8 +63,8 @@ Lanes:
                       and W204 self-tests for workspace-tests-full (43),
                       sanitizers (60), live-drill-matrix (59),
                       crash/fuzz live-gap wiring (56), W259 single-node
-                      preflight offline tests (238 cases), and W260 release
-                      payload packaging/assembly layout offline tests
+                      preflight offline tests (238 cases), and W260/W264 release
+                      payload packaging/assembly/standalone-audit offline tests
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -193,6 +193,9 @@ plus the local-only concurrency-models lane):
                                       scripts/release/test_build_release.sh
                                       (W260 operator payload layout/permissions/
                                       checksums/preflight + fail-closed negatives);
+                                      scripts/release/test_check_packaged_payload.sh
+                                      (W264 standalone payload audit CLI usage/
+                                      fail-closed negative checks);
                                       scripts/release/test_assemble_release_assets.sh
                                       (deterministic assembly + W260 payload_dirs/
                                       layout negatives);
@@ -1105,6 +1108,19 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/release/test_build_release.sh offline tests OK"
+
+    bash scripts/release/check_packaged_payload.sh --help >/dev/null
+    if ! out="$(bash scripts/release/test_check_packaged_payload.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_check_packaged_payload.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_check_packaged_payload\.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_check_packaged_payload.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/release/check_packaged_payload.sh CLI + offline negative tests OK"
 
     if ! out="$(bash scripts/release/test_assemble_release_assets.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

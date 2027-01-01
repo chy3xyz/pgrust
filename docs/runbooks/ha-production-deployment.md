@@ -39,8 +39,8 @@ Packaged runbooks and artifacts:
 | [`deploy/ha/pgrust-ha.service`](../../deploy/ha/pgrust-ha.service) | Hardened `Type=notify` unit for `pgrust-ha`. |
 | [`deploy/ha/pgrust-ha-supervisor.json.example`](../../deploy/ha/pgrust-ha-supervisor.json.example) | Placeholder `pgrust-ha-supervisor-config-v1` JSON with all required fields; no secrets. |
 | [`deploy/ha/pgrust.ha.conf.example`](../../deploy/ha/pgrust.ha.conf.example) | pgrust GUC fragment for `instance_aux` mTLS + `ha_lease_file` + safety margin. |
-| [`scripts/ha/check_ha_units.sh`](../../scripts/ha/check_ha_units.sh) | Static validator, installed-state permission/config checker, and dry-run-friendly install helper. |
-| [`scripts/ha/test_ha_systemd_units.sh`](../../scripts/ha/test_ha_systemd_units.sh) | Offline tests plus optional disposable real-systemd container live drill. |
+| `scripts/ha/check_ha_units.sh` (repo-only; not in release tarballs) | Static validator, installed-state permission/config checker, and dry-run-friendly install helper. |
+| `scripts/ha/test_ha_systemd_units.sh` (repo-only; not in release tarballs) | Offline tests plus optional disposable real-systemd container live drill. |
 
 Run these before/after installing on every node:
 

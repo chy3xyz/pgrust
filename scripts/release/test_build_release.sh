@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # test_build_release.sh — offline fixture tests for scripts/release/build_release.sh.
 #
-# W260/W263 coverage: packages a temporary fixture git repo whose operator
+# W260/W263/W264 coverage: packages a temporary fixture git repo whose operator
 # payload is copied from this checkout's deploy/, docs/runbooks/ and
 # scripts/ops/, then verifies tarball layout, BUILD_INFO.json, SHA256SUMS,
 # file/directory modes, packaged preflight --help/default deploy-dir
 # resolution, packaged upgrade-preflight tests with tarball bin/share
 # fallback, HA unit Documentation= only referencing the packaged runbook,
-# explicit repo-only SKIP behavior for packaged Python contract tests, absence
+# explicit repo-only SKIP behavior for packaged Python contract tests, W264
+# static payload audit (check_packaged_payload.sh --skip-shell-suites), absence
 # of official PostgreSQL 18 client/backup tools, byte-identical rerun, and
 # fail-closed missing-payload/symlink rejection. No network, no compiled
 # pgrust binaries, no host PG18 installation, and no writes to the repository.
@@ -442,6 +443,17 @@ if command -v python3 >/dev/null 2>&1; then
     else
         bad "packaged deploy/monitoring unittest suite failed or skip count changed (rc=$unit_rc)"
         printf '%s\n' "$unit_out" >&2
+    fi
+
+    audit_rc=0
+    audit_out="$(bash "$ROOT/scripts/release/check_packaged_payload.sh" \
+        --root "$TOP" --skip-shell-suites 2>&1)" || audit_rc=$?
+    if [ "$audit_rc" -eq 0 ] \
+        && grep -Eq '^check_packaged_payload\.sh: [0-9]+ passed, 0 failed$' <<<"$audit_out"; then
+        ok "packaged static payload audit passes (check_packaged_payload.sh --skip-shell-suites)"
+    else
+        bad "packaged static payload audit failed (rc=$audit_rc)"
+        printf '%s\n' "$audit_out" >&2
     fi
 else
     printf 'SKIP: python3 unavailable; packaged Python standalone checks not run\n'
