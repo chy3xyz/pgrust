@@ -140,9 +140,32 @@ make_shared_stubs() {
     for tool in pg_controldata pg_checksums pg_waldump; do
         printf '#!/bin/sh\necho "%s (PostgreSQL) 18.6 (pgrust)"\n' "$tool" > "$STUB_PGRUST/$tool"
     done
-    for tool in pg_dump pg_restore psql pg_basebackup pg_verifybackup pg_waldump initdb postgres pg_dumpall; do
+    for tool in pg_dump pg_restore pg_basebackup pg_verifybackup pg_waldump initdb postgres pg_dumpall; do
         printf '#!/bin/sh\necho "%s (PostgreSQL) 18.6"\n' "$tool" > "$STUB_PG/$tool"
     done
+    # Official PG18 psql stub: --version for tool probing, otherwise a
+    # configurable online-baseline fixture row (or a connection failure).
+    cat > "$STUB_PG/psql" <<'STUB'
+#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "--version" ] || [ "$arg" = "-V" ]; then
+        echo "psql (PostgreSQL) 18.6"
+        exit 0
+    fi
+done
+if [ -n "${PGRUST_TEST_PSQL_ARGS_LOG:-}" ]; then
+    printf '%s\n' "$@" > "$PGRUST_TEST_PSQL_ARGS_LOG"
+fi
+if [ "${PGRUST_TEST_PSQL_FAIL:-0}" = "1" ]; then
+    echo "psql: error: connection to server on socket failed: No such file or directory" >&2
+    exit 2
+fi
+if [ -n "${PGRUST_TEST_PSQL_OUT:-}" ]; then
+    printf '%s\n' "$PGRUST_TEST_PSQL_OUT"
+    exit 0
+fi
+printf '%s\n' "${PGRUST_TEST_PSQL_DEFAULT:-18.6|180006|UTF8|on|f|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on aarch64-unknown-linux-gnu, 64-bit|0}"
+STUB
     chmod +x "$STUB_PGRUST/"* "$STUB_PG/"*
     for tool in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
         "$STUB_PGRUST/$tool" --version >/dev/null
@@ -207,7 +230,7 @@ make_backup_env_fixture() {
 make_data_dir_fixture() {
     local root=$1
     mkdir -p "$root/base" "$root/pg_wal" "$root/global"
-    printf '18.6\n' > "$root/PG_VERSION"
+    printf '18\n' > "$root/PG_VERSION"
     printf '%s\n' \
         'marker_version=1' \
         'pgrust_format_version=1' \
@@ -280,7 +303,7 @@ expect_contains "[PASS] backup_env.secret.pgpass:" "pgpass metadata"
 expect_contains "[PASS] backup_env.secret.backup_passphrase:" "backup passphrase metadata"
 expect_contains "[PASS] backup_env.secret.pitr_passphrase:" "pitr passphrase metadata"
 expect_contains "[PASS] data_dir.metadata:" "data dir metadata"
-expect_contains "[PASS] data_dir.pg_version: PG_VERSION=18.6" "data dir PG_VERSION"
+expect_contains "[PASS] data_dir.pg_version: PG_VERSION=18" "data dir PG_VERSION"
 expect_contains "[PASS] data_dir.pgrust_format:" "data dir PGRUST_FORMAT"
 expect_contains "[PASS] data_dir.control:" "data dir control"
 expect_contains "[PASS] data_dir.layout:" "data dir layout"
@@ -936,7 +959,7 @@ build_pass_fixture "$G3"
 printf '18.5\n' > "$G3/data/PG_VERSION"
 run_pass_fixture "$G3"
 expect_rc 1 "PG_VERSION mismatch exit"
-expect_contains "PG_VERSION='18.5' (expected '18.6')" "PG_VERSION mismatch"
+expect_contains "PG_VERSION='18.5' (expected '18'; PG_VERSION is the major-version marker; PGRUST_FORMAT carries pg_compat_version '18.6')" "PG_VERSION mismatch"
 
 new_case
 G4="$CASE_DIR"
@@ -1103,6 +1126,207 @@ build_pass_fixture "$G23"
 run_pass_fixture "$G23" --expected-owner definitely-not-a-real-user-pgrust
 expect_rc 1 "data dir owner mismatch exit"
 expect_contains "[FAIL] data_dir.metadata:" "data dir owner mismatch"
+
+# --- 8b. Online read-only baseline checks (W265) ----------------------------
+
+new_case
+O1="$CASE_DIR"
+build_pass_fixture "$O1"
+ONLINE_ARGS_LOG="$O1/psql-args.log"
+PGRUST_TEST_PSQL_ARGS_LOG="$ONLINE_ARGS_LOG" \
+    run_pass_fixture "$O1" --online \
+    --online-host /run/pgrust --online-port 5432 \
+    --online-user postgres --online-db postgres --strict
+expect_rc 0 "online pass exit"
+expect_contains "RESULT: PASS" "online pass result"
+expect_contains "[PASS] online.connection:" "online connection pass"
+expect_contains "[PASS] online.version: PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef)" "online version pass"
+expect_contains "[PASS] online.server_version: server_version=18.6 server_version_num=180006" "online server_version pass"
+expect_contains "[PASS] online.encoding: server_encoding=UTF8; 0 non-UTF8 databases" "online encoding pass"
+expect_contains "[PASS] online.checksums: data_checksums=on" "online checksums pass"
+expect_contains "[PASS] online.recovery: pg_is_in_recovery=f" "online recovery pass"
+expect_contains "[PASS] online.io_method: io_method=sync" "online io_method pass"
+expect_contains "[PASS] online.max_stack_depth: max_stack_depth=60000" "online max_stack_depth pass"
+expect_contains "[PASS] online.ha_lease: pgrust.ha_lease_file unset" "online ha lease pass"
+for arg in -X -w -A -t -F -v -h -p -U -d -c; do
+    if grep -Fxq -- "$arg" "$ONLINE_ARGS_LOG"; then pass; else fail "online psql arg missing: $arg"; fi
+done
+for arg in /run/pgrust 5432 postgres; do
+    if grep -Fxq -- "$arg" "$ONLINE_ARGS_LOG"; then pass; else fail "online psql connection arg missing: $arg"; fi
+done
+if grep -Eq -- '^(-W|--password)$' "$ONLINE_ARGS_LOG"; then
+    fail "online psql must not request a password prompt"
+else
+    pass
+fi
+if grep -Fq "SELECT current_setting('server_version')" "$ONLINE_ARGS_LOG"; then
+    pass
+else
+    fail "online psql query missing read-only baseline SELECT"
+fi
+if grep -Eiq -- '(^|[^A-Za-z])(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)([^A-Za-z]|$)' "$ONLINE_ARGS_LOG"; then
+    fail "online psql query must be read-only"
+else
+    pass
+fi
+
+# Defaults: host /run/pgrust, port 5432, user postgres, db postgres.
+new_case
+O2="$CASE_DIR"
+build_pass_fixture "$O2"
+(
+    export PGHOST='' PGPORT='' PGUSER='' PGDATABASE=''
+    export PGRUST_TEST_PSQL_ARGS_LOG="$O2/psql-default-args.log"
+    run_pass_fixture "$O2" --online --strict
+)
+expect_rc 0 "online default connection options exit"
+for arg in /run/pgrust 5432 postgres; do
+    if grep -Fxq -- "$arg" "$O2/psql-default-args.log"; then pass; else fail "online default conn arg missing: $arg"; fi
+done
+
+# Online JSON document + offline metadata.online false.
+new_case
+O3="$CASE_DIR"
+build_pass_fixture "$O3"
+run_pass_fixture "$O3" --online --json --strict
+expect_rc 0 "online json exit"
+expect_json "online json document"
+if [ "$(json_field metadata.online)" = "True" ]; then pass; else fail "json metadata.online True"; fi
+if [ "$(json_field metadata.online_host)" = "/run/pgrust" ]; then pass; else fail "json metadata.online_host"; fi
+if [ "$(json_field metadata.online_port)" = "5432" ]; then pass; else fail "json metadata.online_port"; fi
+if [ "$(json_field metadata.online_user)" = "postgres" ]; then pass; else fail "json metadata.online_user"; fi
+if [ "$(json_field metadata.online_db)" = "postgres" ]; then pass; else fail "json metadata.online_db"; fi
+run_pass_fixture "$O3" --json --strict
+expect_rc 0 "offline json exit unchanged"
+expect_json "offline json document unchanged"
+if [ "$(json_field metadata.online)" = "False" ]; then pass; else fail "json metadata.online False when offline"; fi
+expect_not_contains "online.connection" "offline run has no online checks"
+expect_not_contains "[PASS] online." "offline run skips online checks"
+
+# 60000kB accepted and custom online row overrides.
+new_case
+O4="$CASE_DIR"
+build_pass_fixture "$O4"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|sync|60000kB||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O4" --online --strict
+expect_rc 0 "online max_stack_depth 60000kB exit"
+expect_contains "[PASS] online.max_stack_depth: max_stack_depth=60000kB" "online max_stack_depth kB"
+
+# Connection failure fails closed, edge is explicit and no secret is echoed.
+new_case
+O5="$CASE_DIR"
+build_pass_fixture "$O5"
+PGRUST_TEST_PSQL_FAIL=1 run_pass_fixture "$O5" --online
+expect_rc 1 "online connection failure exit"
+expect_contains "[FAIL] online.connection: official psql could not query" "online connection failure detail"
+expect_contains "connection to server on socket failed" "online connection failure first line"
+expect_not_contains "secret-file-canary-456" "online failure secret canary"
+
+# Version / flavor mismatch.
+new_case
+O6="$CASE_DIR"
+build_pass_fixture "$O6"
+PGRUST_TEST_PSQL_OUT='18.7|180007|UTF8|on|f|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O6" --online
+expect_rc 1 "online server_version mismatch exit"
+expect_contains "[FAIL] online.server_version: server_version='18.7' (expected '18.6'); server_version_num='180007' (expected '180006')" "online server_version mismatch detail"
+
+new_case
+O7="$CASE_DIR"
+build_pass_fixture "$O7"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|sync|60000||PostgreSQL 18.6 (Debian 18.6-1.pgdg13+1)|0' \
+    run_pass_fixture "$O7" --online
+expect_rc 1 "online native/flavor mismatch exit"
+expect_contains "[FAIL] online.version: unexpected version() banner" "online version flavor fail"
+expect_contains "missing 'pgrust 0.4-beta'" "online version flavor detail"
+
+# Encoding failures.
+new_case
+O8="$CASE_DIR"
+build_pass_fixture "$O8"
+PGRUST_TEST_PSQL_OUT='18.6|180006|EUC_KR|on|f|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O8" --online
+expect_rc 1 "online non-UTF8 server_encoding exit"
+expect_contains "[FAIL] online.encoding: server_encoding='EUC_KR' (expected UTF8)" "online server_encoding fail"
+
+new_case
+O9="$CASE_DIR"
+build_pass_fixture "$O9"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|2' \
+    run_pass_fixture "$O9" --online
+expect_rc 1 "online non-UTF8 database count exit"
+expect_contains "[FAIL] online.encoding: 2 non-UTF8 database(s) present (expected 0)" "online database encoding fail"
+
+# Checksums off.
+new_case
+O10="$CASE_DIR"
+build_pass_fixture "$O10"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|off|f|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O10" --online
+expect_rc 1 "online checksums off exit"
+expect_contains "[FAIL] online.checksums: data_checksums='off' (expected on" "online checksums fail"
+
+# Recovery/standby.
+new_case
+O11="$CASE_DIR"
+build_pass_fixture "$O11"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|t|sync|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O11" --online
+expect_rc 1 "online recovery true exit"
+expect_contains "[FAIL] online.recovery: pg_is_in_recovery=t" "online recovery fail"
+
+# io_method=worker.
+new_case
+O12="$CASE_DIR"
+build_pass_fixture "$O12"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|worker|60000||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O12" --online
+expect_rc 1 "online io_method worker exit"
+expect_contains "[FAIL] online.io_method: io_method='worker' (expected sync" "online io_method fail"
+
+# max_stack_depth mismatch.
+new_case
+O13="$CASE_DIR"
+build_pass_fixture "$O13"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|sync|2048||PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O13" --online
+expect_rc 1 "online max_stack_depth mismatch exit"
+expect_contains "[FAIL] online.max_stack_depth: max_stack_depth='2048' (expected 60000" "online max_stack_depth fail"
+
+# HA lease configured online.
+new_case
+O14="$CASE_DIR"
+build_pass_fixture "$O14"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8|on|f|sync|60000|/var/lib/pgrust/ha.lease|PostgreSQL 18.6 (pgrust 0.4-beta, build deadbeef) on x86_64-unknown-linux-gnu, 64-bit|0' \
+    run_pass_fixture "$O14" --online
+expect_rc 1 "online HA lease configured exit"
+expect_contains "[FAIL] online.ha_lease: pgrust.ha_lease_file is enabled ('/var/lib/pgrust/ha.lease')" "online HA lease fail"
+
+# Truncated/unexpected psql output fails closed.
+new_case
+O15="$CASE_DIR"
+build_pass_fixture "$O15"
+PGRUST_TEST_PSQL_OUT='18.6|180006|UTF8' \
+    run_pass_fixture "$O15" --online
+expect_rc 1 "online short psql output exit"
+expect_contains "[FAIL] online.connection: unexpected psql output" "online short output fail"
+
+# Online option validation.
+run_preflight --online --online-port abc
+expect_rc 2 "online non-numeric port exit"
+expect_contains "--online-port must be numeric" "online non-numeric port detail"
+
+run_preflight --online --online-host ""
+expect_rc 2 "online empty host exit"
+expect_contains "--online-host must not be empty" "online empty host detail"
+
+run_preflight --online --online-user ""
+expect_rc 2 "online empty user exit"
+expect_contains "--online-user must not be empty" "online empty user detail"
+
+run_preflight --online --online-db ""
+expect_rc 2 "online empty db exit"
+expect_contains "--online-db must not be empty" "online empty db detail"
 
 # --- 9. Usage errors / JSON failure document --------------------------------
 
