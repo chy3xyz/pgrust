@@ -103,9 +103,15 @@ release notes and checklist record.
       `4ceead49ded71b13d98e1a1081b95a981ab0e4fb36b4f0aa5cc74bb2f480048b`)
       from clean `cacf4547c7` with fresh SBOM/`assemble_release_assets.sh`
       PASS and `SMOKE_OK` (`docs/release/release-artifact-validation.md`
-      §14). Local macOS/Linux evidence still leaves upload, hosted
-      dry-run/release, native-x86_64 host smoke, and Developer ID
-      signing/notarization pending.
+      §14). W263 then audited the unpacked W262 `linux-aarch64` tarball and
+      fixed minimal standalone payload blockers (packaged share fallback,
+      `mawk` portability, HA unit `Documentation=`, explicit repo-only SKIP for
+      source-dependent Python tests, explicit live-drill artifact dir; 29/29
+      packaged shell suites PASS, `test_build_release.sh` 93/0; no tarball
+      rebuild, so W261/W262 artifacts retain pre-W263 payloads;
+      `docs/release/release-artifact-validation.md` §15). Local macOS/Linux
+      evidence still leaves upload, hosted dry-run/release, native-x86_64 host
+      smoke, and Developer ID signing/notarization pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit

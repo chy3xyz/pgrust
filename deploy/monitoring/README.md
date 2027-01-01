@@ -845,7 +845,7 @@ bash scripts/ops/test_observability_live_drill.sh
 deploy/monitoring/live_observability_drill.sh --check
 deploy/monitoring/live_observability_drill.sh --dry-run
 deploy/monitoring/live_observability_drill.sh \
-  --artifact-dir "${PGRUST_ARTIFACT_DIR:-/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64}" \
+  --artifact-dir "${PGRUST_ARTIFACT_DIR:-/path/to/pgrust-release-artifacts}" \
   --evidence-dir /tmp/pgrust-observability-evidence --observe-seconds 10
 
 # Alert unit tests (all 41 rules, firing cases + healthy baseline)

@@ -5692,3 +5692,59 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   RTO/RPO, power-loss/fsync/EIO/ENOSPC, active/72h soak, external audit, or HA;
   pgrust remains `v0.4-beta`, `production_supported=false`, not recommended for
   production, with G0/G1/G2/G4 gates open.
+
+## W263 update: packaged operator-payload standalone audit + minimal fixes (2026-12-31)
+
+- **Delivered / run:** extracted the W262 `pgrust-0.4-beta-linux-aarch64.tar.gz`
+  tarball under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w263-audit/` and
+  ran packaged `scripts/ops/test_*.sh` suites plus Python contract checks in
+  the digest-pinned arm64 Debian 12 builder (`--network none
+  --platform linux/arm64`, read-only mount, non-root `tester`, Debian `mawk
+  1.3.4`). Baseline (28/30 shell suites PASS): `test_preflight_upgrade.sh`
+  failed because no-hint share resolution checked only repo
+  `crates/bin/initdb/share` and missed packaged `bin/share`;
+  `test_wal_archive_crypt.sh` failed on `mawk`'s unsupported ERE interval
+  `{64}`; source-tree-dependent Python checks failed in the unpacked tree; HA
+  unit `Documentation=` cited unpackaged `docs/production/`; the live
+  observability drill had a host-specific default artifact directory.
+- **Fixes (payload counts unchanged: 124 files = 74 `scripts/ops` + 43
+  `deploy` + 7 `docs/runbooks`):** `scripts/ops/preflight_upgrade.sh` default
+  fallback now checks `<root>/bin/share/postgres.bki` before repo share;
+  `scripts/ops/test_preflight_upgrade.sh` selects packaged share and adds a
+  `share-fallback` case; `scripts/ops/test_wal_archive_crypt.sh` uses
+  `length($12) != 64 || $12 !~ /^[0-9a-f]+$/` for POSIX awk;
+  `deploy/ha/pgrust-ha.service`/`deploy/ha/README.md`/
+  `docs/runbooks/ha-production-deployment.md` remove the unpackaged
+  `Documentation=` entry and mark repo-only docs, with
+  `scripts/ha/check_ha_units.sh`/`test_ha_systemd_units.sh` updated to require
+  exactly the packaged runbook; `scripts/ops/test_memory_views.py`,
+  `scripts/ops/test_monitoring_dashboards.py`, and
+  `deploy/monitoring/tests/test_dashboards.py` emit explicit repo-only SKIP
+  (exit 77; JSON `status: SKIP`; `unittest skipTest`) only when run from a
+  packaged layout (`BUILD_INFO.json` present, `Cargo.toml` absent) missing
+  source inputs while retaining full checks in repository checkouts;
+  `deploy/monitoring/live_observability_drill.sh` requires
+  `--artifact-dir`/`PGRUST_ARTIFACT_DIR` for `--check`/`run` and no longer
+  defaults to a `/Users/...` path (`deploy/monitoring/README.md` example
+  neutralized). `scripts/release/test_build_release.sh` adds packaged
+  assertions and grows **87→93 passed / 0 failed**.
+- **Re-verification on overlaid unpacked tree, same builder:** **29/29**
+  packaged `scripts/ops/test_*.sh` suites PASS (30th file
+  `test_offsite_worm_fixture_provider.sh` is a fixture provider helper);
+  `test_wal_archive_crypt.sh` **182 passed / 0 failed**;
+  `test_preflight_upgrade.sh` passes including `share-fallback`;
+  `test_single_node_preflight.sh` **238 passed / 0 failed**; packaged
+  `test_memory_views.py` SKIP exit 77; `test_monitoring_dashboards.py --json`
+  SKIP exit 77 and `--self-test` **10 passed / 0 failed**; packaged
+  `deploy/monitoring/tests` unittest **17 tests OK (skipped=1)**. Local repo
+  checks keep full results (`memory-views contract: OK` 103 checks; monitoring
+  contract PASS; `test_observability_live_drill.sh` 13/0;
+  `test_build_release.sh` 93/0; script-lint/doc-paths/security-ratchet PASS).
+  Log `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w263-verify/container-standalone.log`.
+- **Not proven / still open:** audit/fixture work only — no tarball rebuild, so
+  W261/W262 artifacts retain pre-W263 payload files; no upload/tag/release/
+  hosted CI/signing; official PostgreSQL 18 tools, `docs/production/`,
+  `scripts/replication/`, `scripts/ci/`, `crates/` remain unpackaged and some
+  helpers/tests still require a repository checkout; no new production, HA,
+  power-loss, soak, or data-safety evidence; pgrust stays `v0.4-beta`,
+  `production_supported=false`, G0/G1/G2/G4 gates open.

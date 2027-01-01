@@ -163,9 +163,14 @@ Binaries (all version checks only run `--version`/`-V`):
                             --current-pgrust-bin/--pg-bin. Preflight does not
                             decode WAL.
   --share-dir DIR           pgrust share directory containing postgres.bki and
-                            extension/*.control (or PGRUST_PGSHAREDIR).
+                            extension/*.control (or PGRUST_PGSHAREDIR). When
+                            omitted, auto-detects beside --pgrust-bin/
+                            --current-pgrust-bin/--pg-bin or from a packaged
+                            tarball's <root>/bin/share, or a source checkout's
+                            crates/bin/initdb/share.
   --extension-dir DIR       Directory containing extension *.control files
-                            (default: SHARE_DIR/extension, else in-tree source
+                            (default: SHARE_DIR/extension, else packaged
+                            share extension controls, else in-tree source
                             control files if run from a repository checkout).
 
 Online read-only SQL checks (optional; skipped/offline if unreachable):
@@ -1081,8 +1086,11 @@ else
     elif [ -n "$SHARE_BIN_HINT" ]; then
         record "share.tree" FAIL "share/postgres.bki not found beside $SHARE_BIN_HINT (looked in <bin>/share, <bin>/../share, <bin>/../share/postgresql); set --share-dir or PGRUST_PGSHAREDIR"
     else
-        # Repository checkout fallback.
-        if [ -f "$SCRIPT_DIR/../../crates/bin/initdb/share/postgres.bki" ]; then
+        # Unpacked release tarball (bin/share) or source checkout fallback.
+        if [ -f "$SCRIPT_DIR/../../bin/share/postgres.bki" ]; then
+            FOUND_SHARE_DIR=$(cd "$SCRIPT_DIR/../../bin/share" && pwd -P)
+            record "share.tree" PASS "packaged share directory: $FOUND_SHARE_DIR (postgres.bki present)"
+        elif [ -f "$SCRIPT_DIR/../../crates/bin/initdb/share/postgres.bki" ]; then
             FOUND_SHARE_DIR=$(cd "$SCRIPT_DIR/../../crates/bin/initdb/share" && pwd -P)
             record "share.tree" PASS "in-tree source share directory: $FOUND_SHARE_DIR (not an installed release share tree)"
         else

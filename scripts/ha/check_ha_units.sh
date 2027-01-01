@@ -266,10 +266,12 @@ if "Documentation" not in u.get("Unit", {}):
 docs = u["Unit"]["Documentation"]
 for required in (
     "file:/opt/pgrust/docs/runbooks/ha-production-deployment.md",
-    "file:/opt/pgrust/docs/production/etcd-ha-supervisor.md",
 ):
     if required not in docs:
         fail("unit file Documentation= must contain %s" % required)
+for doc in docs:
+    if isinstance(doc, str) and "/docs/production/" in doc:
+        fail("unit file Documentation= must not reference repo-only docs/production: %s" % doc)
 unit_contains(u, "Unit", "After", "network-online.target", "unit file")
 unit_contains(u, "Unit", "After", "pgrust.service", "unit file")
 unit_contains(u, "Unit", "Wants", "network-online.target", "unit file")

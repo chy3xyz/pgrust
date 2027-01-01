@@ -188,10 +188,17 @@ What exists in this checkout:
   `"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"`.
   This makes the packaged `scripts/ops/single_node_preflight.sh` resolve the
   tarball's `deploy/` by default (`SCRIPT_DIR/../..`). Official PostgreSQL 18
-  tools are still **not** bundled, and some packaged `scripts/ops` helpers
-  still expect repo-only paths (`scripts/replication`, `scripts/ci`,
-  `crates/`, `docs/production`) so they are not all standalone from the
-  tarball. `scripts/release/smoke_release_tarball.sh`, both inline smoke steps
+  tools are still **not** bundled, and some helpers/tests still expect
+  repo-only paths (`scripts/replication`, `scripts/ci`, `crates/`,
+  `docs/production`). W263 audited an unpacked W262 tarball and fixed the
+  minimal standalone blockers: packaged `bin/share` fallback in
+  `preflight_upgrade.sh`, `mawk`-compatible `test_wal_archive_crypt.sh`,
+  packaged-runbook-only HA unit `Documentation=`, explicit repo-only SKIP
+  (exit 77 / `skipTest`) for source-dependent Python contract tests, and
+  explicit artifact-dir requirement for `live_observability_drill.sh`; all 29
+  packaged `scripts/ops/test_*.sh` suites pass in Debian 12 with `--network
+  none` (see [`release-artifact-validation.md`](release-artifact-validation.md)
+  §15). `scripts/release/smoke_release_tarball.sh`, both inline smoke steps
   in `.github/workflows/release.yml`, and
   `scripts/release/assemble_release_assets.sh` were updated to require the new
   layout/payload (assembly also validates `payload_dirs` in `BUILD_INFO.json`);
@@ -650,6 +657,30 @@ detail in [`release-artifact-validation.md`](release-artifact-validation.md)
 §14. Limits: local Docker on an arm64 host (x86_64 emulated, target caches
 seeded), no upload/tag/release/hosted run, official PG18 tools not bundled.
 
+W263 packaged-payload standalone audit (2026-12-31, no hosted dispatch):
+extracted the W262 `linux-aarch64` tarball and ran the packaged shell/Python
+tests in the `--network none` arm64 Debian 12 builder as non-root `tester`.
+Pre-fix 28/30 shell suites passed; `test_preflight_upgrade.sh` missed the
+packaged `bin/share` fallback and `test_wal_archive_crypt.sh` failed under
+Debian `mawk` (`{64}` interval). Minimal payload fixes (no file-count change:
+still 124 payload files) added `<root>/bin/share` fallback (with a new
+`share-fallback` test case), POSIX/mawk 64-hex check, packaged-only HA unit
+`Documentation=`, explicit repo-only SKIP (exit 77 / `skipTest`) for
+`test_memory_views.py`, `test_monitoring_dashboards.py`, and one
+`deploy/monitoring/tests/test_dashboards.py` case when the tarball lacks
+source trees, and `--artifact-dir`/`PGRUST_ARTIFACT_DIR` requirement in
+`live_observability_drill.sh` (no `/Users/` default). Re-verification on the
+overlaid unpack tree: 29/29 packaged `test_*.sh` suites PASS
+(`test_wal_archive_crypt.sh` 182/0, `test_single_node_preflight.sh` 238/0,
+`test_preflight_upgrade.sh` with `share-fallback` PASS),
+`test_memory_views.py` exit 77 SKIP, `test_monitoring_dashboards.py --json`
+SKIP exit 77 / `--self-test` 10/0, packaged monitoring unittest 17 tests
+`OK (skipped=1)`. `scripts/release/test_build_release.sh` now **93 passed /
+0 failed** and asserts these packaged behaviors using the fixture tarball.
+Limits: no tarball rebuild, so W261/W262 artifacts retain pre-W263 payloads;
+full detail in [`release-artifact-validation.md`](release-artifact-validation.md)
+§15.
+
 ## 5. Artifact matrix
 
 Baseline workflow matrix (`.github/workflows/release.yml`):
@@ -690,8 +721,11 @@ Payload directories are mode 0755, executable payload files 0755, and other
 payload files 0644; payload symlinks or missing required
 preflight/systemd/backup/runbook files fail packaging. `docs/production/`,
 `scripts/replication/`, `scripts/ci/`, `crates/`, and official PostgreSQL 18
-tools are **not** packaged; some `scripts/ops` helpers still reference those
-repo-only paths and are not all standalone from an unpacked tarball.
+tools are **not** packaged; some helpers still reference those repo-only
+paths and are not all standalone from an unpacked tarball (W263 fixed the
+payload audit blockers for the packaged shell test subset and added explicit
+repo-only SKIP semantics for Python contract tests; see §15 of
+[`release-artifact-validation.md`](release-artifact-validation.md)).
 
 Binary contract: `postgres` (crate `main_main`, bin `postgres`), `initdb`
 (crate/bin `initdb`), `psql` (crate/bin `psql`, the Rust client port),

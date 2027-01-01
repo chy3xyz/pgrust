@@ -24,6 +24,13 @@ Run:
   python3 scripts/ops/test_monitoring_dashboards.py
   python3 scripts/ops/test_monitoring_dashboards.py --self-test
   python3 scripts/ops/test_monitoring_dashboards.py --json
+
+When run from an unpacked release tarball (BUILD_INFO.json at the root, no
+Cargo.toml), the native Rust metric source
+(crates/backend/postmaster/instaux/src/metrics.rs) is absent by design: normal
+validation emits an explicit repo-only SKIP (exit 77, JSON status SKIP with
+--json), while --self-test still runs offline against the packaged dashboard.
+In a source checkout, missing inputs remain a hard failure (exit 1).
 """
 
 from __future__ import annotations
@@ -41,6 +48,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MONITORING = ROOT / "deploy" / "monitoring"
 DASHBOARD_DIR = MONITORING / "dashboards"
 DEFAULT_DASHBOARD = DASHBOARD_DIR / "pgrust-overview.json"
+NATIVE_METRICS_RS = ROOT / "crates" / "backend" / "postmaster" / "instaux" / "src" / "metrics.rs"
+REPO_ONLY_INPUTS = (NATIVE_METRICS_RS,)
 
 # Explicit contract checklists. The parser derives the live sets from source;
 # equality against these lists makes source/parser drift fail closed instead
@@ -351,6 +360,14 @@ def parse_watcher_metrics(path: Path) -> set[str]:
         names.add(prefix + "_last_exit_code")
         names.add(prefix + "_last_success_timestamp_seconds")
     return {name for name in names if not name.endswith("_")}
+
+
+def is_packaged_tarball() -> bool:
+    return (ROOT / "BUILD_INFO.json").is_file() and not (ROOT / "Cargo.toml").is_file()
+
+
+def missing_repo_only_inputs() -> list[str]:
+    return [str(path.relative_to(ROOT)) for path in REPO_ONLY_INPUTS if not path.is_file()]
 
 
 def build_contract(monitoring: Path = MONITORING, root: Path = ROOT) -> dict:
@@ -866,6 +883,34 @@ def main(argv=None) -> int:
 
     if args.self_test:
         return run_self_test()
+
+    missing = missing_repo_only_inputs()
+    if missing:
+        if is_packaged_tarball():
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "SKIP",
+                            "reason": "repo-only native metric source absent from packaged tarball",
+                            "missing": missing,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print(
+                    "monitoring dashboards: SKIP (repo-only native metric source absent "
+                    "from packaged tarball: %s; run --self-test for the packaged "
+                    "fail-closed mutation check)" % ", ".join(missing)
+                )
+            return 77
+        print(
+            "FAIL: metric contract: missing repo-only input(s): %s" % ", ".join(missing),
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         contract = build_contract()

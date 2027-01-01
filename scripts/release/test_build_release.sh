@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # test_build_release.sh — offline fixture tests for scripts/release/build_release.sh.
 #
-# W260 coverage: packages a temporary fixture git repo whose operator payload
-# is copied from this checkout's deploy/, docs/runbooks/ and scripts/ops/, then
-# verifies tarball layout, BUILD_INFO.json, SHA256SUMS, file/directory modes,
-# packaged preflight --help/default deploy-dir resolution, absence of official
-# PostgreSQL 18 client/backup tools, byte-identical rerun, and fail-closed
-# missing-payload/symlink rejection. No network, no compiled pgrust binaries,
-# no host PG18 installation, and no writes to the repository.
+# W260/W263 coverage: packages a temporary fixture git repo whose operator
+# payload is copied from this checkout's deploy/, docs/runbooks/ and
+# scripts/ops/, then verifies tarball layout, BUILD_INFO.json, SHA256SUMS,
+# file/directory modes, packaged preflight --help/default deploy-dir
+# resolution, packaged upgrade-preflight tests with tarball bin/share
+# fallback, HA unit Documentation= only referencing the packaged runbook,
+# explicit repo-only SKIP behavior for packaged Python contract tests, absence
+# of official PostgreSQL 18 client/backup tools, byte-identical rerun, and
+# fail-closed missing-payload/symlink rejection. No network, no compiled
+# pgrust binaries, no host PG18 installation, and no writes to the repository.
 #
 # Usage: scripts/release/test_build_release.sh [--help]
 # Exit status: 0 all tests passed, 1 failure, 2 usage error.
@@ -374,6 +377,74 @@ if grep -Fq '"tool": "single_node_preflight.sh"' "$TMP/preflight.json" \
 else
     bad "packaged preflight JSON did not resolve/pass tarball deploy checks"
     sed -n '1,30p' "$TMP/preflight.json" >&2
+fi
+
+# 6b. W263 packaged standalone assertions: HA unit Documentation= points only
+#     at the packaged runbook, packaged preflight tests resolve tarball
+#     <root>/bin/share without a repo, and packaged repo-only Python contract
+#     tests skip explicitly instead of failing on absent source trees.
+unit_docs="$(grep -c '^Documentation=' "$TOP/deploy/ha/pgrust-ha.service" || true)"
+unit_doc_lines="$(grep '^Documentation=' "$TOP/deploy/ha/pgrust-ha.service" || true)"
+if [ "$unit_docs" = "1" ] \
+    && [ "$unit_doc_lines" = "Documentation=file:/opt/pgrust/docs/runbooks/ha-production-deployment.md" ]; then
+    ok "packaged HA unit Documentation only references packaged runbook"
+else
+    bad "packaged HA unit Documentation references unpackaged docs"
+    grep -n 'Documentation=' "$TOP/deploy/ha/pgrust-ha.service" >&2 || true
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    pkg_pre_rc=0
+    pkg_pre_out="$(env -u PGRUST_BIN -u CURRENT_PGRUST_BIN -u PGRUST_PGSHAREDIR \
+        bash "$TOP/scripts/ops/test_preflight_upgrade.sh" 2>&1)" || pkg_pre_rc=$?
+    if [ "$pkg_pre_rc" -eq 0 ] \
+        && grep -q '^test_preflight_upgrade.sh: all preflight ' <<<"$pkg_pre_out" \
+        && grep -q 'PASS case=share-fallback share=.*/bin/share ' <<<"$pkg_pre_out"; then
+        ok "packaged test_preflight_upgrade.sh passes using tarball bin/share fallback"
+    else
+        bad "packaged test_preflight_upgrade.sh failed or did not resolve tarball bin/share (rc=$pkg_pre_rc)"
+        printf '%s\n' "$pkg_pre_out" >&2
+    fi
+
+    mem_rc=0
+    mem_out="$(python3 "$TOP/scripts/ops/test_memory_views.py" 2>&1)" || mem_rc=$?
+    if [ "$mem_rc" -eq 77 ] \
+        && grep -q '^memory-views contract: SKIP (repo-only source inputs absent from packaged tarball:' <<<"$mem_out"; then
+        ok "packaged test_memory_views.py skips explicitly as repo-only (exit 77)"
+    else
+        bad "packaged test_memory_views.py expected repo-only SKIP exit 77, got rc=$mem_rc"
+        printf '%s\n' "$mem_out" >&2
+    fi
+
+    dash_rc=0
+    dash_out="$(python3 "$TOP/scripts/ops/test_monitoring_dashboards.py" --json 2>&1)" || dash_rc=$?
+    if [ "$dash_rc" -eq 77 ] \
+        && grep -Fq '"status": "SKIP"' <<<"$dash_out" \
+        && grep -Fq 'repo-only native metric source absent from packaged tarball' <<<"$dash_out"; then
+        ok "packaged test_monitoring_dashboards.py --json reports repo-only SKIP (exit 77)"
+    else
+        bad "packaged test_monitoring_dashboards.py --json expected SKIP exit 77, got rc=$dash_rc"
+        printf '%s\n' "$dash_out" >&2
+    fi
+
+    if dash_self="$(python3 "$TOP/scripts/ops/test_monitoring_dashboards.py" --self-test 2>&1)" \
+        && grep -Eq '^monitoring dashboards self-test: [0-9]+ passed, 0 failed$' <<<"$dash_self"; then
+        ok "packaged test_monitoring_dashboards.py --self-test passes"
+    else
+        bad "packaged test_monitoring_dashboards.py --self-test failed"
+        printf '%s\n' "${dash_self:-}" >&2
+    fi
+
+    unit_rc=0
+    unit_out="$(cd "$TOP" && python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v 2>&1)" || unit_rc=$?
+    if [ "$unit_rc" -eq 0 ] && grep -q '^OK (skipped=1)$' <<<"$unit_out"; then
+        ok "packaged deploy/monitoring unittest suite passes with repo-only dashboard test skipped"
+    else
+        bad "packaged deploy/monitoring unittest suite failed or skip count changed (rc=$unit_rc)"
+        printf '%s\n' "$unit_out" >&2
+    fi
+else
+    printf 'SKIP: python3 unavailable; packaged Python standalone checks not run\n'
 fi
 
 # 7. Repeated packaging is byte-identical for identical inputs.

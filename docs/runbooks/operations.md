@@ -1006,13 +1006,27 @@ to stage `scripts/ops/`, `deploy/`, and `docs/runbooks/` in release tarballs
 `scripts/ops/single_node_preflight.sh` invoked from an unpacked tarball
 resolves that tarball's `deploy/` by default (`--deploy-dir` still overrides).
 Release tarballs still do **not** ship official PostgreSQL 18 backup/restore/
-client tools; install official PG18 separately and pass `--pg-bin`. Some
-packaged `scripts/ops` helpers/tests reference repo-only paths
-(`scripts/replication`, `scripts/ci`, `crates/`, `docs/production`) and are not
-all standalone from the tarball. W261 and W262 rebuilt and live-smoked real
-W260-layout tarballs locally on macOS arm64 and on Linux aarch64/x86_64
-respectively (`docs/release/release-artifact-validation.md` §13–§14); prebuilt
+client tools; install official PG18 separately and pass `--pg-bin`. W261 and
+W262 rebuilt and live-smoked real W260-layout tarballs locally on macOS arm64
+and on Linux aarch64/x86_64 respectively
+(`docs/release/release-artifact-validation.md` §13–§14); prebuilt
 W157/W160/W166 tarballs still predate the payload, and no upload/hosted run
-occurred. Passing preflight is a
-prerequisite check, not production certification; pgrust remains `v0.4-beta`
-and not recommended for production.
+occurred. W263 audited an unpacked W262 tarball for standalone use
+(`docs/release/release-artifact-validation.md` §15): all 29 packaged
+`scripts/ops/test_*.sh` suites pass under Debian 12 (`mawk`), including
+`test_preflight_upgrade.sh` (share fallback now checks `<root>/bin/share` before
+repo shares) and `test_wal_archive_crypt.sh` (POSIX/mawk-compatible 64-hex
+check); `deploy/ha/pgrust-ha.service` `Documentation=` references only the
+packaged runbook; `deploy/monitoring/live_observability_drill.sh` requires
+`--artifact-dir` or `PGRUST_ARTIFACT_DIR` for `--check`/`run` (no host-specific
+default). Repo-only Python contract helpers (`scripts/ops/test_memory_views.py`,
+`scripts/ops/test_monitoring_dashboards.py`, and one
+`deploy/monitoring/tests/test_dashboards.py` case) emit explicit repo-only
+SKIP/exit 77 (or `unittest` skip) when run from an unpacked tarball where
+`docs/production/`, `scripts/replication/`, `scripts/ci/`, and `crates/` are
+absent; they remain full checks in a repository checkout. Helpers/tests that
+still consume those repo-only paths are not all standalone from the tarball.
+W263 changed no package payload counts; the W261/W262 tarballs retain their
+pre-W263 payload files until rebuilt. Passing preflight is a prerequisite
+check, not production certification; pgrust remains `v0.4-beta` and not
+recommended for production.

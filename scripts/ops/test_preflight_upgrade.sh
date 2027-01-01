@@ -9,7 +9,11 @@ SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT_DIR=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 PREFLIGHT="$SCRIPT_DIR/preflight_upgrade.sh"
-SHARE_DIR="$ROOT_DIR/crates/bin/initdb/share"
+if [ -f "$ROOT_DIR/bin/share/postgres.bki" ]; then
+    SHARE_DIR="$ROOT_DIR/bin/share"
+else
+    SHARE_DIR="$ROOT_DIR/crates/bin/initdb/share"
+fi
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "$SCRIPT_NAME: python3 is required for JSON/control-file fixtures" >&2
@@ -241,6 +245,47 @@ PY
 make_datadir "$TMPROOT/valid.datadir"
 write_valid_marker "$TMPROOT/valid.datadir/PGRUST_FORMAT"
 run_case valid PASS valid 0
+
+# Without --share-dir/--pgrust-bin, packaged and source checkouts must resolve
+# their own share tree (packaged tarball <root>/bin/share or source
+# crates/bin/initdb/share) and load its extension controls.
+make_datadir "$TMPROOT/share-fallback.datadir"
+write_valid_marker "$TMPROOT/share-fallback.datadir/PGRUST_FORMAT"
+set +e
+env -u PGRUST_BIN -u CURRENT_PGRUST_BIN -u PGRUST_PGSHAREDIR \
+    "$PREFLIGHT" \
+    --data-dir "$TMPROOT/share-fallback.datadir" \
+    --pg-bin "$PG_BIN" \
+    --offline --min-free-mb 0 --json > "$TMPROOT/share-fallback.json" \
+    2> "$TMPROOT/share-fallback.err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo "$SCRIPT_NAME: FAIL case=share-fallback exit=$rc expected=0" >&2
+    cat "$TMPROOT/share-fallback.err" >&2
+    cat "$TMPROOT/share-fallback.json" >&2
+    exit 1
+fi
+python3 - "$TMPROOT/share-fallback.json" "$SHARE_DIR" <<'PY'
+import json
+import os
+import sys
+
+path, share_dir = sys.argv[1:3]
+with open(path, encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+tree = checks.get("share.tree")
+if not tree or tree["status"] != "PASS":
+    raise SystemExit(f"share-fallback: share.tree != PASS: {tree}")
+got = data["metadata"].get("share_dir", "")
+if not got or os.path.realpath(got) != os.path.realpath(share_dir):
+    raise SystemExit(f"share-fallback: metadata.share_dir {got!r} != {share_dir!r}")
+ext = checks.get("share.extensions")
+if not ext or ext["status"] != "PASS":
+    raise SystemExit(f"share-fallback: share.extensions != PASS: {ext}")
+PY
+printf 'PASS case=share-fallback share=%s exit=%s\n' "$SHARE_DIR" "$rc"
 
 make_datadir "$TMPROOT/legacy-absent.datadir"
 run_case legacy-absent WARN legacy-absent 0
@@ -638,4 +683,4 @@ if "no v0.3 pgrcolumnar V1_MAGIC main-fork segment found among 1 base/* files sc
 PY
 printf 'PASS case=scan-v03-negative hits=0 PASS exit=0\n'
 
-echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC/scan-v03/legacy-current tests passed (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled + 2 legacy-current + 2 scan-v03 cases)"
+echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC/scan-v03/legacy-current tests passed (7 marker + 1 share-fallback + 7 CRC + 2 optional-tool failure + 1 checksum-disabled + 2 legacy-current + 2 scan-v03 cases)"

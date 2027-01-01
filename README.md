@@ -1054,6 +1054,29 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   tarballs predate W260; official PostgreSQL 18 tools, `docs/production/`,
   and repo-only trees still are not packaged; pgrust remains `v0.4-beta` and
   not production recommended.
+- Packaged operator-payload standalone audit (W263): extracted the W262
+  `linux-aarch64` tarball and audited the W260 payload in a `--network none`
+  Debian 12 builder as non-root. Fixed minimal standalone blockers without
+  changing payload counts (still 124 files: 74 `scripts/ops` + 43 `deploy` + 7
+  `docs/runbooks`): `preflight_upgrade.sh` no-hint share fallback now checks
+  packaged `<root>/bin/share` before repo share (new `share-fallback` case);
+  `test_wal_archive_crypt.sh` uses a `mawk`-compatible 64-hex check (182/0);
+  `deploy/ha/pgrust-ha.service` `Documentation=` references only the packaged
+  runbook; repo-only Python contract tests (`test_memory_views.py`,
+  `test_monitoring_dashboards.py`, one `deploy/monitoring/tests/test_dashboards.py`
+  case) emit explicit SKIP (exit 77/`skipTest`) in a packaged layout while
+  repo checkouts keep full checks; `live_observability_drill.sh` requires
+  `--artifact-dir`/`PGRUST_ARTIFACT_DIR` for `--check`/`run`. Re-verification:
+  29/29 packaged shell test suites PASS (`test_single_node_preflight.sh`
+  238/0, `test_observability_live_drill.sh` 13/0), packaged Python SKIP
+  semantics + `--self-test` 10/0 + monitoring unittest `OK (skipped=1)`;
+  `scripts/release/test_build_release.sh` extended **87→93 passed / 0 failed**
+  with packaged standalone assertions. Details:
+  `docs/release/release-artifact-validation.md` §15. **Limits:** no tarball
+  rebuild (W261/W262 artifacts retain pre-W263 payload), no upload/tag/hosted
+  run or signing; official PG18 tools, `docs/production/`,
+  `scripts/replication/`, `scripts/ci/`, `crates/` still unpackaged and some
+  helpers remain repo-only.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
