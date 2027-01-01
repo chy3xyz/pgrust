@@ -1673,3 +1673,39 @@ some helpers/tests still require a repository checkout; preflight/smoke/
 payload audit do not prove online encoding, backup/restore/PITR RTO/RPO,
 power-loss/fsync, active/72h soak, external audit, or HA; pgrust remains
 `v0.4-beta`, `production_supported=false`, not recommended for production.
+
+## 17. W265 live single-node systemd drill on the W264 tarball + preflight overlay (2027-01-01)
+
+W265 did **not** rebuild or re-upload any release tarball; the W261/W262 and
+W264 artifacts remain historical records. The W264 Linux aarch64 tarball
+(36,740,222 B, SHA-256
+`46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`,
+`build 755441d`, payload 124 files = 74 `scripts/ops` + 43 `deploy` + 7
+`docs/runbooks`) therefore contains the **pre-W265 payload** and is not
+claimed to include W265 changes (updated `scripts/ops/single_node_preflight.sh`
+`--online` + `PG_VERSION=18` expectation, updated packaged runbooks/tests).
+
+W265's repo-only `scripts/ci/single_node_systemd_drill.sh` ran in a disposable
+privileged arm64 Debian 13 container (systemd 257.13 PID1, `--network none`,
+official PG 18.7 tools at `/usr/lib/postgresql/18/bin`) using that W264
+aarch64 tarball plus the W265 worktree `scripts/ops/single_node_preflight.sh`
+supplied via `--preflight-script` (recorded in `report.json` metadata
+`preflight_script_overlay` vs `installed_preflight`) and `--replace-install`
+(the base image carried a W238 fixture `/opt/pgrust`). Result **18 PASS / 0
+FAIL**: offline preflight strict 37/0/0; systemd start 222 ms; online
+preflight 45 PASS / 1 expected WARN (`data_dir.running`) / 0 FAIL with 9/9
+`online.*` checks; heap + pgrcolumnar 42/903 and 1000/1001000; official PG18
+logical backup 6,179 B (139 ms, mode 0600) + native PG18 `restore_drill.sh`
+`RESTORE_DRILL_OK` (3,871 ms, tables=2); `kill -9` crash restart 5,709 ms
+(`NRestarts=1`); stop/start 39 ms + 224 ms; `pg_checksums --check` 1,257
+files / 3,838 blocks / 5 columnar / 0 bad / data checksum version 1. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w265-single-node-live/`
+(`artifacts/pgrust-single-node-drill/report.json`, `logs/`, `run-env.txt`).
+Payload file counts in the repository remain 124 (74/43/7); a future tarball
+rebuild would include the W265 preflight/runbook content, but none was
+performed here. Limits: one local privileged arm64 container run
+(not a real host/VM, x86_64, or hosted CI); repo-only drill not packaged;
+native PG18 logical restore only (not pgrust, no PITR/WAL
+archiving/encryption/offsite, no production RPO/RTO claim); small fixture, no
+power-loss/fsync, workload/soak, HA/fencing, signing/notarization, external
+audit, or production readiness proof.

@@ -990,17 +990,51 @@ writes files, never sources or executes an env file, and never reads
 table/WAL/catalog file contents. `--backup-env` is parsed line-by-line and
 only file/secret ownership+mode metadata is checked (secret values and file
 contents are never printed); active secret-value keys such as `PGPASSWORD`
-fail. `--data-dir` checks metadata only (`PG_VERSION`, `PGRUST_FORMAT`
-markers, `global/pg_control` presence, signal files, active
-`pgrust.ha_lease_file`); omit either optional input to receive a WARN, which
-`--strict` turns into exit 1. `--json` emits a single machine-readable
-document; `--help` requires no host environment. Exit codes: `0` no FAIL (no
-WARN under `--strict`), `1` FAIL or strict WARN, `2` usage error.
+fail. `--data-dir` checks metadata only (`PG_VERSION` major marker `18`,
+`PGRUST_FORMAT` markers including `pg_compat_version=18.6`,
+`global/pg_control` presence, signal files, active `pgrust.ha_lease_file`);
+omit either optional input to receive a WARN, which `--strict` turns into
+exit 1. `--json` emits a single machine-readable document; `--help` requires
+no host environment. Exit codes: `0` no FAIL (no WARN under `--strict`), `1`
+FAIL or strict WARN, `2` usage error.
 
-The preflight does **not** prove online server encoding (UTF8-only; verify
-with `psql` and `scripts/ops/preflight_upgrade.sh`), backup/restore/PITR
-success or RTO/RPO, fsync/power-loss behavior, soak/OLTP results, audit/
-signing, or HA/fencing readiness. W260 updates `scripts/release/build_release.sh`
+**W265 `--online` read-only live check (opt-in):** adds one `psql -X -w -A
+-t -F '|' -v ON_ERROR_STOP=1` read-only `SELECT` batch via the official
+PostgreSQL 18 `psql` from `--pg-bin` (default host `/run/pgrust`, port 5432,
+user `postgres`, db `postgres`; override with `$PGHOST`/`$PGPORT`/`$PGUSER`/
+`$PGDATABASE` or `--online-host/-port/-user/-db`; never accepts a password on
+the command line and never prints credentials) and records nine `online.*`
+checks: connection, `version()` contains `PostgreSQL 18.6` + `pgrust
+0.4-beta`, `server_version=18.6`/`server_version_num=180006`,
+`server_encoding=UTF8` with zero non-UTF8 databases, `data_checksums=on`,
+`pg_is_in_recovery()=false`, `io_method=sync`, `max_stack_depth=60000` or
+`60000kB`, and `pgrust.ha_lease_file` unset. Example after the service is
+running as the `postgres` service account:
+
+```bash
+runuser -u postgres -- /opt/pgrust/scripts/ops/single_node_preflight.sh \
+  --pgrust-dir /opt/pgrust \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --backup-env /etc/pgrust/backup.env \
+  --data-dir /var/lib/pgrust \
+  --expected-owner postgres \
+  --online
+```
+
+While the server runs with `--data-dir`, the only expected WARN is
+`data_dir.running` (`postmaster.pid` present), so an online run uses normal
+(non-`--strict`) exit status. **W265 correction:** pgrust `initdb` writes the
+major-version marker `18` to `PG_VERSION` (not `18.6`; the 18.6 compatibility
+version is in `PGRUST_FORMAT` `pg_compat_version=18.6`), matching
+`scripts/ops/preflight_upgrade.sh`'s `EXPECTED_PG_VERSION_FILE_MAJOR=18`;
+W259's preflight/docs previously expected `18.6` and W265 fixes that check
+and its tests.
+
+The preflight does **not** prove backup/restore/PITR success or RTO/RPO,
+extension/table behavior, fsync/power-loss behavior, soak/OLTP results,
+audit/signing, or HA/fencing readiness. Offline mode cannot verify server
+encoding; `--online` verifies only the live baseline above (or use
+`scripts/ops/preflight_upgrade.sh` for online upgrade checks). W260 updates `scripts/release/build_release.sh`
 to stage `scripts/ops/`, `deploy/`, and `docs/runbooks/` in release tarballs
 (recorded in `BUILD_INFO.json` `payload_dirs`/layout), so
 `scripts/ops/single_node_preflight.sh` invoked from an unpacked tarball
@@ -1037,3 +1071,35 @@ audit helper full 41/0 Linux aarch64, 41/0 Linux x86_64 emulated, static
 12/0 macOS). Passing preflight is a prerequisite check, not production
 certification; pgrust remains `v0.4-beta` and not recommended for
 production.
+
+**W265 live systemd drill (repo-only, disposable container):** the repo-only
+`scripts/ci/single_node_systemd_drill.sh` (offline test
+`scripts/ci/test_single_node_systemd_drill.sh` 74/0, wired into `verify-all.sh
+--lane script-dry-runs`) executed the deployment shape above end-to-end
+inside a privileged arm64 Debian 13 container with real systemd 257.13 PID1
+(`--network none`, Docker marker): W264 Linux aarch64 tarball (SHA-256
+`46c968b9873dfc7a6fb9e48febe4d5498c7d91b52bb01482d142bac5e8dc2ac0`, `build
+755441d`) plus a W265 preflight overlay via `--preflight-script` and
+`--replace-install` (the base image had a W238 fixture tree), with official
+PostgreSQL 18.7 tools at `/usr/lib/postgresql/18/bin`. Result **18 PASS / 0
+FAIL**: install to `/opt/pgrust`, `postgres` uid 999, PGDATA
+0700, pgrust `initdb` (`PG_VERSION=18`, `PGRUST_FORMAT pg_compat_version=18.6`,
+data checksums on), unit/env install (`systemd-analyze verify` ok), offline
+preflight strict 37 PASS/0 WARN/0 FAIL, systemd start to SQL-ready 222 ms
+(MainPID 1009; `LimitSTACK=67092480`, `LimitNOFILE=131072`, `TasksMax=65536`,
+`OOMScoreAdjust=-500`, `Restart=on-failure`, `ProtectSystem=strict`), online
+preflight 45 PASS / 1 expected WARN (`data_dir.running`) / 0 FAIL with 9/9
+`online.*` PASS, heap 42 rows + pgrcolumnar 1,000 rows, official PG18
+`backup_logical.sh --encrypt none` (6,179 B, 139 ms, mode 0600), native PG18
+`restore_drill.sh` `RESTORE_DRILL_OK` (3,871 ms, tables=2), SIGHUP reload
+(same MainPID), `kill -9` MainPID crash restart in 5,709 ms (`NRestarts=1`,
+post-backup row persisted `items=43|946`), stop 39 ms + start 224 ms,
+`pg_checksums --check` 1,257 files / 3,838 blocks / 5 columnar / 0 bad.
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w265-single-node-live/`
+(`artifacts/pgrust-single-node-drill/report.json`, `logs/`). **Limits:** one
+local privileged arm64 container run (not a real host/VM, not x86_64/hosted
+CI); the W264 tarball is a pre-W265 payload (W265 preflight was overlaid, so
+W264 tarballs do not contain W265 changes); restore is native PG18 logical
+restore only (not into pgrust; no PITR/WAL archive or production RPO/RTO
+claim); small fixture, no power-loss/fsync, workload/soak, HA/fencing,
+signing, audit, or production-readiness proof.
