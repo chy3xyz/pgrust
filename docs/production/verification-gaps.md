@@ -5919,3 +5919,123 @@ and broker `thread_stacks`/`allocator_retained` gaps remain.
   production readiness. Existing G0/G1/G2/G4 gates stay open; pgrust
   remains `v0.4-beta`, `production_supported=false`, not recommended for
   production; native PostgreSQL 18 remains the source of truth.
+
+## W266 update: rebuilt W265-payload tarballs and overlay-free systemd single-node live drill (2027-01-01)
+
+- **Delivered (tarballs contain W265 payload natively):** built all three
+  release tarballs from clean detached commit
+  `ebf0b68864c88331d75811328118b5e87caf5fa4` (`dirty: false`,
+  `PGRUST_BUILD_ID=ebf0b68`, `source_date_epoch=1798786486` =
+  `2027-01-01T06:54:46Z`, `CARGO_INCREMENTAL=0`, CoW-cloned target caches from
+  W264, `--network none` Linux builders, isolated `CARGO_HOME` so host
+  `~/.cargo` was not used). No script changes were needed before the build;
+  the W266 repository commit only touches repo-only docs, so the 124-file
+  operator payload in the repository stays byte-identical to the tarballs.
+  - macOS arm64: 35,367,295 B, SHA-256
+    `b01583251b1422fb9b79e0707d2d300e68cc7af431d3995c450afc7274499df1`,
+    sidecar `0feefa69eb0680e0919fd64bcb894ae0499a68483b7116a846b407e869b5ee74`,
+    `BUILD_INFO.json` 748 B SHA-256
+    `0f44f546376dddb66a1f073a63ec4f02f86b6b876fcf57852569e3edea092982`
+    (native host `dist` cargo `real 894.31 s`).
+  - Linux aarch64: 36,748,607 B, SHA-256
+    `bbe24693be5219b2736ff8f585992b21cd1bddaa0f26c21399abac2e16cea2d6`,
+    sidecar `b6f84863f64e86c435160a44a461b7b1bf1b9908acd59e4ff27a3798117ec54d`,
+    `BUILD_INFO.json` 755 B SHA-256
+    `cd97e0e8216667a0d9d3e5faf6c74ce976541780d047d3645b575c3327e2f4e5`
+    (Debian 12 builder `--network none`, cargo elapsed 1072 s).
+  - Linux x86_64: 39,598,129 B, SHA-256
+    `1cec903c4db7219e7d548fad24d6cdf189e5493479074d12f89b2a621de8cd65`,
+    sidecar `994484ad4a223edbf6076d03a7c4cec63a9d5502c4d00605de9912bee6e4459`,
+    `BUILD_INFO.json` 753 B SHA-256
+    `0d33f209c376db829f28481c2523a0970d02aed346a4dd16f9c45e1c9943af1b`
+    (`linux/amd64` emulation, cargo elapsed 1358 s). Linux parallel wall
+    1426 s; full build+validation wall 3418 s; all 12 ELF64 binaries max
+    `GLIBC_2.34`; macOS binaries linker ad-hoc signed only.
+  - All three: byte-identical rerun `cmp` OK; 1,056 members, 1,013 files +
+    43 dirs, 1,012 in-tarball `SHA256SUMS` verified, 124 payload files
+    (74 `scripts/ops`, 43 `deploy`, 7 `docs/runbooks`), 876 `bin/share`
+    files, 79 executables, 0 symlinks, 0 wrong-mode entries, 0 official PG18
+    tools; `smoke_release_tarball.sh` PASS `SMOKE_OK` (`build ebf0b68`,
+    banners per target triple); extracted preflight 22 PASS / 2 WARN / 0 FAIL
+    on all three against official PostgreSQL 18.7 (`18.7 (Homebrew)` macOS,
+    `18.7 (Debian 18.7-1.pgdg13+5)` Linux).
+  - W265 payload provenance inside all three trees: blob SHA-256 equals
+    `git show ebf0b68:<path>` for `scripts/ops/single_node_preflight.sh`
+    `7d5738e7f321e14a0485e03c30e5f2b36bd30a306424e494b1da498839b71412`
+    (the same SHA W265 overlaid), `scripts/ops/test_single_node_preflight.sh`
+    `5733c1a807a46523859641b431047721d07f67049a9c97081b0e56844ccc4cde`,
+    `docs/runbooks/operations.md`
+    `57dbf2d545a08f8b64881e08ade7a164ce3d46ad399d7454aa69182523f68514`,
+    `docs/runbooks/backup-restore-pitr.md`
+    `db2cec24320ccf9db2b0efa9349d5ecce16836b9e4a7c89dd0cf4641cd618c5f`;
+    `BUILD_INFO.json` commit `ebf0b68...`, `dirty: false`.
+  - Fresh source SBOM: `pgrust-0.4-beta-source.cdx.json` 1,942,179 B SHA-256
+    `f2f1e9af33b58939f71a96665db2fa861bd00b4cd25c033eab6fbdd3a81a9979`,
+    CycloneDX 1.5, 1,046 components; `Cargo.lock` unchanged SHA-256
+    `34427d437fd92f2ffa01d54748118b32085bae21eef6ecc5233156db03fa109c`
+    (1,162 packages). `assemble_release_assets.sh` + `--verify-only` +
+    `shasum -a 256 -c SHA256SUMS` PASS (`dist-linux/SHA256SUMS` SHA-256
+    `86ceb0b973b2efbb7125d5e2a773fc9242be0cc5258813fbebd72603914a4cf5`,
+    `MANIFEST.txt` 1,148 B SHA-256
+    `af6f9620d0cee82ebbb07074c2ef14c38b0eee686b7dd485cafe7a2830ca695d`).
+  - `scripts/release/check_packaged_payload.sh` on fresh extractions: Linux
+    aarch64 **41 passed / 0 failed** and Linux x86_64 **41 passed / 0
+    failed** (all 29 packaged shell suites, including the updated 317-case
+    `test_single_node_preflight.sh`, run as non-root `tester`), macOS
+    `--skip-shell-suites` **12 passed / 0 failed**.
+- **Delivered (overlay-free systemd live drill):** repo-only
+  `scripts/ci/single_node_systemd_drill.sh` (SHA-256 unchanged
+  `562bfa4b...5fad13c8`) ran in a disposable privileged arm64 Debian 13
+  container (systemd 257.13 PID1, `--network none`, official PG18.7,
+  image `w238-systemd-prune:local` `db1798deaaef...`, `--replace-install`)
+  against the W266 Linux aarch64 tarball with **no `--preflight-script`**
+  (`report.json` `preflight_script_overlay: ""`,
+  `installed_preflight: /opt/pgrust/scripts/ops/single_node_preflight.sh`,
+  `install.extract` `preflight=bundled`): **18 PASS / 0 FAIL**
+  (`SINGLE_NODE_SYSTEMD_DRILL_RESULT=PASS`, run window
+  `2027-01-01T08:32:44Z`–`08:32:58Z`, `generated_at_utc`
+  `2027-01-01T08:32:58Z`). Measured: offline preflight strict 37 PASS / 0
+  WARN / 0 FAIL; systemd start to SQL-ready **221 ms** (`MainPID=1008`,
+  `LimitSTACK=67092480`, `LimitNOFILE=131072`, `TasksMax=65536`,
+  `OOMScoreAdjust=-500`, `Restart=on-failure`, `ProtectSystem=strict`);
+  online preflight **45 PASS / 1 expected WARN (`data_dir.running`) / 0
+  FAIL** with 9/9 `online.*` PASS; live `version()` = `PostgreSQL 18.6
+  (pgrust 0.4-beta, build ebf0b68) on aarch64-unknown-linux-gnu, 64-bit`,
+  server_version 18.6/180006, UTF8, checksums on, `io_method=sync`,
+  `max_stack_depth=60000kB`, not in recovery, HA lease unset; heap
+  `public.items` `42|903` + `pgrcolumnar public.col_items` `1000|1001000`;
+  official PG18 `backup_logical.sh --encrypt none` 6,179 B / 180 ms / mode
+  0600 (`appdb_20270101T083247Z.dump`, SHA-256
+  `3de5e9e020d62049749c9784e0f6ae5b38b9970727c10288c30ca02ec4f91644`,
+  sidecars verified); native PG18 `restore_drill.sh --mode local`
+  `RESTORE_DRILL_OK` 3,289 ms (tables=2, verify_sql=2); SIGHUP reload kept
+  `MainPID=1008`; `kill -9` crash restart 1008→2465 in **5,671 ms**
+  (`NRestarts=1`, backup age 4,364 ms at crash, post-backup row persisted
+  `items=43|946`, restore point remains backup rows=42); `systemctl stop`
+  117 ms + start to SQL-ready 228 ms (`MainPID=2569`, rows persisted);
+  final `pg_checksums --check` 1,257 files / 3,838 blocks / 5 columnar /
+  0 bad / data checksum version 1. Bundled
+  `/opt/pgrust/scripts/ops/single_node_preflight.sh` SHA-256 equals the repo
+  commit blob (`7d5738e7...`), and the bundled
+  `/opt/pgrust/scripts/ops/test_single_node_preflight.sh` run as
+  `postgres` printed **317 passed / 0 failed**
+  (`bundled-preflight-selftest.log`). Note: the bundled preflight test must
+  run as a non-root user — preflight intentionally rejects root-owned
+  secret/PGDATA fixtures; invoking it as root fails 38 fixture assertions by
+  design. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-rebuild-payload/` and
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-single-node-live/`;
+  disposable container removed.
+- **Not proven / still open:** same as W264/W265 — local macOS arm64 host +
+  Docker evidence only (x86_64 emulated, seeded target caches, macOS linker
+  ad-hoc only); no upload/tag/GitHub Release/registry/signing/notarization/
+  provenance/hosted Actions run; official PostgreSQL 18 tools,
+  `docs/production/`, `scripts/replication/`, `scripts/ci/`, `crates/`, and
+  the repo-only drill remain unpackaged; live drill is one local privileged
+  arm64 container small fixture (not a real host/VM, non-privileged systemd,
+  x86_64/native host, workload/scale/soak, power-loss/fsync, HA/fencing);
+  restore is native PG18 logical restore only (not pgrust, no PITR/WAL
+  archiving/encryption/offsite, no production RPO/RTO claim); G0/G1/G2/G4
+  plus 72h G3 soak gates stay open; pgrust remains `v0.4-beta`,
+  `production_supported=false`, not recommended for production; native
+  PostgreSQL 18 remains the source of truth.

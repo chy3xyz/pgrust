@@ -4,10 +4,12 @@ Status: frozen single-node deployment/support boundary for **pgrust
 v0.4-beta** (W259, 2026-12-31; W265, 2027-01-01 adds the opt-in `--online`
 read-only live check, corrects the `PG_VERSION` expectation to the major
 marker `18`, and records one local disposable-container systemd
-deployment/acceptance/backup/restart drill; the frozen baseline is unchanged).
-This document is a scope and prerequisite reference, **not** a production
-certification, SLA, or evidence that a particular host has passed
-data-safety/soak/upgrade drills.
+deployment/acceptance/backup/restart drill; W266, 2027-01-01 rebuilt all
+three platform tarballs so the packaged preflight/runbooks are W265 content
+and reran the same container drill without the preflight overlay; the frozen
+baseline is unchanged). This document is a scope and prerequisite reference,
+**not** a production certification, SLA, or evidence that a particular host
+has passed data-safety/soak/upgrade drills.
 
 pgrust `v0.4-beta` is not recommended as a production primary
 (`README.md`, `docs/production/README.md`). Keep native PostgreSQL 18 as the
@@ -202,6 +204,47 @@ single-node deployment.
   no PITR/WAL archive, no RPO/RTO guarantee beyond the measured fixture);
   small fixture, not workload/scale/soak; no power-loss/fsync, HA/fencing,
   signing/notarization, external audit, or production-readiness proof.
+- **Live single-node systemd drill with bundled preflight (W266, local
+  disposable container only):** W266 rebuilt all three platform tarballs
+  from clean commit `ebf0b68864` (`dirty: false`, `build ebf0b68`) so the
+  packaged payload now contains W265's `--online` preflight,
+  `PG_VERSION=18` check, 317-case test, and updated runbooks (verified
+  blob-identical inside each tarball; Linux payload audits **41/0** on both
+  Linux builds as non-root `tester`, macOS static **12/0**). Repo-only
+  `scripts/ci/single_node_systemd_drill.sh` reran in a disposable privileged
+  arm64 Debian 13 container (systemd 257.13 PID1, `--network none`, official
+  PostgreSQL 18.7, `--replace-install`) against the W266 Linux aarch64
+  tarball (36,748,607 B, SHA-256 `bbe24693...2cea2d6`) with **no
+  `--preflight-script`** (`report.json` `preflight_script_overlay: ""`,
+  `install.extract` `preflight=bundled`, installed `/opt/pgrust` preflight
+  SHA-256 `7d5738e7...b71412` equal to the repo blob): **18 PASS / 0 FAIL**,
+  offline preflight strict **37 PASS / 0 FAIL**, start to SQL-ready **221
+  ms** (`MainPID=1008`), online preflight **45 PASS / 1 expected WARN
+  (`data_dir.running`) / 0 FAIL** with 9/9 `online.*` PASS (`version()` =
+  `PostgreSQL 18.6 (pgrust 0.4-beta, build ebf0b68) on
+  aarch64-unknown-linux-gnu, 64-bit`), heap 42|903 + pgrcolumnar
+  1000|1001000, official PG18 backup 6,179 B / 180 ms / mode 0600, native
+  PG18 restore `RESTORE_DRILL_OK` 3,289 ms (tables=2), SIGHUP same MainPID,
+  `kill -9` crash restart 1008→2465 in **5,671 ms** (`NRestarts=1`; backup
+  age 4,364 ms; post-backup row `43|946`), stop 117 ms + start 228 ms
+  (`MainPID=2569`), final `pg_checksums --check` 1,257 files / 3,838 blocks
+  / 5 columnar / 0 bad / version 1. The bundled
+  `/opt/pgrust/scripts/ops/test_single_node_preflight.sh` run as
+  `postgres` printed **317 passed / 0 failed** (the suite must
+  run non-root: preflight rejects root-owned fixtures; as root 38 fixture
+  assertions fail by design). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-single-node-live/` and
+  build evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-rebuild-payload/`;
+  container removed. **Limits:** same as W264/W265 — one local privileged
+  arm64 container small fixture (not a real host/VM, non-privileged systemd,
+  x86_64, or hosted CI); tarballs are local builds (x86_64 emulated, seeded
+  target caches, macOS linker ad-hoc) not uploaded/signed/notarized; drill
+  and preflight tests are repo-only/payload scripts, not an installer; restore
+  is native PG18 logical restore only (not pgrust; no PITR/WAL
+  archiving/encryption/offsite, no production RPO/RTO claim); no
+  power-loss/fsync, workload/soak, HA/fencing, signing, audit, or
+  production-readiness proof; G0/G1/G2/G4 and 72h G3 soak gates stay open.
 - **Packaging (G2/W260):** install release tarballs alongside official PG18
   tools. W260 updates `scripts/release/build_release.sh` to stage `scripts/ops/`,
   `deploy/` and `docs/runbooks/` (with `BUILD_INFO.json` `payload_dirs`/layout
