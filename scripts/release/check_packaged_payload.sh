@@ -199,6 +199,8 @@ else
 fi
 
 TMP_AUDIT="$(mktemp -d "${TMPDIR:-/tmp}/check-packaged-payload.XXXXXX")"
+# shellcheck disable=SC2329
+# Invoked indirectly via trap below.
 cleanup() {
     rm -rf "$TMP_AUDIT"
 }
