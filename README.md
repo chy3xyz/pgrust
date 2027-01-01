@@ -1136,6 +1136,43 @@ tie-order), total 14 PASS / 4 FAIL. Details/hashes are in
   (not pgrust; no PITR/WAL archive/encryption/offsite); small fixture, no
   power-loss/fsync, workload/soak, HA/fencing, signing, audit, or production
   readiness; `v0.4-beta`, `production_supported=false`, G0/G1/G2/G4 open.
+- Rebuilt release tarballs with the W265 payload + overlay-free systemd
+  single-node drill (W266): rebuilt all three platform tarballs from clean
+  commit `ebf0b68864` (`dirty: false`, `PGRUST_BUILD_ID=ebf0b68`,
+  `source_date_epoch=1798786486`, isolated `CARGO_HOME`, no host `~/.cargo`;
+  seeded target caches): macOS arm64 35,367,295 B SHA-256
+  `b01583251b1422fb9b79e0707d2d300e68cc7af431d3995c450afc7274499df1`,
+  Linux aarch64 36,748,607 B SHA-256
+  `bbe24693be5219b2736ff8f585992b21cd1bddaa0f26c21399abac2e16cea2d6`,
+  Linux x86_64 39,598,129 B SHA-256
+  `1cec903c4db7219e7d548fad24d6cdf189e5493479074d12f89b2a621de8cd65`
+  (all: 1,056 members, 124 payload files = 74/43/7, 1,012 in-tarball
+  `SHA256SUMS`, 0 official PG18 tools; `SMOKE_OK` on all three; extracted
+  preflight 22 PASS / 2 WARN / 0 FAIL; Linux payload audit **41 passed / 0
+  failed** on both Linux builds incl. the 317-case packaged
+  `test_single_node_preflight.sh`, macOS static **12 passed / 0 failed**;
+  W265 payload files verified blob-identical to build commit in every
+  tarball). Repo-only `scripts/ci/single_node_systemd_drill.sh` then reran
+  in a disposable privileged arm64 Debian 13 container (`--network none`,
+  systemd 257.13, official PG18.7) against the W266 Linux aarch64 tarball
+  with **no `--preflight-script`** (`preflight_script_overlay: ""`,
+  `preflight=bundled`): **18 PASS / 0 FAIL**, offline preflight strict
+  37/0/0, online 45 PASS / 1 expected WARN / 0 FAIL (9/9 online checks),
+  start 221 ms, backup 6,179 B/180 ms, native PG18 restore
+  `RESTORE_DRILL_OK` 3,289 ms, crash restart 5,671 ms `NRestarts=1`,
+  stop/start 117 ms + 228 ms, `pg_checksums` 0 bad; bundled preflight SHA
+  matched repo and bundled 317-case suite ran **317 passed / 0 failed** as
+  `postgres`. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-rebuild-payload/` and
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w266-single-node-live/`,
+  details `docs/release/release-artifact-validation.md` §18. **Limits
+  (W266):** local host/Docker evidence only (x86_64 emulated, seeded target
+  caches, macOS linker ad-hoc only); no upload/tag/release/registry/signing/
+  notarization/provenance/hosted run; official PG18 tools and repo-only
+  trees remain unpackaged; the drill is one local container small fixture
+  (not real host/VM, power-loss/fsync, workload/soak, HA/fencing, or
+  production proof) and restore is native PG18 logical restore only;
+  `v0.4-beta`, `production_supported=false`, G0/G1/G2/G4 open.
 - Extension boundary and cutover drill (W205/W211):
   [extension support boundary](docs/production/extension-support-boundary.md),
   `scripts/ops/cutover_drill.sh` (experimental small-scale cutover drill,
